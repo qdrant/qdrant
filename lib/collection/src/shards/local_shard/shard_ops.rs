@@ -35,6 +35,7 @@ use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQu
 use crate::operations::verification::operation_rate_cost::{BASE_COST, filter_rate_cost};
 use crate::profiling::interface::log_request_to_collector;
 use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::update_handler::{OperationData, UpdateSignal};
 use crate::update_workers::internal_update_result::InternalUpdateResult;
@@ -61,17 +62,22 @@ impl LocalShard {
     /// [`SubmitOutcome::Submitted`] carries an owned `oneshot::Receiver` that
     /// can be awaited via [`await_update_result`] after dropping any outer
     /// read guards on the replica set.
+    ///
+    /// `limit_check` decides if `max_filter_update_points` applies to this replica.
     pub async fn submit_update(
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
         // Filter/condition-resolving operations must never reach the WAL as-is:
         // resolve them to concrete point ids first (issue #9575). Every replica
         // resolves against its own state; replicas holding the same data resolve
         // the same filter to the same point set.
         if shard::resolve::is_filter_resolving(&operation.operation) {
-            return self.submit_update_filter_resolving(operation, wait).await;
+            return self
+                .submit_update_filter_resolving(operation, wait, limit_check)
+                .await;
         }
 
         self.check_wal_disk_space().await?;
@@ -257,7 +263,8 @@ impl ShardOperation for LocalShard {
         // The filter-resolving fallback inside `submit_update` adds more awaits (fence, drain,
         // resolution scan), but nothing is appended or dispatched until its single WAL write, so
         // cancelling before that point leaves no partial state and the property still holds.
-        let outcome = self.submit_update(operation, wait).await?;
+        let limit_check = FilterUpdateLimitCheck::for_current_scope();
+        let outcome = self.submit_update(operation, wait, limit_check).await?;
         await_update_result(outcome, timeout).await
     }
 
@@ -291,7 +298,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
         let start_time = Instant::now();
         let cpu_utilization = hw::cpu_utilization();
 
@@ -378,7 +386,8 @@ impl ShardOperation for LocalShard {
         // Check read rate limiter before proceeding
         self.check_read_rate_limiter("core_search", || {
             request.searches.iter().map(|s| s.search_rate_cost()).sum()
-        })?;
+        })
+        .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
         self.do_search(request, search_runtime_handle, timeout)
             .await
@@ -399,7 +408,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
         let start_time = Instant::now();
         let cpu_utilization = hw::cpu_utilization();
         let result: CollectionResult<usize> = if request.exact {
@@ -446,7 +456,8 @@ impl ShardOperation for LocalShard {
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
         // Check read rate limiter before proceeding
-        self.check_read_rate_limiter("retrieve", || request.ids.len())?;
+        self.check_read_rate_limiter("retrieve", || request.ids.len())
+            .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
 
         let start_time = Instant::now();
@@ -517,7 +528,8 @@ impl ShardOperation for LocalShard {
                 .chain(planned_query.scrolls.iter().map(|s| s.scroll_rate_cost()))
                 .chain(planned_query.texts.iter().map(|t| t.text_rate_cost()))
                 .sum()
-        })?;
+        })
+        .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
         let cpu_utilization = hw::cpu_utilization();
         let result = self
@@ -552,7 +564,8 @@ impl ShardOperation for LocalShard {
                 cost += filter_rate_cost(filter);
             }
             cost
-        })?;
+        })
+        .await?;
 
         let start_time = Instant::now();
         let timeout = self.timeout_or_default_search_timeout(timeout);

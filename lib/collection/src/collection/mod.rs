@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use clean::ShardCleanTasks;
@@ -1210,6 +1210,11 @@ impl StorageVersion for CollectionVersion {
 #[derive(Default)]
 struct RecreateOptimizersState {
     state: AtomicU8,
+    /// Whether the next run must recreate all optimizers, not only failed ones.
+    ///
+    /// Must be set before calling [`Self::request`]. That guarantees that a run starts afterwards,
+    /// which takes the flag, so it can't be lost.
+    recreate_all: AtomicBool,
 }
 
 /// No recreation task is running.

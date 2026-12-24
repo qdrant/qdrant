@@ -18,6 +18,7 @@ use super::{RemoteShard, ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
+use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
 #[cfg(feature = "staging")]
 use crate::shards::local_shard::shard_ops::SubmitOutcome;
 use crate::shards::local_shard::shard_ops::await_update_result;
@@ -121,6 +122,8 @@ impl ShardReplicaSet {
                 .await?;
         }
 
+        let limit_check = FilterUpdateLimitCheck::for_replica_state(state);
+
         // For a plain `Shard::Local` or `Shard::QueueProxy`, submit the operation while the read
         // guard is held (brief), then drop the guard before awaiting completion. Holding the guard
         // across a deferred-points wait would deadlock concurrent shard transfers that need
@@ -128,7 +131,7 @@ impl ShardReplicaSet {
         let result = match shard {
             Shard::Local(local_shard) => {
                 let outcome = local_shard
-                    .submit_update(operation, effective_wait)
+                    .submit_update(operation, effective_wait, limit_check)
                     .in_ambient(handoff)
                     .await?;
                 drop(local);
@@ -136,7 +139,7 @@ impl ShardReplicaSet {
             }
             Shard::QueueProxy(queue_proxy) => {
                 let outcome = queue_proxy
-                    .submit_update(operation, effective_wait)
+                    .submit_update(operation, effective_wait, limit_check)
                     .in_ambient(handoff)
                     .await?;
                 drop(local);
@@ -437,7 +440,14 @@ impl ShardReplicaSet {
                     let abort_after_local_update =
                         super::staging::abort_after_local_update(&operation.operation);
 
-                    let outcome = local_shard.submit_update(operation, local_wait).await?;
+                    // If the local replica refuses the update, it isn't sent to the other replicas
+                    let limit_check = self.peer_state(this_peer_id).map_or(
+                        FilterUpdateLimitCheck::Skip,
+                        FilterUpdateLimitCheck::for_replica_state,
+                    );
+                    let outcome = local_shard
+                        .submit_update(operation, local_wait, limit_check)
+                        .await?;
 
                     // A rejected clock tick is not written to the local WAL,
                     // so we don't abort and let the update retry with a newer tick
@@ -560,6 +570,9 @@ impl ShardReplicaSet {
         //
         // Notify user with operation error if:
         // 1. there are not enough successes for the operation to be accepted
+        // 2. any replica refused an update by filter because it affects too many points. The
+        //    replica is healthy, so it is not deactivated. The user has to split the update and
+        //    retry, which also applies it to the replica that refused it.
 
         let failure_error = if let Some((peer_id, collection_error)) = failures.first() {
             format!("Failed peer: {peer_id}, error: {collection_error}")
@@ -584,6 +597,10 @@ impl ShardReplicaSet {
                 UpdateStatus::ClockRejected => false,
                 UpdateStatus::WaitTimeout => false,
             });
+
+            let (refusals, failures): (Vec<_>, Vec<_>) = failures
+                .into_iter()
+                .partition(|(_, err)| err.is_filter_update_limit_exceeded());
 
             if successes.len() >= minimal_success_count {
                 // If there are enough successes, deactivate failed replicas
@@ -646,6 +663,10 @@ impl ShardReplicaSet {
                         )));
                     }
                 }
+
+                if let Some((_peer_id, err)) = refusals.into_iter().next() {
+                    return Err(err);
+                }
             } else {
                 // If there aren't enough successes, report error to user
 
@@ -658,7 +679,7 @@ impl ShardReplicaSet {
                     update_only_existing,
                 );
 
-                let (_peer_id, err) = failures.into_iter().next().unwrap();
+                let (_peer_id, err) = refusals.into_iter().chain(failures).next().unwrap();
                 return Err(err);
             }
         }

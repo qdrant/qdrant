@@ -13,7 +13,7 @@ use parking_lot::Mutex as ParkingMutex;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::index::field_index::CardinalityEstimation;
 use segment::types::{
-    ExtendedPointId, Filter, ScoredPoint, SizeStats, SnapshotFormat, StrictModeConfig, WithPayload,
+    ExtendedPointId, Filter, ScoredPoint, SizeStats, SnapshotFormat, WithPayload,
     WithPayloadInterface, WithVector,
 };
 use shard::count::CountRequestInternal;
@@ -40,6 +40,7 @@ use crate::operations::types::{
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
 use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
 use crate::shards::local_shard::shard_ops::{SubmitOutcome, await_update_result};
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
 use crate::shards::telemetry::LocalShardTelemetry;
@@ -172,10 +173,6 @@ impl QueueProxyShard {
         self.inner.as_ref().expect("Queue proxy has been finalized")
     }
 
-    fn inner_mut_unchecked(&mut self) -> &mut Inner {
-        self.inner.as_mut().expect("Queue proxy has been finalized")
-    }
-
     pub async fn get_snapshot_creator(
         &self,
         temp_path: &Path,
@@ -223,8 +220,11 @@ impl QueueProxyShard {
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
-        self.inner_unchecked().submit_update(operation, wait).await
+        self.inner_unchecked()
+            .submit_update(operation, wait, limit_check)
+            .await
     }
 
     pub async fn on_optimizer_config_update(&self) -> CollectionResult<()> {
@@ -232,12 +232,6 @@ impl QueueProxyShard {
             .wrapped_shard
             .on_optimizer_config_update()
             .await
-    }
-
-    pub fn on_strict_mode_config_update(&mut self, new_strict_mode: &StrictModeConfig) {
-        self.inner_mut_unchecked()
-            .wrapped_shard
-            .on_strict_mode_config_update(new_strict_mode)
     }
 
     pub fn trigger_optimizers(&self) {
@@ -569,12 +563,15 @@ impl Inner {
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
         // Hold the update lock while the update is written to the WAL, so the transfer of missed
         // updates can block new updates when it finalizes. Waiting for the update to complete
         // doesn't need the lock: the transfer only reads updates from the WAL.
         let _update_lock = self.update_lock.lock().await;
-        self.wrapped_shard.submit_update(operation, wait).await
+        self.wrapped_shard
+            .submit_update(operation, wait, limit_check)
+            .await
     }
 
     /// Transfer all updates that the remote missed from WAL
@@ -855,7 +852,8 @@ impl ShardOperation for Inner {
         timeout: Option<Duration>,
     ) -> CollectionResult<UpdateResult> {
         // Same as `LocalShard::update`, which is cancel safe, so this is also cancel safe.
-        let outcome = self.submit_update(operation, wait).await?;
+        let limit_check = FilterUpdateLimitCheck::for_current_scope();
+        let outcome = self.submit_update(operation, wait, limit_check).await?;
         await_update_result(outcome, timeout).await
     }
 

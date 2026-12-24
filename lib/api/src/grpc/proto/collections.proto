@@ -494,6 +494,9 @@ enum RescoringStrategy {
   // RescoringByShard, except that a segment whose original vectors are kept in RAM
   // (not `memory: cold`) rescores by itself its probabilistic share of
   // `oversampling * limit`, when the search is sampled over several segments.
+  // If the search leaves `oversampling` unset, it also chooses how many candidates
+  // the shard rescores, in proportion to `limit` and by the quantization type,
+  // whatever the number of segments.
   // Default for new collections; not reported in collection info.
   RescoringAuto = 0;
   // Each segment rescores `oversampling` times its own result count.
@@ -555,6 +558,11 @@ message StrictModeConfig {
   // Applies only when the collection has a payload index with `is_tenant: true`: the top-level `must`
   // of the request filter must then contain a `match` (`value` or `any`) condition on one of the tenant keys.
   optional bool require_tenant_filter = 23;
+  // Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard.
+  // Every shard checks this on its own before it applies the update, so other shards may have applied their part
+  // when the request is refused. Split larger updates with a `slice` filter condition.
+  // Updates by point id are not affected.
+  optional uint64 max_filter_update_points = 24;
 }
 
 message StrictModeSparseConfig {

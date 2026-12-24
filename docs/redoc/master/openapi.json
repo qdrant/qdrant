@@ -7790,6 +7790,13 @@
             "minimum": 0,
             "nullable": true
           },
+          "max_filter_update_points": {
+            "description": "Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard. Every shard checks this on its own before it applies the update, so other shards may have applied their part when the request is refused. Split larger updates with a `slice` filter condition. Updates by point id are not affected.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true
+          },
           "search_max_batchsize": {
             "description": "Max batchsize when searching",
             "type": "integer",
@@ -7930,7 +7937,7 @@
         }
       },
       "RescoringStrategy": {
-        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.\n\n* `auto` - Not chosen by the user: the strategy recommended by this Qdrant version. `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory: cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the search is sampled over several segments. Default for new collections. Not shown in collection info.\n\n* `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`. Collections created before this setting existed use it.\n\n* `by_shard` - `oversampling` applies to the shard: segments return their best candidates by quantized score, the shard keeps the best `oversampling * limit` of them and rescores only those with the original vectors.",
+        "description": "How a search that rescores quantized results with the original vectors splits the rescoring work across the segments of a shard.\n\nTransitional setting: it lets existing collections keep their search results while new collections use `by_shard`. It is expected to be deprecated in a future release.\n\n* `auto` - Not chosen by the user: the strategy recommended by this Qdrant version. `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory: cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the search is sampled over several segments. If the search leaves `oversampling` unset, `auto` also chooses how many candidates the shard rescores, in proportion to `limit` and by the quantization type, whatever the number of segments. Default for new collections. Not shown in collection info.\n\n* `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and rescores `oversampling` times that many candidates. A shard with many segments reads many more original vectors than `oversampling * limit`. Collections created before this setting existed use it.\n\n* `by_shard` - `oversampling` applies to the shard: segments return their best candidates by quantized score, the shard keeps the best `oversampling * limit` of them and rescores only those with the original vectors.",
         "type": "string",
         "enum": [
           "auto",
@@ -10380,6 +10387,13 @@
             "type": "integer",
             "format": "uint",
             "minimum": 0,
+            "nullable": true
+          },
+          "max_filter_update_points": {
+            "description": "Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard. Every shard checks this on its own before it applies the update, so other shards may have applied their part when the request is refused. Split larger updates with a `slice` filter condition. Updates by point id are not affected.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 1,
             "nullable": true
           },
           "search_max_batchsize": {

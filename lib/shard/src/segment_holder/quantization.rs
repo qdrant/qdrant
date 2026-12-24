@@ -82,6 +82,23 @@ impl ShardQuantization {
             .count();
         rescoring_configs <= 1
     }
+
+    /// Quantization configs that rescore the quantized results of `request` in some segment of
+    /// the shard.
+    pub fn rescoring_configs<'a>(
+        &'a self,
+        request: &BatchSearchParams,
+    ) -> impl Iterator<Item = &'a QuantizationConfig> + 'a {
+        let rescore = request
+            .params
+            .and_then(|params| params.quantization)
+            .and_then(|quantization| quantization.rescore);
+        self.configs
+            .get(request.vector_name)
+            .into_iter()
+            .flatten()
+            .filter(move |config| rescore.unwrap_or_else(|| config.rescores_by_default()))
+    }
 }
 
 /// The config without where the quantized vectors are kept: that does not change their scores.

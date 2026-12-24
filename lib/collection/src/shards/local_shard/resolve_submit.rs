@@ -15,7 +15,9 @@
 //! 2. A `Plunger` through the update queue — all already-appended operations
 //!    are applied once it is answered.
 //! 3. Resolve the filter against segments and rewrite the operation.
-//! 4. Append + dispatch the rewritten operation; only then release the fence.
+//! 4. Refuse the operation if it affects more points than strict mode allows, see
+//!    [`filter_update_limit`](super::filter_update_limit).
+//! 5. Append + dispatch the rewritten operation; only then release the fence.
 //!
 //! The WAL lock is deliberately *not* held across the drain: the update
 //! worker takes it to re-read overflowed operations and to flush for
@@ -33,6 +35,7 @@ use tokio::sync::oneshot;
 use crate::operations::OperationWithClockTag;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::local_shard::LocalShard;
+use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
 use crate::shards::local_shard::shard_ops::SubmitOutcome;
 use crate::shards::shard_trait::WaitUntil;
 use crate::update_handler::UpdateSignal;
@@ -72,6 +75,7 @@ impl LocalShard {
         &self,
         operation: OperationWithClockTag,
         wait: WaitUntil,
+        limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
         let OperationWithClockTag {
             operation,
@@ -79,6 +83,11 @@ impl LocalShard {
         } = operation;
 
         self.check_wal_disk_space().await?;
+
+        let limit = match limit_check {
+            FilterUpdateLimitCheck::Enforce => self.filter_update_limit(&operation).await,
+            FilterUpdateLimitCheck::Skip => None,
+        };
 
         // 1. Fence: block new submits; in-flight ones (holding `read`) have
         // already appended and enqueued by the time `write` is granted.
@@ -117,7 +126,12 @@ impl LocalShard {
             "resolve_operation left a filter-resolving operation unresolved: {resolved:?}",
         );
 
-        // 4. Append + dispatch, still inside the fence so no foreign
+        // 4. Check the limit on the exact set of points, before anything is written.
+        if let Some(limit) = limit {
+            limit.check(&resolved)?;
+        }
+
+        // 5. Append + dispatch, still inside the fence so no foreign
         // operation can slip into the WAL between resolution and the append.
         self.append_and_dispatch(OperationWithClockTag::new(resolved, clock_tag), wait)
             .await

@@ -52,6 +52,9 @@ pub enum StorageError {
     /// A node has reached its resource quota and cannot take on more data.
     #[error("Insufficient storage: {description}")]
     InsufficientStorage { description: String },
+    /// A shard refused an update by filter, because it affects too many points.
+    #[error("{description}")]
+    FilterUpdateLimitExceeded { description: String },
 }
 
 impl StorageError {
@@ -193,6 +196,11 @@ impl StorageError {
             CollectionError::InsufficientStorage { .. } => StorageError::InsufficientStorage {
                 description: overriding_description,
             },
+            CollectionError::FilterUpdateLimitExceeded { .. } => {
+                StorageError::FilterUpdateLimitExceeded {
+                    description: overriding_description,
+                }
+            }
         }
     }
 }
@@ -266,6 +274,9 @@ impl From<CollectionError> for StorageError {
             },
             CollectionError::InsufficientStorage { description } => {
                 StorageError::InsufficientStorage { description }
+            }
+            CollectionError::FilterUpdateLimitExceeded { description } => {
+                StorageError::FilterUpdateLimitExceeded { description }
             }
             CollectionError::ShardUnavailable { description } => {
                 StorageError::ShardUnavailable { description }

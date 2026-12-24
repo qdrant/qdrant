@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::max;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use shard::segment_holder::quantization::ShardQuantization;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
+use super::auto_oversampling::with_auto_oversampling;
 use super::search_plan::{Sampling, candidate_limit};
 use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
 use super::shard_rescore::{RescoreJob, rescore_in_segment};
@@ -399,6 +401,19 @@ impl SegmentsSearcher {
             (locked_segments, segments_lock.quantization())
         };
 
+        // The segment searches take the requests as they came: `search_plan` tells an `oversampling`
+        // chosen by `auto` from an explicit one. Every later stage takes them with the one chosen.
+        let requested_batch = batch_request.clone();
+        let batch_request = match rescoring_strategy {
+            RescoringStrategy::Auto => {
+                match with_auto_oversampling(&batch_request, &shard_quantization) {
+                    Cow::Borrowed(_) => batch_request,
+                    Cow::Owned(batch) => Arc::new(batch),
+                }
+            }
+            RescoringStrategy::BySegment | RescoringStrategy::ByShard => batch_request,
+        };
+
         let context = SearchContext {
             segments: &locked_segments,
             batch_request: &batch_request,
@@ -427,7 +442,7 @@ impl SegmentsSearcher {
 
         let searches = (0..locked_segments.len())
             .map(|segment_id| {
-                let searches = batch_request.clone();
+                let searches = requested_batch.clone();
                 context.spawn_search(segment_id, searches, sampling, rescoring_strategy)
             })
             .collect();

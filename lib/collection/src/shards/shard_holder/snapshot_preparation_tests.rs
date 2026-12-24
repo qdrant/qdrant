@@ -8,7 +8,6 @@ use common::ambient::{self, AmbientContext, AmbientFutureExt};
 use common::budget::ResourceBudget;
 use fs_err as fs;
 use rstest::rstest;
-use segment::types::StrictModeConfig;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
 use tokio::sync::oneshot;
@@ -140,18 +139,13 @@ async fn snapshot_preparation_releases_shard_holder(
         reached = timeout(Duration::from_secs(10), reached_rx) => reached.unwrap().unwrap(),
     }
 
-    // A real writer and a subsequent reader must finish while preparation is paused.
-    let strict_mode = StrictModeConfig {
-        enabled: Some(true),
-        ..Default::default()
-    };
-    timeout(
-        Duration::from_secs(10),
-        collection.update_strict_mode_config(strict_mode),
-    )
-    .await
-    .expect("configuration update blocked during snapshot preparation")
-    .unwrap();
+    // A shards holder writer and a subsequent reader must finish while preparation is paused.
+    let holder = collection.shards_holder();
+    drop(
+        timeout(Duration::from_secs(10), holder.write())
+            .await
+            .expect("shards holder writer blocked during snapshot preparation"),
+    );
     timeout(Duration::from_secs(10), collection.state())
         .await
         .expect("collection reader blocked during snapshot preparation");

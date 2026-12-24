@@ -206,16 +206,26 @@ impl Validate for grpc::RestartTransfer {
 
 impl Validate for grpc::ReplicatePoints {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        if self.from_shard_key != self.to_shard_key {
-            return Ok(());
-        }
+        let grpc::ReplicatePoints {
+            from_shard_key,
+            to_shard_key,
+            filter,
+        } = self;
 
         let mut errors = ValidationErrors::new();
-        errors.add(
-            "to_shard_key",
-            validator::ValidationError::new("must be different from from_shard_key"),
-        );
-        Err(errors)
+        if from_shard_key == to_shard_key {
+            errors.add(
+                "to_shard_key",
+                validator::ValidationError::new("must be different from from_shard_key"),
+            );
+        }
+        errors.merge_self("filter", filter.validate());
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 }
 
@@ -306,7 +316,7 @@ impl Validate for grpc::FieldCondition {
         let grpc::FieldCondition {
             key: _,
             r#match: _,
-            range: _,
+            range,
             datetime_range: _,
             geo_bounding_box,
             geo_radius,
@@ -316,6 +326,7 @@ impl Validate for grpc::FieldCondition {
             is_null: _,
         } = self;
 
+        errors.merge_self("range", range.validate());
         errors.merge_self("geo_bounding_box", geo_bounding_box.validate());
         errors.merge_self("geo_radius", geo_radius.validate());
         errors.merge_self("geo_polygon", geo_polygon.validate());
@@ -435,9 +446,8 @@ impl Validate for super::qdrant::query::Variant {
             grpc::query::Variant::Dbsf(_) => Ok(()),
             grpc::query::Variant::RelevanceFeedback(q) => q.validate(),
             grpc::query::Variant::Text(q) => q.validate(),
-            grpc::query::Variant::Sample(_)
-            | grpc::query::Variant::Fusion(_)
-            | grpc::query::Variant::OrderBy(_) => Ok(()),
+            grpc::query::Variant::Sample(_) | grpc::query::Variant::Fusion(_) => Ok(()),
+            grpc::query::Variant::OrderBy(q) => q.validate(),
         }
     }
 }
@@ -732,6 +742,49 @@ impl Validate for grpc::points_update_operation::Operation {
     }
 }
 
+/// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
+pub fn validate_not_nan(value: &f64) -> Result<(), ValidationError> {
+    if value.is_nan() {
+        return Err(ValidationError::new("nan").with_message(Cow::Borrowed("must not be NaN")));
+    }
+    Ok(())
+}
+
+/// Reject NaN bounds, they would panic in the numeric index. Infinity is a valid open bound.
+impl Validate for grpc::Range {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let grpc::Range { lt, gt, gte, lte } = self;
+        let mut errors = ValidationErrors::new();
+        for (field, bound) in [("lt", lt), ("gt", gt), ("gte", gte), ("lte", lte)] {
+            if let Some(bound) = bound
+                && let Err(err) = validate_not_nan(bound)
+            {
+                errors.add(field, err);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Reject a NaN `start_from`, it would panic in the numeric index. Infinity is a valid open start.
+impl Validate for grpc::start_from::Value {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        use grpc::start_from::Value;
+        match self {
+            Value::Float(float) => validate_not_nan(float).map_err(|err| {
+                let mut errors = ValidationErrors::new();
+                errors.add("float", err);
+                errors
+            }),
+            Value::Integer(_) | Value::Timestamp(_) | Value::Datetime(_) => Ok(()),
+        }
+    }
+}
+
 impl Validate for grpc::GeoPoint {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let grpc::GeoPoint { lon, lat } = self;
@@ -749,15 +802,16 @@ mod tests {
     use validator::Validate;
 
     use crate::grpc::qdrant::{
-        CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest, DeletePointVectors,
-        DeletePoints, DenseVector, DenseVectorCreationConfig, Expression, FeedbackItem,
-        FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox, GeoDistance,
-        GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
-        NaiveFeedbackStrategy, PayloadIndexParams, PointsSelector, PointsUpdateOperation, Query,
-        QueryPoints, RelevanceFeedbackInput, SearchParams, SearchPoints, SparseVector,
-        SumExpression, TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput,
-        VectorsSelector, create_vector_name_request, expression, feedback_strategy,
-        payload_index_params, points_selector, query, vector, vector_input,
+        Condition, CreateCollection, CreateFieldIndexCollection, CreateVectorNameRequest,
+        DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Expression,
+        FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
+        GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
+        NaiveFeedbackStrategy, OptimizersConfigDiff, OrderBy, PayloadIndexParams, PointsSelector,
+        PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints,
+        ScrollPoints, SearchParams, SearchPoints, ShardKey, SparseVector, StartFrom, SumExpression,
+        TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector,
+        condition, create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, shard_key, start_from, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -1449,5 +1503,141 @@ mod tests {
         };
         assert!(delete(0).validate().is_err());
         assert!(delete(1).validate().is_ok());
+    }
+
+    #[test]
+    fn test_replicate_points_validates_filter() {
+        let key = |k: &str| {
+            Some(ShardKey {
+                key: Some(shard_key::Key::Keyword(k.into())),
+            })
+        };
+        let op = |to: &str, bound: Option<f64>| ReplicatePoints {
+            from_shard_key: key("default"),
+            to_shard_key: key(to),
+            filter: bound.map(|b| Filter {
+                must: vec![Condition {
+                    condition_one_of: Some(condition::ConditionOneOf::Field(FieldCondition {
+                        key: "score".into(),
+                        range: Some(Range {
+                            lt: Some(b),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+        };
+        assert!(op("tenant1", None).validate().is_ok());
+        assert!(op("tenant1", Some(1.0)).validate().is_ok());
+        assert!(op("tenant1", Some(f64::NAN)).validate().is_err());
+        assert!(op("default", Some(1.0)).validate().is_err());
+    }
+
+    #[test]
+    fn test_range_rejects_nan_bounds() {
+        let validate = |range| {
+            FieldCondition {
+                key: "price".into(),
+                range: Some(range),
+                ..Default::default()
+            }
+            .validate()
+        };
+        let ranges = |bound| {
+            [
+                Range {
+                    lt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gt: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    gte: Some(bound),
+                    ..Default::default()
+                },
+                Range {
+                    lte: Some(bound),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        for range in ranges(f64::NAN) {
+            assert!(validate(range).is_err(), "{range:?}");
+        }
+        for bound in [1.5, -0.0, 1e20, -1e20, f64::INFINITY, f64::NEG_INFINITY] {
+            for range in ranges(bound) {
+                assert!(validate(range).is_ok(), "{range:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_optimizers_config_rejects_nan_deleted_threshold() {
+        let config = |deleted_threshold| {
+            Some(OptimizersConfigDiff {
+                deleted_threshold: Some(deleted_threshold),
+                ..Default::default()
+            })
+        };
+        let create = |deleted_threshold| CreateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
+            ..Default::default()
+        };
+        let update = |deleted_threshold| UpdateCollection {
+            collection_name: "test".into(),
+            optimizers_config: config(deleted_threshold),
+            ..Default::default()
+        };
+
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert!(create(bad).validate().is_err(), "create {bad}");
+            assert!(update(bad).validate().is_err(), "update {bad}");
+        }
+        for good in [0.0, 0.2, 1.0] {
+            assert!(create(good).validate().is_ok(), "create {good}");
+            assert!(update(good).validate().is_ok(), "update {good}");
+        }
+    }
+
+    #[test]
+    fn test_order_by_rejects_nan_start_from() {
+        let order_by = |value| OrderBy {
+            key: "price".into(),
+            direction: None,
+            start_from: Some(StartFrom { value: Some(value) }),
+        };
+        let scroll = |value| ScrollPoints {
+            collection_name: "test".into(),
+            order_by: Some(order_by(value)),
+            ..Default::default()
+        };
+        let query = |value| QueryPoints {
+            collection_name: "test".into(),
+            query: Some(Query {
+                variant: Some(query::Variant::OrderBy(order_by(value))),
+            }),
+            ..Default::default()
+        };
+
+        let nan = start_from::Value::Float(f64::NAN);
+        assert!(scroll(nan.clone()).validate().is_err());
+        assert!(query(nan).validate().is_err());
+
+        for good in [
+            start_from::Value::Float(1.5),
+            start_from::Value::Float(f64::MAX),
+            start_from::Value::Float(f64::INFINITY),
+            start_from::Value::Float(f64::NEG_INFINITY),
+            start_from::Value::Integer(42),
+        ] {
+            assert!(scroll(good.clone()).validate().is_ok(), "scroll {good:?}");
+            assert!(query(good.clone()).validate().is_ok(), "query {good:?}");
+        }
     }
 }

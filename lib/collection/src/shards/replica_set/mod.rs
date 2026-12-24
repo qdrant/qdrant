@@ -24,7 +24,7 @@ use common::fs::sync_parent_dir_async;
 use common::save_on_disk::SaveOnDisk;
 use replica_set_state::{ReplicaSetState, ReplicaState};
 use segment::pending_changes::PersistedProxyChanges;
-use segment::types::{SeqNumberType, ShardKey, StrictModeConfig};
+use segment::types::{SeqNumberType, ShardKey};
 use serde::{Deserialize, Serialize};
 use shard::operations::optimization::{
     OptimizationsRequestOptions, OptimizationsResponse, OptimizationsSummary,
@@ -1107,6 +1107,20 @@ impl ShardReplicaSet {
         }
     }
 
+    /// Recreate the optimizers of the local shard if they failed, otherwise only trigger them
+    ///
+    /// ## Cancel safety
+    ///
+    /// This function is **not** cancel safe.
+    pub(crate) async fn recreate_failed_or_trigger_optimizers(&self) -> CollectionResult<()> {
+        if self.has_local_optimizer_errors().await {
+            self.on_optimizer_config_update().await
+        } else {
+            self.trigger_optimizers().await;
+            Ok(())
+        }
+    }
+
     /// Whether the local shard, if any, has an optimizer error recorded.
     pub(crate) async fn has_local_optimizer_errors(&self) -> bool {
         match self
@@ -1119,20 +1133,6 @@ impl ShardReplicaSet {
             Some(local_shard) => local_shard.has_optimizer_errors().await,
             None => false,
         }
-    }
-
-    /// Apply shard's strict mode configuration update
-    ///
-    /// The actual rate limiters live on `LocalShard`, so this just delegates
-    /// while we hold the local-shard write lock.
-    pub(crate) async fn on_strict_mode_config_update(
-        &self,
-        new_strict_mode: &StrictModeConfig,
-    ) -> CollectionResult<()> {
-        if let Some(shard) = self.local.write().await.as_mut() {
-            shard.on_strict_mode_config_update(new_strict_mode);
-        }
-        Ok(())
     }
 
     /// Check if there are any locally disabled peers

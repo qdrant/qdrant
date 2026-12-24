@@ -45,6 +45,20 @@
 //!   with a full `oversampling * limit` per segment.
 //! - `by_shard` and `by_segment` never look at where the vectors are kept.
 //!
+//! # Sizes under `auto`
+//!
+//! If the request leaves `oversampling` unset, `auto` chooses how many candidates the shard
+//! rescores (see `auto_oversampling`), whatever the number of segments. The probabilistic
+//! shares are padded, so their sum exceeds what they are shares of, by more the smaller `limit`
+//! is and the more segments there are. To rescore the chosen number and no more, a segment of
+//! [`SegmentSearch::RescoreShare`] rescores the larger of:
+//!
+//! - its padded share of `limit`, that it returns anyway;
+//! - its exact share of the chosen candidates, by its number of points.
+//!
+//! The graph beam is then only as wide as the segment's own candidates need. An explicit
+//! `oversampling` keeps the padded share of `oversampling * limit`, and the wider beam.
+//!
 //! A sampled segment that may have returned too few points is searched again without sampling
 //! (`search.rs`): for candidates if it returned candidates, `AsRequested` otherwise.
 
@@ -52,6 +66,7 @@ use segment::types::{Indexes, QuantizationSearchParams, SearchParams, SegmentCon
 use shard::search::{BatchSearchParams, SearchType};
 use shard::segment_holder::quantization::ShardQuantization;
 
+use super::auto_oversampling::auto_search_params;
 use super::sampling::sampling_limit;
 use crate::config::RescoringStrategy;
 
@@ -67,8 +82,12 @@ pub(super) enum Sampling {
 /// How one segment is searched for one request, see the [module docs](self).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum SegmentSearch {
-    /// The request as it came, for `top` points
-    AsRequested { top: usize },
+    /// The request as it came, for `top` points; `auto_params` replace its params if `auto`
+    /// chooses its `oversampling`
+    AsRequested {
+        top: usize,
+        auto_params: Option<SearchParams>,
+    },
     /// `top` points, the segment's share of `limit`, rescored by the segment; `params` set its
     /// share of the candidates (as `oversampling`) and the graph beam (as `hnsw_ef`)
     RescoreShare { top: usize, params: SearchParams },
@@ -81,11 +100,23 @@ impl SegmentSearch {
     /// Number of points the segment returns.
     pub fn top(&self) -> usize {
         match self {
-            Self::AsRequested { top }
+            Self::AsRequested {
+                top,
+                auto_params: _,
+            }
             | Self::RescoreShare { top, params: _ }
             | Self::Candidates { top, params: _ } => *top,
         }
     }
+}
+
+/// Who chose the `oversampling` of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OversamplingSource {
+    /// The request, or nobody: it is unset
+    Request,
+    /// `auto`
+    Auto,
 }
 
 /// What the search of a segment depends on.
@@ -121,13 +152,29 @@ pub(super) fn plan_segment_search(input: &SegmentSearchInput) -> SegmentSearch {
         Sampling::Enabled => sampling_limit(top, ef, segment_points, total_points),
         Sampling::Disabled => top,
     };
-    let as_requested = SegmentSearch::AsRequested {
-        top: sampled(request.top, hnsw_ef),
-    };
+    let top = sampled(request.top, hnsw_ef);
 
     if !rescores_quantized(request, segment_config) {
-        return as_requested;
+        return SegmentSearch::AsRequested {
+            top,
+            auto_params: None,
+        };
     }
+
+    let auto_params = match strategy {
+        RescoringStrategy::Auto => auto_search_params(request, shard_quantization),
+        RescoringStrategy::BySegment | RescoringStrategy::ByShard => None,
+    };
+    let source = match auto_params {
+        Some(_) => OversamplingSource::Auto,
+        None => OversamplingSource::Request,
+    };
+    let params = auto_params.as_ref().or(request.params);
+    let as_requested = SegmentSearch::AsRequested {
+        top,
+        auto_params: auto_params.clone(),
+    };
+
     let is_whole_shard = total_points > 0 && segment_points >= total_points;
     if is_whole_shard {
         return as_requested;
@@ -144,24 +191,37 @@ pub(super) fn plan_segment_search(input: &SegmentSearchInput) -> SegmentSearch {
         // Candidates of the segments could not be compared
         (RescoringStrategy::Auto | RescoringStrategy::ByShard, false) => {
             match (sampling, ef_construct) {
-                (Sampling::Enabled, Some(_)) => rescore_share(input, hnsw_ef),
+                (Sampling::Enabled, Some(_)) => rescore_share(input, params, source, hnsw_ef),
                 (Sampling::Disabled, _) | (Sampling::Enabled, None) => as_requested,
             }
         }
         (RescoringStrategy::Auto, true) => match (is_in_ram, sampling, ef_construct) {
-            (true, Sampling::Enabled, Some(_)) => rescore_share(input, hnsw_ef),
+            (true, Sampling::Enabled, Some(_)) => rescore_share(input, params, source, hnsw_ef),
             (true, Sampling::Disabled, _) | (true, Sampling::Enabled, None) | (false, _, _) => {
-                candidates(input, hnsw_ef)
+                candidates(input, params, source, hnsw_ef)
             }
         },
-        (RescoringStrategy::ByShard, true) => candidates(input, hnsw_ef),
+        (RescoringStrategy::ByShard, true) => candidates(input, params, source, hnsw_ef),
     }
 }
 
-/// [`SegmentSearch::Candidates`]
-fn candidates(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentSearch {
-    let request = input.request;
-    let mut params = request.params.cloned().unwrap_or_default();
+/// [`SegmentSearch::Candidates`], for the request with `params`
+fn candidates(
+    input: &SegmentSearchInput,
+    params: Option<&SearchParams>,
+    source: OversamplingSource,
+    hnsw_ef: Option<usize>,
+) -> SegmentSearch {
+    let limit = candidate_limit(input.request.top, params);
+    let beam = |hnsw_ef: usize| match source {
+        OversamplingSource::Request => beam(input, hnsw_ef),
+        OversamplingSource::Auto => {
+            let share = sampling_limit(limit, Some(0), input.segment_points, input.total_points);
+            hnsw_ef.max(share)
+        }
+    };
+
+    let mut params = params.cloned().unwrap_or_default();
     let QuantizationSearchParams {
         ignore,
         rescore: _,
@@ -174,14 +234,12 @@ fn candidates(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentSear
         oversampling: None,
     });
 
-    let limit = candidate_limit(request.top, request.params);
     let top = match input.sampling {
         Sampling::Enabled => {
-            // Same graph beam as when the segment rescores by itself: scoring the beam reads
-            // no original vector. Without sampling, the graph search widens the beam to the
-            // candidates itself.
+            // Scoring the beam reads no original vector. Without sampling, the graph search
+            // widens the beam to the candidates itself.
             if let Some(hnsw_ef) = hnsw_ef {
-                params.hnsw_ef = Some(beam(input, hnsw_ef));
+                params.hnsw_ef = Some(beam(hnsw_ef));
             }
             sampling_limit(limit, hnsw_ef, input.segment_points, input.total_points)
         }
@@ -191,8 +249,13 @@ fn candidates(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentSear
 }
 
 /// [`SegmentSearch::RescoreShare`]: the segment's share of `limit`, and of
-/// `oversampling * limit` to rescore, with the graph beam of [`beam`].
-fn rescore_share(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentSearch {
+/// candidates to rescore, for the request with `params`. See the [module docs](self).
+fn rescore_share(
+    input: &SegmentSearchInput,
+    params: Option<&SearchParams>,
+    source: OversamplingSource,
+    hnsw_ef: Option<usize>,
+) -> SegmentSearch {
     let SegmentSearchInput {
         strategy: _,
         sampling: _,
@@ -207,12 +270,23 @@ fn rescore_share(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentS
 
     let share = share_of(request.top);
     if share == 0 {
-        return SegmentSearch::AsRequested { top: 0 };
+        return SegmentSearch::AsRequested {
+            top: 0,
+            auto_params: None,
+        };
     }
-    let mut params = request.params.cloned().unwrap_or_default();
-    let candidates = share_of(candidate_limit(request.top, request.params)).max(share);
+    let shard_candidates = candidate_limit(request.top, params);
+    let candidates = match source {
+        OversamplingSource::Request => share_of(shard_candidates),
+        OversamplingSource::Auto => exact_share(shard_candidates, segment_points, total_points),
+    }
+    .max(share);
+    let mut params = params.cloned().unwrap_or_default();
     if let Some(hnsw_ef) = hnsw_ef {
-        params.hnsw_ef = Some(beam(input, hnsw_ef));
+        params.hnsw_ef = Some(match source {
+            OversamplingSource::Request => beam(input, hnsw_ef),
+            OversamplingSource::Auto => hnsw_ef.max(candidates),
+        });
     }
     let quantization = params.quantization.unwrap_or_default();
     params.quantization = Some(QuantizationSearchParams {
@@ -221,6 +295,12 @@ fn rescore_share(input: &SegmentSearchInput, hnsw_ef: Option<usize>) -> SegmentS
         ..quantization
     });
     SegmentSearch::RescoreShare { top: share, params }
+}
+
+/// The segment's share of `n`, by its number of points and without padding, rounded up.
+fn exact_share(n: usize, segment_points: usize, total_points: usize) -> usize {
+    let share = (n as f64 * segment_points as f64 / total_points as f64).ceil();
+    (share as usize).min(n)
 }
 
 /// Graph beam of a sampled segment search: the one it searches when it rescores by itself,

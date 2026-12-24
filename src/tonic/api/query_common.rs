@@ -31,6 +31,7 @@ use shard::query::query_enum::QueryEnum;
 use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
 use shard::search::CoreSearchRequestBatch;
+use storage::content_manager::collection_verification::check_collection_read_access;
 use storage::content_manager::toc::TableOfContent;
 use storage::content_manager::toc::request_hw_counter::RequestHwCounter;
 use storage::rbac::Auth;
@@ -817,6 +818,9 @@ pub async fn query(
         .transpose()?;
     let collection_name = query_points.collection_name.clone();
     let timeout = query_points.timeout;
+
+    check_collection_read_access(&collection_name, &auth)?;
+
     let (request, inference_usage) =
         convert_query_points_from_grpc(query_points, inference_params).await?;
 
@@ -870,6 +874,8 @@ pub async fn query_batch(
     let read_consistency = ReadConsistency::try_from_optional(read_consistency)?;
     let mut requests = Vec::with_capacity(points.len());
     let mut total_inference_usage = InferenceUsage::default();
+
+    check_collection_read_access(collection_name, &auth)?;
 
     for query_points in points {
         let shard_key_selector = query_points.shard_key_selector.clone();
@@ -948,6 +954,9 @@ pub async fn query_groups(
         .transpose()?;
     let timeout = query_points.timeout;
     let collection_name = query_points.collection_name.clone();
+
+    check_collection_read_access(&collection_name, &auth)?;
+
     let (request, inference_usage) =
         convert_query_point_groups_from_grpc(query_points, inference_params).await?;
 

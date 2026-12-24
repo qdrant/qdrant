@@ -387,6 +387,7 @@ impl DiffConfig<StrictModeConfig> for StrictModeConfig {
             search_allow_exact,
             search_max_oversampling,
             upsert_max_batchsize,
+            max_filter_update_points,
             max_collection_vector_size_bytes,
             read_rate_limit,
             write_rate_limit,
@@ -414,6 +415,7 @@ impl DiffConfig<StrictModeConfig> for StrictModeConfig {
             search_allow_exact: search_allow_exact.or(self.search_allow_exact),
             search_max_oversampling: search_max_oversampling.or(self.search_max_oversampling),
             upsert_max_batchsize: upsert_max_batchsize.or(self.upsert_max_batchsize),
+            max_filter_update_points: max_filter_update_points.or(self.max_filter_update_points),
             search_max_batchsize: search_max_batchsize.or(self.search_max_batchsize),
             max_collection_vector_size_bytes: max_collection_vector_size_bytes
                 .or(self.max_collection_vector_size_bytes),

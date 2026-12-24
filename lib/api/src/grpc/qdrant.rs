@@ -867,7 +867,10 @@ pub struct OptimizersConfigDiff {
     /// The minimal fraction of deleted vectors in a segment, required to perform
     /// segment optimization
     #[prost(double, optional, tag = "1")]
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[validate(
+        range(min = 0.0, max = 1.0),
+        custom(function = "crate::grpc::validate::validate_not_nan")
+    )]
     pub deleted_threshold: ::core::option::Option<f64>,
     /// The minimal number of vectors in a segment, required to perform segment
     /// optimization
@@ -1223,6 +1226,13 @@ pub struct StrictModeConfig {
     /// of the request filter must then contain a `match` (`value` or `any`) condition on one of the tenant keys.
     #[prost(bool, optional, tag = "23")]
     pub require_tenant_filter: ::core::option::Option<bool>,
+    /// Max number of points an update by filter (e.g. delete or set payload by filter) may affect in one shard.
+    /// Every shard checks this on its own before it applies the update, so other shards may have applied their part
+    /// when the request is refused. Split larger updates with a `slice` filter condition.
+    /// Updates by point id are not affected.
+    #[prost(uint64, optional, tag = "24")]
+    #[validate(range(min = 1))]
+    pub max_filter_update_points: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
@@ -2957,6 +2967,9 @@ pub enum RescoringStrategy {
     /// RescoringByShard, except that a segment whose original vectors are kept in RAM
     /// (not `memory: cold`) rescores by itself its probabilistic share of
     /// `oversampling * limit`, when the search is sampled over several segments.
+    /// If the search leaves `oversampling` unset, it also chooses how many candidates
+    /// the shard rescores, in proportion to `limit` and by the quantization type,
+    /// whatever the number of segments.
     /// Default for new collections; not reported in collection info.
     RescoringAuto = 0,
     /// Each segment rescores `oversampling` times its own result count.
@@ -8709,10 +8722,12 @@ pub struct SearchPointGroups {
     pub sparse_indices: ::core::option::Option<SparseIndices>,
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartFrom {
     #[prost(oneof = "start_from::Value", tags = "1, 2, 3, 4")]
+    #[validate(nested)]
     pub value: ::core::option::Option<start_from::Value>,
 }
 /// Nested message and enum types in `StartFrom`.
@@ -8732,6 +8747,7 @@ pub mod start_from {
     }
 }
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OrderBy {
@@ -8743,6 +8759,7 @@ pub struct OrderBy {
     pub direction: ::core::option::Option<i32>,
     /// Start from this value
     #[prost(message, optional, tag = "3")]
+    #[validate(nested)]
     pub start_from: ::core::option::Option<StartFrom>,
 }
 #[allow(clippy::all)]
@@ -8781,6 +8798,7 @@ pub struct ScrollPoints {
     pub shard_key_selector: ::core::option::Option<ShardKeySelector>,
     /// Order the records by a payload field
     #[prost(message, optional, tag = "10")]
+    #[validate(nested)]
     pub order_by: ::core::option::Option<OrderBy>,
     /// If set, overrides global timeout setting for this request. Unit is seconds.
     #[prost(uint64, optional, tag = "11")]
