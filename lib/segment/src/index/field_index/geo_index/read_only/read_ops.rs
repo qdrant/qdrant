@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
 
+use super::super::cell_checks::CellPlace;
 use super::super::read_ops::{self, GeoConditionChecker, GeoIndexRead};
 use super::ReadOnlyGeoIndex;
 use crate::common::operation_error::OperationResult;
@@ -135,6 +136,24 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
             ReadOnlyGeoIndex::Appendable(index) => GeoIndexRead::iterator(index, values),
             ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::iterator(index, values),
             ReadOnlyGeoIndex::OnDisk(index) => GeoIndexRead::iterator(index, values),
+        }
+    }
+
+    fn points_by_cell(
+        &self,
+        hashes: Vec<GeoHash>,
+        place_of: &dyn Fn(GeoHash) -> CellPlace,
+    ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => {
+                GeoIndexRead::points_by_cell(index, hashes, place_of)
+            }
+            ReadOnlyGeoIndex::Immutable(index) => {
+                GeoIndexRead::points_by_cell(index, hashes, place_of)
+            }
+            ReadOnlyGeoIndex::OnDisk(index) => {
+                GeoIndexRead::points_by_cell(index, hashes, place_of)
+            }
         }
     }
 

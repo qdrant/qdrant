@@ -12,20 +12,21 @@ use common::universal_io::{
 use io_bridge_object_store::{AsyncRead as _, BlobFile, BlobFs, BridgeRuntime};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
-use rand::SeedableRng;
 use rand::prelude::StdRng;
+use rand::{RngExt as _, SeedableRng};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::{Builder, TempDir};
 
 use super::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
+use super::cell_checks::place_of_cell;
 use super::on_disk_geo_index::OnDiskGeoIndex;
 use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
 use super::{GEO_QUERY_MAX_REGION, GeoIndex};
 use crate::fixtures::payload_fixtures::random_geo_payload;
 use crate::index::field_index::geo_hash::{
-    GeoHash, circle_hashes, encode_max_precision, polygon_hashes,
+    GeoHash, circle_hashes, encode_max_precision, polygon_hashes, rectangle_hashes,
 };
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
@@ -477,6 +478,159 @@ fn geo_indexed_filtering(#[case] index_type: IndexType) {
         |geo_point| geo_polygon.convert().check_point(geo_point),
         index_type,
     );
+}
+
+/// Shapes of a few meters among points as dense as the cells of their geohashes: many of the cells
+/// lie across a border, and only the values tell which of their points match.
+#[rstest]
+#[case(IndexType::Mutable)]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn filtering_next_to_a_border(#[case] index_type: IndexType, #[values(1, 3)] values: usize) {
+    const REACH: f64 = 4e-5;
+    let _scope = ambient::test_guard();
+    // The second one crosses the antimeridian
+    for center in [NYC, GeoPoint::new_unchecked(180.0, -40.0)] {
+        let place = |x: f64, y: f64| {
+            let lon = center.lon.0 + x * REACH;
+            GeoPoint::new_unchecked(
+                if lon >= 180.0 { lon - 360.0 } else { lon },
+                center.lat.0 + y * REACH,
+            )
+        };
+        let mut rnd = StdRng::seed_from_u64(43);
+        let points: Vec<Vec<GeoPoint>> = (0..4000)
+            .map(|_| {
+                (0..values)
+                    .map(|_| {
+                        place(
+                            rnd.random_range(-1.0..1.0),
+                            // Some along the southern border of the box
+                            if rnd.random_bool(0.2) {
+                                -0.4 + rnd.random_range(-0.02..0.02)
+                            } else {
+                                rnd.random_range(-1.0..1.0)
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let (mut builder, _temp_dir, _db) = create_builder(index_type);
+        for (idx, values) in points.iter().enumerate() {
+            let values = values
+                .iter()
+                .map(|value| json!({"lon": value.lon.0, "lat": value.lat.0}))
+                .collect();
+            let values = serde_json::Value::Array(values);
+            builder
+                .add_point(idx as PointOffsetType, &[&values])
+                .unwrap();
+        }
+        let index = builder.finalize().unwrap();
+
+        let check = |condition: FieldCondition, shape: &dyn CheckGeoPoint| {
+            let matching: Vec<PointOffsetType> = points
+                .iter()
+                .positions(|values| values.iter().any(|value| shape.check_point(value)))
+                .map(|idx| idx as PointOffsetType)
+                .collect();
+            assert!((100..3900).contains(&matching.len()), "{}", matching.len());
+            assert_eq!(filtered_points(&index, &condition), matching);
+        };
+        let geo_box = GeoBoundingBox {
+            top_left: place(-0.5, 0.6),
+            bottom_right: place(0.3, -0.4),
+        };
+        check(condition_for_geo_box("test", geo_box), &geo_box);
+        let circle = GeoRadius {
+            center,
+            radius: OrderedFloat(2.5),
+        };
+        check(condition_for_geo_radius("test", circle), &circle);
+        if center == NYC {
+            // A corner that points inwards
+            let corners = [
+                (-0.8, -0.8),
+                (0.0, 0.1),
+                (0.8, -0.8),
+                (0.6, 0.9),
+                (-0.8, 0.5),
+            ];
+            let polygon = build_polygon(
+                corners
+                    .iter()
+                    .chain(&corners[..1])
+                    .map(|&(x, y)| (place(x, y).lon.0, place(x, y).lat.0))
+                    .collect(),
+            );
+            let shape = polygon.convert();
+            check(condition_for_geo_polygon("test", polygon), &shape);
+        }
+    }
+}
+
+/// Values on the edges of the map are in the cells of the opposite edge.
+#[rstest]
+#[case(IndexType::Mutable)]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn filtering_on_the_edges_of_the_map(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    let points = [
+        (0.0, 90.0),
+        (120.0, 90.0),
+        (0.0, -90.0),
+        (180.0, 10.0),
+        (-180.0, 10.0),
+        (0.0, 10.0),
+    ]
+    .map(|(lon, lat)| GeoPoint::new_unchecked(lon, lat));
+    let (mut builder, _temp_dir, _db) = create_builder(index_type);
+    for (idx, value) in points.iter().enumerate() {
+        let value = json!({"lon": value.lon.0, "lat": value.lat.0});
+        builder
+            .add_point(idx as PointOffsetType, &[&value])
+            .unwrap();
+    }
+    let index = builder.finalize().unwrap();
+
+    let circle = |lon, lat| GeoRadius {
+        center: GeoPoint::new_unchecked(lon, lat),
+        radius: OrderedFloat(12_000_000.0),
+    };
+    for (circle, expected) in [
+        (circle(0.0, 10.0), vec![0, 1, 2, 5]),
+        (circle(180.0, 10.0), vec![0, 1, 2, 3, 4]),
+    ] {
+        let matching: Vec<PointOffsetType> = points
+            .iter()
+            .positions(|value| circle.check_point(value))
+            .map(|idx| idx as PointOffsetType)
+            .collect();
+        assert_eq!(matching, expected);
+        let condition = condition_for_geo_radius("test", circle);
+        assert_eq!(filtered_points(&index, &condition), matching);
+    }
+}
+
+/// A cold index tells the points of a large shape without their values.
+#[test]
+fn geohashes_tell_what_is_inside() {
+    let _scope = ambient::test_guard();
+    let (index, _temp_dir, _db) = build_random_index(2000, 1, IndexType::OnDisk);
+    let shape = GeoBoundingBox {
+        top_left: GeoPoint::new_unchecked(-60.0, 60.0),
+        bottom_right: GeoPoint::new_unchecked(100.0, -45.0),
+    };
+    let hashes = rectangle_hashes(&shape, GEO_QUERY_MAX_REGION).unwrap();
+    let (inside, unknown) = index
+        .points_by_cell(hashes, &|hash| place_of_cell(&shape, hash))
+        .unwrap();
+    let matching = filtered_points(&index, &condition_for_geo_box("test", shape));
+    assert!((300..1700).contains(&matching.len()));
+    assert_eq!(inside.into_iter().sorted().collect_vec(), matching);
+    assert!(unknown.is_empty());
 }
 
 #[rstest]
@@ -1387,7 +1541,8 @@ fn test_on_disk_filter_reports_unreadable_values() {
         "test",
         GeoRadius {
             center: BERLIN,
-            radius: OrderedFloat(50_000.0),
+            // So small that the geohash of the point does not tell that it is inside
+            radius: OrderedFloat(0.5),
         },
     );
 

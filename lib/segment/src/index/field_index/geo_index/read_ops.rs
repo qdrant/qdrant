@@ -24,6 +24,7 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 
 use super::GEO_QUERY_MAX_REGION;
+use super::cell_checks::{CellPlace, CheckGeoCell, place_of_cell};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::geo_hash::{
     GeoHash, circle_hashes, common_hash_prefix, geo_hash_to_box, polygon_hashes,
@@ -90,6 +91,21 @@ pub trait GeoIndexRead {
         &self,
         values: Vec<GeoHash>,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + '_>>;
+
+    /// The points covered by any of the given hash prefixes, in two parts: those with a value in a
+    /// cell of the full precision that `place_of` tells to be inside, and those with a value it
+    /// cannot tell of. A point of several values can be in both parts, and repeat in each.
+    ///
+    /// Only a variant that reads values from storage tells the cells apart: the values of the
+    /// others are as cheap to check. Those return all points as ones that are yet to be checked.
+    fn points_by_cell(
+        &self,
+        hashes: Vec<GeoHash>,
+        place_of: &dyn Fn(GeoHash) -> CellPlace,
+    ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
+        let _ = place_of;
+        Ok((Vec::new(), self.iterator(hashes)?.collect()))
+    }
 
     /// Materialise (geohash, points_count) pairs filtered by `filter`. The
     /// Storage variant pushes the filter down to its IO layer; the in-memory
@@ -312,14 +328,27 @@ pub(super) fn filter_into<G: GeoIndexRead + ?Sized>(
     Ok(false)
 }
 
+/// Pushes the points with a value in `shape`, which the regions `geo_hashes` cover. Reads the values
+/// only of the points whose geohash does not tell.
 fn push_matching<G: GeoIndexRead + ?Sized>(
     geo: &G,
     geo_hashes: Vec<GeoHash>,
-    shape: &impl CheckGeoPoint,
+    shape: &impl CheckGeoCell,
     sink: &mut impl PointSink,
 ) -> OperationResult<()> {
+    let (mut inside, mut unknown) =
+        geo.points_by_cell(geo_hashes, &|hash| place_of_cell(shape, hash))?;
+    if geo.max_values_per_point() > 1 {
+        // Every point once, as from an index in RAM
+        for points in [&mut inside, &mut unknown] {
+            points.sort_unstable();
+            points.dedup();
+        }
+        unknown.retain(|point| inside.binary_search(point).is_err());
+    }
+    sink.extend_from_slice(&inside);
     geo.for_each_matching_value(
-        geo.iterator(geo_hashes)?.map(|point| (point, point)),
+        unknown.into_iter().map(|point| (point, point)),
         |value| shape.check_point(value),
         |point, matched| {
             if matched {

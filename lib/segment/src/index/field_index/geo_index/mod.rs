@@ -1,4 +1,5 @@
 mod builders;
+mod cell_checks;
 pub mod immutable_geo_index;
 pub mod mutable_geo_index;
 pub mod on_disk_geo_index;
@@ -16,6 +17,7 @@ use common::universal_io::{MmapFile, MmapFs, UserData};
 use mutable_geo_index::InMemoryGeoIndex;
 
 pub use self::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
+use self::cell_checks::CellPlace;
 use self::immutable_geo_index::ImmutableGeoIndex;
 use self::mutable_geo_index::MutableGeoIndex;
 use self::on_disk_geo_index::OnDiskGeoIndex;
@@ -203,6 +205,18 @@ impl GeoIndexRead for GeoIndex {
             GeoIndex::Mutable(index) => GeoIndexRead::iterator(index, values),
             GeoIndex::Immutable(index) => GeoIndexRead::iterator(index, values),
             GeoIndex::OnDisk(index) => GeoIndexRead::iterator(index, values),
+        }
+    }
+
+    fn points_by_cell(
+        &self,
+        hashes: Vec<GeoHash>,
+        place_of: &dyn Fn(GeoHash) -> CellPlace,
+    ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
+        match self {
+            GeoIndex::Mutable(index) => GeoIndexRead::points_by_cell(index, hashes, place_of),
+            GeoIndex::Immutable(index) => GeoIndexRead::points_by_cell(index, hashes, place_of),
+            GeoIndex::OnDisk(index) => GeoIndexRead::points_by_cell(index, hashes, place_of),
         }
     }
 

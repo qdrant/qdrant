@@ -80,10 +80,33 @@ pub(super) fn merge_postings<'b>(
     checkers.into_iter().flatten().collect()
 }
 
+/// Whether a cold index answers `condition` by reading its geohashes: a sequential entry and an id
+/// per match, and the values of the matches next to the border of the shape. An index in RAM checks
+/// the value of every match.
+pub(super) fn reads_geohashes(condition: &FieldCondition) -> bool {
+    let FieldCondition {
+        key: _,
+        r#match,
+        range,
+        geo_bounding_box,
+        geo_radius,
+        geo_polygon,
+        values_count,
+        is_empty,
+        is_null,
+    } = condition;
+    (geo_bounding_box.is_some() || geo_radius.is_some() || geo_polygon.is_some())
+        && r#match.is_none()
+        && range.is_none()
+        && values_count.is_none()
+        && is_empty.is_none()
+        && is_null.is_none()
+}
+
 /// Whether the index answers `condition` by reading posting lists or sorted values,
 /// so that reading it up front costs about one sequential entry per match. Geo conditions
-/// re-check every point of the matching geohash cells and `values_count` scans points,
-/// so those stay per-point checks.
+/// do so in part, see [`reads_geohashes`], and `values_count` scans points, so those stay
+/// per-point checks, but for the geo conditions of a consumer that checks points one at a time.
 pub(super) fn reads_posting_list(condition: &FieldCondition) -> bool {
     let FieldCondition {
         key: _,

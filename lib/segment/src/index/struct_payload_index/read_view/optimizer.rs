@@ -6,7 +6,8 @@ use itertools::Itertools;
 
 use super::StructPayloadIndexReadView;
 use super::materialization::{
-    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, reads_posting_list,
+    ConvertedCondition, MaterializationHint, PostingMerge, merge_postings, reads_geohashes,
+    reads_posting_list,
 };
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
@@ -16,6 +17,7 @@ use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
 };
+use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::query_optimization::point_set::{PointSet, PointSetBuilder, PointSetContext};
@@ -377,7 +379,11 @@ where
         hint: MaterializationHint<'_>,
     ) -> OperationResult<Option<PointSet>> {
         let expected_checks = hint.expected_checks;
-        if !reads_posting_list(condition) {
+        let by_geohashes = match expected_checks {
+            ExpectedChecks::Serial => reads_geohashes(condition),
+            ExpectedChecks::Batched { count: _ } => false,
+        };
+        if !reads_posting_list(condition) && !by_geohashes {
             return Ok(None);
         }
         let Some(indexes) = self.field_indexes.get(&condition.key) else {

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
 
+use super::super::cell_checks::CellPlace;
 use super::super::read_ops::GeoIndexRead;
 use super::OnDiskGeoIndex;
 use crate::common::operation_error::OperationResult;
@@ -74,6 +75,14 @@ impl<S: UniversalRead> GeoIndexRead for OnDiskGeoIndex<S> {
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + '_>> {
         let points = self.all_points(values)?;
         Ok(Box::new(points.into_iter()))
+    }
+
+    fn points_by_cell(
+        &self,
+        hashes: Vec<GeoHash>,
+        place_of: &dyn Fn(GeoHash) -> CellPlace,
+    ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
+        OnDiskGeoIndex::points_by_cell(self, hashes, place_of)
     }
 
     fn points_per_hash_filtered(

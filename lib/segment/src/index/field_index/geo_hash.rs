@@ -284,6 +284,40 @@ pub fn geo_hash_to_box(geo_hash: GeoHash) -> GeoBoundingBox {
     }
 }
 
+/// The south-west corner of the cell of a geohash of the full length, `None` for a shorter one.
+///
+/// The same as the corner of [`geo_hash_to_box`], for the many hashes of a list.
+pub fn corner_of_full_hash(hash: GeoHash) -> Option<GeoPoint> {
+    if hash.len() != GeoHash::MAX_LEN {
+        return None;
+    }
+    // Bits of the longitude and the latitude take turns, a longitude bit first
+    const BITS_OF_EACH: u32 = GeoHash::MAX_LEN as u32 * GeoHash::CHAR_BITS / 2;
+    let bits = hash.0 >> GeoHash::LEN_BITS;
+    let lon = every_other_bit(bits >> 1) as f64 / f64::from(1u32 << BITS_OF_EACH);
+    let lat = every_other_bit(bits) as f64 / f64::from(1u32 << BITS_OF_EACH);
+    let within = |range: Range<f64>, share: f64| range.start + (range.end - range.start) * share;
+    Some(GeoPoint {
+        lon: OrderedFloat(within(LON_RANGE, lon)),
+        lat: OrderedFloat(within(LAT_RANGE, lat)),
+    })
+}
+
+/// Bits 0, 2, 4 and so on of `bits`, next to each other.
+fn every_other_bit(bits: u64) -> u64 {
+    let mut bits = bits & 0x5555_5555_5555_5555;
+    for (shift, mask) in [
+        (1, 0x3333_3333_3333_3333),
+        (2, 0x0f0f_0f0f_0f0f_0f0f),
+        (4, 0x00ff_00ff_00ff_00ff),
+        (8, 0x0000_ffff_0000_ffff),
+        (16, 0x0000_0000_ffff_ffff),
+    ] {
+        bits = (bits | (bits >> shift)) & mask;
+    }
+    bits
+}
+
 #[derive(Debug)]
 struct GeohashBoundingBox {
     north_west: GeoHash,
@@ -878,6 +912,27 @@ mod tests {
         expected.sort_unstable();
         geo_area.sort_unstable();
         assert_eq!(geo_area, expected);
+    }
+
+    #[test]
+    fn corner_of_a_full_hash_is_that_of_its_box() {
+        for (lon, lat) in [
+            (BERLIN.lon.0, BERLIN.lat.0),
+            (NYC.lon.0, NYC.lat.0),
+            (0.0, 0.0),
+            (-180.0, -90.0),
+            (179.999_999_9, 89.999_999_9),
+            (-0.000_001, 0.000_001),
+        ] {
+            let hash = encode_max_precision(lon, lat).unwrap();
+            let corner = corner_of_full_hash(hash).unwrap();
+            let cell = geo_hash_to_box(hash);
+            assert!((corner.lon.0 - cell.top_left.lon.0).abs() < 1e-9);
+            assert!((corner.lat.0 - cell.bottom_right.lat.0).abs() < 1e-9);
+            assert!((0.0..4e-7).contains(&(lon - corner.lon.0)), "{lon}");
+            assert!((0.0..2e-7).contains(&(lat - corner.lat.0)), "{lat}");
+            assert!(corner_of_full_hash(hash.truncate(11)).is_none());
+        }
     }
 
     #[test]

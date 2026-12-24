@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -18,6 +20,7 @@ use common::universal_io::{
 use fs_err as fs;
 use memmap2::MmapMut;
 
+use super::super::cell_checks::CellPlace;
 use super::super::mutable_geo_index::InMemoryGeoIndex;
 use super::{
     COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH, OnDiskGeoIndex, POINTS_MAP,
@@ -32,6 +35,15 @@ use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::geo_hash::{GeoHash, GeoHashRaw};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
 use crate::types::{GeoPoint, Memory};
+
+/// Entries of `points_map` to read at once, a megabyte of them, when it is known which to read.
+const ENTRIES_PER_CHUNK: usize = (1 << 20) / size_of::<PointKeyValue>();
+
+/// Ids between two ranges to read rather than to begin another read after them: 32 KB.
+const IDS_TO_READ_OVER: u32 = (32 << 10) / size_of::<PointOffsetType>() as u32;
+
+/// Entries between two regions to read rather than to begin another read after them: 64 KB.
+const ENTRIES_TO_READ_OVER: usize = (64 << 10) / size_of::<PointKeyValue>();
 
 impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn build(
@@ -497,10 +509,106 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     /// Return all unique point IDs which have any of the geo-hash prefixes.
     pub(in super::super) fn all_points(
         &self,
-        mut geo_hashes: Vec<GeoHash>,
+        geo_hashes: Vec<GeoHash>,
     ) -> OperationResult<AHashSet<PointOffsetType>> {
+        // 128 - Guesstimate to avoid extra allocations on first iterations
+        let mut ranges: Vec<Range<u32>> = Vec::with_capacity(128);
+        self.for_each_entry(geo_hashes, |_, ids| ranges.push(ids))?;
+        // Unique, non-deleted point ids
+        let mut points = AHashSet::new();
+        self.read_ids(ranges, |id| {
+            points.insert(id);
+        })?;
+        Ok(points)
+    }
+
+    /// The points with a value in any of the geo-hash prefixes, in two parts: those with a value
+    /// in a cell inside a shape, and those with a value in a cell next to its border. A point of
+    /// several values can be in both, and repeat in each.
+    pub(in super::super) fn points_by_cell(
+        &self,
+        geo_hashes: Vec<GeoHash>,
+        place_of: impl Fn(GeoHash) -> CellPlace,
+    ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
+        let (mut inside, mut unknown): (Vec<Range<u32>>, Vec<Range<u32>>) = Default::default();
+        self.for_each_entry(geo_hashes, |hash, ids| {
+            let ranges = match place_of(hash) {
+                CellPlace::Inside => &mut inside,
+                CellPlace::NearBorder => &mut unknown,
+                CellPlace::Outside => return,
+            };
+            // The ids of the entries lie one after another
+            match ranges.last_mut() {
+                Some(last) if last.end == ids.start => last.end = ids.end,
+                Some(_) | None => ranges.push(ids),
+            }
+        })?;
+        let points_of = |ranges: Vec<Range<u32>>| -> OperationResult<Vec<PointOffsetType>> {
+            let mut points = Vec::with_capacity(ranges.iter().map(ExactSizeIterator::len).sum());
+            self.read_ids(ranges, |id| points.push(id))?;
+            Ok(points)
+        };
+        Ok((points_of(inside)?, points_of(unknown)?))
+    }
+
+    /// Passes the ids of the points that are not deleted from the ascending `ranges` of
+    /// `points_map_ids` to `f`.
+    fn read_ids(
+        &self,
+        ranges: Vec<Range<u32>>,
+        mut f: impl FnMut(PointOffsetType),
+    ) -> OperationResult<()> {
+        // The ids to read at once, and the places of the ranges in them
+        let mut reads: Vec<(Range<u32>, Range<usize>)> = Vec::new();
+        for (place, ids) in ranges.iter().enumerate() {
+            match reads.last_mut() {
+                Some((read, places))
+                    if (read.start..=read.end.saturating_add(IDS_TO_READ_OVER))
+                        .contains(&ids.start) =>
+                {
+                    read.end = read.end.max(ids.end);
+                    places.end = place + 1;
+                }
+                Some(_) | None => reads.push((ids.clone(), place..place + 1)),
+            }
+        }
+        let deleted = &self.storage.deleted;
+        self.storage.points_map_ids.read_batch(
+            reads
+                .iter()
+                .map(|(read, _)| ReadRange {
+                    byte_offset: u64::from(read.start) * size_of::<PointOffsetType>() as u64,
+                    length: u64::from(read.end.saturating_sub(read.start)),
+                })
+                .enumerate(),
+            Random,
+            |index, values| {
+                let (read, places) = &reads[index];
+                for ids in &ranges[places.clone()] {
+                    let from = (ids.start - read.start) as usize;
+                    values
+                        .iter()
+                        .skip(from)
+                        .take(ids.len())
+                        .copied()
+                        .filter(|&id| deleted.is_active(id))
+                        .for_each(&mut f);
+                }
+                UioResult::Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Passes every entry of `points_map` with any of the geo-hash prefixes to `f`, ascending: its
+    /// hash and its range of `points_map_ids`.
+    fn for_each_entry(
+        &self,
+        mut geo_hashes: Vec<GeoHash>,
+        mut f: impl FnMut(GeoHash, Range<u32>),
+    ) -> OperationResult<()> {
         if geo_hashes.is_empty() {
-            return Ok(AHashSet::default());
+            return Ok(());
         }
 
         let len = self.storage.points_map.len()?;
@@ -512,12 +620,10 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         // them can match any given entry.
         geo_hashes.dedup_by(|later, earlier| later.starts_with(*earlier));
 
-        let smallest_hash = *geo_hashes.first().unwrap();
-
         // The `points_map` file is sorted by geohash. We want to collect every
         // entry whose hash has any of `geo_hashes` as a prefix. Since entries
         // are sorted, the matching entries live between:
-        // - `start`: the first entry with geohash >= smallest_hash, and
+        // - `start`: the first entry with geohash >= the smallest prefix, and
         // - `end`:   the first entry whose geohash is strictly greater than
         //            the last prefix and is not covered by it.
         //
@@ -528,52 +634,68 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         // 0                             start                end           EOF
         // ├───────────────────────────────┼───────────────────┼─────────────┤
         // │<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<│..m..m.mm.....m.mmm│>>>>>>>>>>>>>│
-        // │ entries < smallest_hash       │ m = matching      │ past end    │
+        // │ entries < smallest prefix     │ m = matching      │ past end    │
         // └───────────────────────────────┴───────────────────┴─────────────┘
 
-        // Step 1: binary search to find the index of the `start` entry. With a
-        // block index available, this costs a single contiguous read of one
-        // block instead of `O(log n)` random reads.
-        let start_idx = if let Some(block_index) = &self.storage.points_map_block_index {
-            let block = block_index.find_block(|entry| entry.hash.normalize().cmp(&smallest_hash));
-            let entries = self.storage.points_map.read(
-                ReadRange {
-                    byte_offset: (block.start * size_of::<PointKeyValue>()) as u64,
-                    length: block.len() as u64,
-                },
-                Random,
-            )?;
-            let idx = entries
-                .binary_search_by(|entry| entry.hash.normalize().cmp(&smallest_hash))
-                .unwrap_or_else(|idx| idx);
-            (block.start + idx) as u64
+        // Step 1: find where the entries of the prefixes are, and split that
+        // into chunks. A block index tells the blocks of every prefix without
+        // a read. Otherwise a binary search finds `start`, and the end is met
+        // while reading.
+        let chunks: Vec<ReadRange> = if let Some(block_index) = &self.storage.points_map_block_index
+        {
+            let mut spans: Vec<Range<usize>> = Vec::with_capacity(geo_hashes.len());
+            for &prefix in &geo_hashes {
+                let first = block_index.find_block(|entry| entry.hash.normalize().cmp(&prefix));
+                let last = block_index.find_block(|entry| {
+                    let hash = entry.hash.normalize();
+                    if hash.starts_with(prefix) {
+                        Ordering::Less
+                    } else {
+                        hash.cmp(&prefix)
+                    }
+                });
+                match spans.last_mut() {
+                    Some(span) if first.start <= span.end + ENTRIES_TO_READ_OVER => {
+                        span.end = last.end;
+                    }
+                    Some(_) | None => spans.push(first.start..last.end),
+                }
+            }
+            spans
+                .into_iter()
+                .flat_map(|span| {
+                    let end = span.end;
+                    span.step_by(ENTRIES_PER_CHUNK).map(move |start| ReadRange {
+                        byte_offset: (start * size_of::<PointKeyValue>()) as u64,
+                        length: (end - start).min(ENTRIES_PER_CHUNK) as u64,
+                    })
+                })
+                .collect()
         } else {
-            binary_search_by(0..len, |idx| {
+            let smallest_hash = geo_hashes[0];
+            let start_idx = binary_search_by(0..len, |idx| {
                 let range = ReadRange::one(idx * size_of::<PointKeyValue>() as u64);
                 let value = self.storage.points_map.read(range, Random)?;
                 OperationResult::Ok(value[0].hash.normalize().cmp(&smallest_hash))
             })?
-            .unwrap_or_else(|index| index)
-        };
-
-        // Step 2: read entries in chunks starting from `start`. Chunks may
-        // arrive out of order from the underlying IO, so we reorder them with
-        // `OrderingIterator` before inspecting their contents; this lets us
-        // stop reading as soon as we walk past the last prefix.
-        let chunks = self.storage.points_map.read_iter(
+            .unwrap_or_else(|index| index);
             ReadRange {
                 byte_offset: start_idx * size_of::<PointKeyValue>() as u64,
                 length: len - start_idx,
             }
             .iter_autochunks::<PointKeyValue>()
-            .enumerate(),
-            Sequential,
-        )?;
+            .collect()
+        };
 
+        // Step 2: read the chunks. They may arrive out of order from the
+        // underlying IO, so we reorder them with `OrderingIterator` before
+        // inspecting their contents; this lets us stop reading as soon as we
+        // walk past the last prefix.
+        let chunks = self
+            .storage
+            .points_map
+            .read_iter(chunks.into_iter().enumerate(), Sequential)?;
         let ordered_chunks = OrderingIterator::new(chunks);
-
-        // 128 - Guesstimate to avoid extra allocations on first iterations
-        let mut point_map_ranges: Vec<ReadRange> = Vec::with_capacity(128);
 
         // `prefix_cursor` tracks the largest prefix <= current entry's hash.
         // Since entries are processed in sorted order and prefixes are sorted
@@ -594,12 +716,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
                 let current_prefix = geo_hashes[prefix_cursor];
 
                 if hash.starts_with(current_prefix) {
-                    point_map_ranges.push(ReadRange {
-                        byte_offset: u64::from(entry.ids_start)
-                            * size_of::<PointOffsetType>() as u64,
-                        length: u64::from(entry.ids_end.saturating_sub(entry.ids_start)),
-                    });
-                } else if prefix_cursor + 1 == geo_hashes.len() {
+                    f(hash, entry.ids_start..entry.ids_end);
+                } else if prefix_cursor + 1 == geo_hashes.len() && hash > current_prefix {
                     // Past the last prefix with no match: no further entry
                     // can start with any prefix, so we're done.
                     break 'outer;
@@ -607,20 +725,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             }
         }
 
-        // Step 3: read the collected ranges and accumulate unique,
-        // non-deleted point ids.
-        let mut points = AHashSet::new();
-        let deleted = &self.storage.deleted;
-        self.storage.points_map_ids.read_batch(
-            point_map_ranges.into_iter().enumerate(),
-            Random,
-            |_idx, values| {
-                points.extend(values.iter().copied().filter(|&id| deleted.is_active(id)));
-                UioResult::Ok(())
-            },
-        )?;
-
-        Ok(points)
+        Ok(())
     }
 
     pub fn points_count(&self) -> usize {
