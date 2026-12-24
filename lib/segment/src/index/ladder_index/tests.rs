@@ -85,7 +85,11 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
         let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vector.as_slice().into());
         let op_num = row as u64 + 1;
         source.upsert_point(op_num, point_id(row), vectors).unwrap();
-        let payload = json!({"group": format!("g{}", row % GROUPS), "rank": row});
+        let payload = json!({
+            "group": format!("g{}", row % GROUPS),
+            "rank": row,
+            "place": {"lon": longitude(row), "lat": 0.0},
+        });
         let payload = serde_json::from_value(payload).unwrap();
         source
             .set_full_payload(op_num, point_id(row), &payload)
@@ -110,6 +114,7 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             "rank",
             json!({"type": "integer", "lookup": false, "range": true, "memory": "cold"}),
         ),
+        ("place", json!({"type": "geo", "memory": "cold"})),
     ] {
         builder.add_indexed_field(
             JsonPath::new(field),
@@ -120,6 +125,20 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
     let segment = builder.build_for_test(segments_path);
     segment.flush(true).unwrap();
     segment
+}
+
+/// The longitude of a row: spread evenly over the globe, in an order of its own.
+fn longitude(row: usize) -> f64 {
+    (row * 7 % POINTS) as f64 / POINTS as f64 * 360.0 - 180.0
+}
+
+/// A filter on the points in this share of the longitudes. Its index is asked point by point.
+fn west_of(share: f64) -> Filter {
+    let bounds = json!({
+        "top_left": {"lon": -180.0, "lat": 80.0},
+        "bottom_right": {"lon": share * 360.0 - 180.0, "lat": -80.0},
+    });
+    serde_json::from_value(json!({"must": [{"key": "place", "geo_bounding_box": bounds}]})).unwrap()
 }
 
 /// The external id of a row: unlike its offset, a UUID for every third row.
@@ -261,12 +280,14 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         leaf_bytes: default_knobs.leaf_bytes,
         point_requests: default_knobs.point_requests,
         coverage: default_knobs.coverage,
+        wide_answers: default_knobs.wide_answers,
     };
     let no_budget = LadderFilterKnobs {
         narrow_bytes: 0,
         leaf_bytes: 0,
         point_requests: default_knobs.point_requests,
         coverage: default_knobs.coverage,
+        wide_answers: default_knobs.wide_answers,
     };
     let plans = [
         (default_knobs, default_search),
@@ -306,6 +327,33 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         queries_by(FilterPlanKind::Records) - by_records,
         2 * queries.len() as u64
     );
+
+    // Filters whose index is asked about every point: the answers come back in another order. On
+    // their own and as one of two conditions
+    set_filter_knobs_for_test(no_budget);
+    for share in [0.3, 0.6, 0.9] {
+        let place = west_of(share);
+        let mut either = west_of(share);
+        either.should = either.must.take();
+        either
+            .should
+            .as_mut()
+            .unwrap()
+            .extend(group.must.clone().unwrap());
+        for filter in [&place, &either] {
+            let mut hits = 0;
+            for query in &queries {
+                let expected = search(&segment, query, Some(filter), Some(&exact));
+                let found = search(&segment, query, Some(filter), None);
+                hits += found.iter().filter(|id| expected.contains(id)).count();
+            }
+            let recall = hits as f64 / (queries.len() * TOP) as f64;
+            assert!(
+                recall >= 0.9,
+                "recall {recall} with {share} of the longitudes"
+            );
+        }
+    }
 
     // The same answers from a read-only segment read as from an object store: the records of
     // the leaves in one round, the final records of the candidates in another. Ids and
@@ -373,6 +421,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         leaf_bytes: 100_000,
         point_requests: POINTS / 10,
         coverage: default_knobs.coverage,
+        wide_answers: default_knobs.wide_answers,
     });
     let ranked_before = queries_by(FilterPlanKind::RankedPoints);
     let cold = ColdFs::new(&path);

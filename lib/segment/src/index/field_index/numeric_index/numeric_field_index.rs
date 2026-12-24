@@ -111,6 +111,9 @@ pub trait NumericFieldIndexRead {
     ) -> OperationResult<
         impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
     >;
+
+    /// Whether no point has several values. `false` too if the index cannot tell.
+    fn has_single_values(&self) -> bool;
 }
 
 impl<'a, I, F> NumericFieldIndexRead for NumericFieldIndexView<'a, I, F>
@@ -134,5 +137,13 @@ where
         impl DoubleEndedIterator<Item = OperationResult<(OrderValue, PointOffsetType)>> + '_,
     > {
         StreamRange::stream_range(self, range)
+    }
+
+    fn has_single_values(&self) -> bool {
+        let max_values = match self {
+            NumericFieldIndexView::IntIndex(index) => index.get_max_values_per_point(),
+            NumericFieldIndexView::FloatIndex(index) => index.get_max_values_per_point(),
+        };
+        max_values <= 1
     }
 }

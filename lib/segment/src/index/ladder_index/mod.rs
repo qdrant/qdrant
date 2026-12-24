@@ -24,6 +24,7 @@ pub mod env;
 mod final_code;
 mod index;
 mod leaves;
+mod matching;
 pub mod pca;
 pub mod points;
 mod projection;
@@ -34,6 +35,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 pub mod tree;
+mod wide;
 mod widest;
 
 pub use self::config::LadderConfig;

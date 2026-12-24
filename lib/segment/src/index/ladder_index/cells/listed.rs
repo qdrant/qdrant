@@ -138,7 +138,8 @@ impl Cells {
             } = leaf;
             records.extend(&listed.records[own_records.start as usize..own_records.end as usize]);
             for cell in &listed.cells[own_cells.start as usize..own_cells.end as usize] {
-                scorer.push(*leaf as usize, cell.cell as usize, cell.count, &mut groups);
+                let count = cell.count as f32;
+                scorer.push(*leaf as usize, cell.cell as usize, count, &mut groups);
                 cells.push(cell);
             }
         }

@@ -52,9 +52,9 @@ impl<'a> Scorer<'a> {
         }
     }
 
-    /// Adds `count` records of cell `cell` of leaf `leaf` to `groups`.
+    /// Adds `count` records (a whole number or an expected one) of cell `cell` of leaf `leaf` to `groups`.
     #[inline]
-    pub(super) fn push(&self, leaf: usize, cell: usize, count: u32, groups: &mut Groups) {
+    pub(super) fn push(&self, leaf: usize, cell: usize, count: f32, groups: &mut Groups) {
         let score = self.leaf_scores[leaf] + self.above.above_leaf(cell);
         let z = (f64::from(score) - self.middle) / self.width;
         let variance =
@@ -63,7 +63,7 @@ impl<'a> Scorer<'a> {
         groups
             .sharpness
             .push(1.0 / (variance.sqrt() * self.length).max(f32::MIN_POSITIVE));
-        groups.counts.push(count as f32);
+        groups.counts.push(count);
     }
 }
 
@@ -77,10 +77,15 @@ impl Groups {
     /// `t` such that the chances of all records add up to `wanted`. `None` when the scores say
     /// nothing (a query of zeros, for one).
     pub(super) fn chances(&self, wanted: f64) -> Option<Vec<f32>> {
+        self.chances_among(&self.counts, wanted)
+    }
+
+    /// The same with other numbers of records in the groups, `counts`.
+    pub(super) fn chances_among(&self, counts: &[f32], wanted: f64) -> Option<Vec<f32>> {
         let Self {
             scores,
             sharpness,
-            counts,
+            counts: _,
         } = self;
         let phi = &*PHI;
         let mut chances = vec![0f32; scores.len()];

@@ -1,10 +1,23 @@
 use super::super::tree::Tree;
 use super::chances::{Groups, Scorer};
+use super::passing::Passing;
 use super::stop::{Budget, Reads, stop};
 use super::table::Cells;
 
 /// Of the records a query is ready to miss, the share the last leaves scored may hold.
 const LAST_LEAVES_SHARE: f64 = 0.1;
+
+/// The leaves scored hold at least this many times the records wanted.
+const HELD_PER_WANTED: f64 = 2.0;
+
+/// The part of the records it is otherwise ready to miss that a query misses when none of those
+/// around it pass its filter.
+///
+/// The rest of a cell that a filter cuts into is farther from the query than the cell is, and the
+/// scores of the far cells tell less. At 10M points of 1,024 dimensions, with 40 to 90 of the 100
+/// clusters nearest to the query kept out, a coverage of 0.95 found 92.4 to 95.6 % of the 10
+/// nearest points, and one of 0.98 found 95.1 to 96.4 %.
+const LEAST_MISSED: f64 = 0.4;
 
 /// A query, as far as the cells need it.
 pub struct CellQuery<'a> {
@@ -15,6 +28,17 @@ pub struct CellQuery<'a> {
     /// The scores of all leaves.
     pub leaf_scores: &'a [f32],
     pub tree: &'a Tree,
+}
+
+/// What a query reads.
+#[derive(Debug, Default)]
+pub struct Chosen {
+    /// Records `(first, end)`, ascending. Empty when the scores say nothing (a query of zeros, for
+    /// one).
+    pub ranges: Vec<(u32, u32)>,
+    /// How many times harder than usual the query tries not to miss a record: above one, up to
+    /// `1 / LEAST_MISSED`, when its filter keeps out the points around it.
+    pub care: f64,
 }
 
 /// The cells of a leaf of the pool, scored.
@@ -35,13 +59,16 @@ impl Cells {
     /// pays for a request. The level is the highest one that covers what is wanted, or the lowest
     /// one the budget allows.
     ///
-    /// Empty when the scores say nothing (a query of zeros, for one).
+    /// With `passing`, only the records that pass count as wanted ones and are among those
+    /// `budget` wants. They are paid for with the others of their cells. The fewer of the records
+    /// around the query pass, next to all others, the more of the wanted ones it covers.
     pub fn choose(
         &self,
         query: &CellQuery<'_>,
         first_leaves: usize,
-        budget: Budget,
-    ) -> Vec<(u32, u32)> {
+        mut budget: Budget,
+        passing: Option<&Passing<'_>>,
+    ) -> Chosen {
         let leaves = self.leaves();
         let mut ranked: Vec<u32> = (0..leaves as u32).collect();
         let best_first = |a: &u32, b: &u32| {
@@ -53,8 +80,12 @@ impl Cells {
         let scorer = Scorer::new(self, query);
         let mut groups = Groups::default();
         let mut scored: Vec<Scored> = Vec::new();
-        let hardly_any = LAST_LEAVES_SHARE * (1.0 - budget.coverage) * budget.wanted;
         let mut next = first_leaves.clamp(1, leaves);
+        // All records of every scored cell; `groups` counts those that pass
+        let mut sizes: Vec<f32> = Vec::new();
+        let mut shares: Vec<f32> = Vec::new();
+        let mut held = 0f64;
+        let mut care = 1.0;
         let chances = loop {
             let before = groups.len();
             let rest = &mut ranked[scored.len()..];
@@ -67,9 +98,15 @@ impl Cells {
                 let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
                 let from = groups.len();
                 let first = cells.start;
+                if let Some(passing) = passing {
+                    passing.shares(cells.clone(), &mut shares);
+                }
                 for cell in cells {
-                    let records = self.first_record[cell + 1] - self.first_record[cell];
-                    scorer.push(leaf, cell, records, &mut groups);
+                    let records = (self.first_record[cell + 1] - self.first_record[cell]) as f32;
+                    let share = passing.map_or(1.0, |_| shares[cell - first]);
+                    scorer.push(leaf, cell, records * share, &mut groups);
+                    sizes.push(records);
+                    held += f64::from(records * share);
                 }
                 scored.push(Scored {
                     cells: from..groups.len(),
@@ -77,20 +114,30 @@ impl Cells {
                 });
             }
             let Some(chances) = groups.chances(budget.wanted) else {
-                return Vec::new();
+                return Chosen::default();
             };
+            if before == 0
+                && let Some(passing) = passing
+            {
+                let around = passing_around(&groups, &sizes, budget.wanted);
+                let missed = (around / f64::from(passing.everywhere)).clamp(LEAST_MISSED, 1.0);
+                budget.coverage = 1.0 - (1.0 - budget.coverage) * missed;
+                care = 1.0 / missed;
+            }
+            let hardly_any = LAST_LEAVES_SHARE * (1.0 - budget.coverage) * budget.wanted;
             let in_last: f64 = chances[before..]
                 .iter()
                 .zip(&groups.counts[before..])
                 .map(|(&chance, &count)| f64::from(chance * count))
                 .sum();
-            if next == leaves || in_last <= hardly_any {
+            let holds_enough = held >= HELD_PER_WANTED * budget.wanted;
+            if next == leaves || (holds_enough && in_last <= hardly_any) {
                 break chances;
             }
             next = (2 * next).min(leaves);
         };
         let counts = &groups.counts;
-        let records: f64 = counts.iter().map(|&count| f64::from(count)).sum();
+        let records: f64 = sizes.iter().map(|&size| f64::from(size)).sum();
 
         let reads_at = |level: f64| {
             let mut reads = Reads::default();
@@ -98,7 +145,7 @@ impl Cells {
                 let gains = leaf
                     .cells
                     .clone()
-                    .map(|cell| counts[cell] * (chances[cell] - level as f32));
+                    .map(|cell| counts[cell] * chances[cell] - sizes[cell] * level as f32);
                 let Some((gain, from, to)) = best_range(gains) else {
                     continue;
                 };
@@ -120,8 +167,25 @@ impl Cells {
             .found
             .ranges;
         found.sort_unstable();
-        join_near(&found, budget.request)
+        Chosen {
+            ranges: join_near(&found, budget.request),
+            care,
+        }
     }
+}
+
+/// The share that passes a filter of the `count` records nearest to the query. The `groups` count
+/// the records that pass, and `sizes` all of them.
+fn passing_around(groups: &Groups, sizes: &[f32], count: f64) -> f64 {
+    let Some(chances) = groups.chances_among(sizes, count) else {
+        return 1.0;
+    };
+    let near = |counts: &[f32]| -> f64 {
+        let near = counts.iter().zip(&chances);
+        near.map(|(&count, &chance)| f64::from(count * chance))
+            .sum()
+    };
+    near(&groups.counts) / near(sizes).max(f64::MIN_POSITIVE)
 }
 
 /// Joins ranges when reading the records between them costs no more than another `request`.

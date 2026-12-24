@@ -52,6 +52,11 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead
             self.element_map,
         ))
     }
+
+    fn has_single_values(&self) -> bool {
+        // The inner index knows the values of an element, not how many elements a point has
+        false
+    }
 }
 
 /// Order-by view of any field index: a flattened one, or a per-element one.
@@ -88,5 +93,12 @@ impl<N: NumericFieldIndexRead, M: ElementMapRead> NumericFieldIndexRead for Nume
             }
             NumericView::Nested(index) => Either::Right(index.stream_range(range)?),
         })
+    }
+
+    fn has_single_values(&self) -> bool {
+        match self {
+            NumericView::Plain(index) => index.has_single_values(),
+            NumericView::Nested(index) => index.has_single_values(),
+        }
     }
 }

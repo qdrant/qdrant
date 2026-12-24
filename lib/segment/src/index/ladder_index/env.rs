@@ -60,22 +60,22 @@ thread_local! {
 static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
     RwLock::new(LadderSearchKnobs {
         probe_leaves: env_usize(PROBE_LEAVES_ENV, 32),
-        stage2_factor: env_usize(STAGE2_FACTOR_ENV, 16),
+        stage2_factor: env_usize(STAGE2_FACTOR_ENV, 32),
         rescore_factor: env_usize(RESCORE_FACTOR_ENV, 4),
         cell_pool: env_usize(CELL_POOL_ENV, 8),
         coverage: env_usize(COVERAGE_ENV, 950),
     })
 });
 
-/// What a search may read, in bytes: a filtered one, but for `leaf_bytes`. Byte budgets and not shares of the index, so
-/// they mean the same for any index size.
+/// What a search with a filter may read, in bytes. Byte budgets and not shares of the index, so they
+/// mean the same for any index size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LadderFilterKnobs {
     /// A filter expected to leave at most this many bytes of final records is answered by
     /// reading the final records of all its points, unless that takes many requests.
     pub narrow_bytes: usize,
-    /// Leaf records a search reads at most, unless the leaves to probe hold more. Under a filter the
-    /// leaves grow in number as it leaves fewer points, up to this.
+    /// Leaf records a search reads at most, unless the leaves to probe hold more. A filtered one that
+    /// reads cells stops when it covers what it looks for, and may spend several times as much.
     pub leaf_bytes: usize,
     /// Requests a filtered search spends at most on the stage codes of single points, when the
     /// points of the filter are scattered and the leaves it needs do not fit their budget.
@@ -84,12 +84,39 @@ pub struct LadderFilterKnobs {
     /// the records of the points of a filter by their cells. For the default number of leaves to
     /// probe: a request for more of them misses fewer points.
     pub coverage: usize,
+    /// How the points of a filter that leaves many of them get known.
+    pub wide_answers: WideAnswers,
+}
+
+/// Where the answers of a filter that leaves many points come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WideAnswers {
+    /// The cheaper of the two.
+    Cheapest,
+    /// The lists of the points of its conditions, unless some condition has none.
+    Listed,
+    /// The payload index is asked about the best candidates, and the lists are read only if too few
+    /// of those pass.
+    Asked,
+}
+
+fn wide_answers() -> WideAnswers {
+    match std::env::var(WIDE_ANSWERS_ENV).as_deref() {
+        Ok("listed") => WideAnswers::Listed,
+        Ok("asked") => WideAnswers::Asked,
+        Ok(other) => {
+            log::warn!("ignoring {WIDE_ANSWERS_ENV}={other:?}");
+            WideAnswers::Cheapest
+        }
+        Err(_) => WideAnswers::Cheapest,
+    }
 }
 
 const FILTER_COVERAGE_ENV: &str = "QDRANT_LADDER_FILTER_COVERAGE";
 const POINT_REQUESTS_ENV: &str = "QDRANT_LADDER_FILTER_POINT_REQUESTS";
 const NARROW_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_NARROW_BYTES";
 const FILTER_LEAF_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_LEAF_BYTES";
+const WIDE_ANSWERS_ENV: &str = "QDRANT_LADDER_FILTER_WIDE_ANSWERS";
 
 static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
     RwLock::new(LadderFilterKnobs {
@@ -97,6 +124,7 @@ static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
         leaf_bytes: env_usize(FILTER_LEAF_BYTES_ENV, 32 << 20),
         point_requests: env_usize(POINT_REQUESTS_ENV, 2048),
         coverage: env_usize(FILTER_COVERAGE_ENV, 990),
+        wide_answers: wide_answers(),
     })
 });
 

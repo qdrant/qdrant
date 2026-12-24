@@ -9,7 +9,7 @@ use common::universal_io::{
     CachedReadFs, OpenOptions, Populate, ReadRange, UniversalRead, UniversalReadFs, read_whole_via,
 };
 
-use super::cells::{Cells, cell_dirs};
+use super::cells::{CellPoints, Cells, cell_dirs};
 use super::codes::Coder;
 use super::config::{
     LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
@@ -40,6 +40,8 @@ pub struct LadderData<S: UniversalRead> {
     /// once a search needed it.
     point_map_file: S,
     point_map: OnceLock<Vec<u32>>,
+    /// The points by cell, once a search needed them.
+    cell_points: OnceLock<CellPoints>,
     /// Final records by point offset.
     pub(super) finals: S,
 }
@@ -57,6 +59,7 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             point_codes: _,
             point_map_file: _,
             point_map: _,
+            cell_points: _,
             finals: _,
         } = self;
         f.debug_struct("LadderData")
@@ -249,6 +252,7 @@ impl<S: UniversalRead> LadderData<S> {
             point_codes,
             point_map_file,
             point_map: OnceLock::new(),
+            cell_points: OnceLock::new(),
             finals,
         })
     }
@@ -315,6 +319,22 @@ impl<S: UniversalRead> LadderData<S> {
         }
     }
 
+    /// The points whose own records are in every cell. The first call reads the map of points and
+    /// keeps both in RAM. `None` if the index does not know the records or has no cells.
+    pub(super) fn cell_points(&self) -> OperationResult<Option<&CellPoints>> {
+        let Some(cells) = &self.cells else {
+            return Ok(None);
+        };
+        match self.config.point_map {
+            PointMap::Leaves => Ok(None),
+            PointMap::Records => {
+                let map = self.point_map()?;
+                let points = self.cell_points.get_or_init(|| CellPoints::new(map, cells));
+                Ok(Some(points))
+            }
+        }
+    }
+
     pub fn config(&self) -> &LadderConfig {
         &self.config
     }
@@ -328,5 +348,6 @@ impl<S: UniversalRead> LadderData<S> {
             + self.router.ram_bytes()
             + self.cells.as_ref().map_or(0, Cells::ram_bytes)
             + self.point_map.get().map_or(0, Vec::len) * size_of::<u32>()
+            + self.cell_points.get().map_or(0, CellPoints::ram_bytes)
     }
 }

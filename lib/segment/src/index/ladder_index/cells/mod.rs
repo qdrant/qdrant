@@ -18,14 +18,16 @@ mod choose;
 mod codes;
 mod divide;
 mod listed;
+mod passing;
 mod stop;
 mod strays;
 mod table;
 
-pub use self::choose::CellQuery;
+pub use self::choose::{CellQuery, Chosen};
 pub use self::codes::cell_dirs;
 pub use self::divide::{Divided, divide};
 pub use self::listed::Listed;
+pub use self::passing::{CellPoints, Passing};
 pub use self::stop::Budget;
 pub use self::table::Cells;
 
@@ -74,17 +76,19 @@ mod tests {
     #[test]
     fn cells_find_more_than_whole_leaves() {
         const PROBE: usize = 2;
+        const BLOBS: usize = 400;
         const TOP: usize = 40;
         let (dim, count, leaves) = (64usize, 8000usize, 60usize);
         for length in [1.0f32, 12.0] {
-            let rows = blobs(dim, count + 40, 400, length, 21);
+            let rows = blobs(dim, count + 40, BLOBS, length, 21);
             let (rows, queries) = rows.split_at(count * dim);
             let points = Matrix { dim, rows };
             let stopped = AtomicBool::new(false);
             let pca = pca(&points, count, 1);
             let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
             let laid_out = lay_out(&points, leaves, 1.0, 7, &stopped).unwrap();
-            let mut whole = laid_out.own;
+            let own = laid_out.own;
+            let mut whole = own.clone();
             for (point, leaf) in laid_out.copies {
                 whole[leaf as usize].push(point);
             }
@@ -168,19 +172,22 @@ mod tests {
                         wanted: 2.0 * TOP as f64,
                         coverage,
                     };
-                    *found += held(&cells.choose(&query, first_leaves, budget));
+                    *found += held(&cells.choose(&query, first_leaves, budget, None).ranges);
                 }
                 // More than the price of the best leaves allows
-                let chosen = cells.choose(
-                    &query,
-                    6 * PROBE,
-                    Budget {
-                        request: 100.0,
-                        cost: f64::from(cost(&best)),
-                        wanted: 2.0 * TOP as f64,
-                        coverage: 1.0,
-                    },
-                );
+                let chosen = cells
+                    .choose(
+                        &query,
+                        6 * PROBE,
+                        Budget {
+                            request: 100.0,
+                            cost: f64::from(cost(&best)),
+                            wanted: 2.0 * TOP as f64,
+                            coverage: 1.0,
+                        },
+                        None,
+                    )
+                    .ranges;
                 assert!(chosen.iter().all(|(first, end)| first < end));
                 assert!(chosen.windows(2).all(|pair| pair[0].1 < pair[1].0));
                 assert!(cost(&chosen) <= cost(&best), "over the budget");
@@ -195,6 +202,73 @@ mod tests {
             assert!(nearly_all > 0.9, "{shares:?}");
             // The leaves scored grow in number until the rest does not matter
             assert!(from_one_leaf > nearly_all - 0.02, "{shares:?}");
+
+            // A filter that keeps out the blobs around the query: the cells near it look good but
+            // hold nothing of use, and only the points themselves tell that
+            const CUT_BLOBS: usize = 80;
+            let mut own_records = vec![u32::MAX; count];
+            for (leaf, own) in own.iter().enumerate() {
+                for record in offsets[leaf]..offsets[leaf + 1] {
+                    let point = records[record as usize];
+                    if own.contains(&point) {
+                        own_records[point as usize] = record;
+                    }
+                }
+            }
+            let cell_points = CellPoints::new(&own_records, &cells);
+            let (mut by_points, mut by_share) = (0usize, 0usize);
+            for query in queries.chunks_exact(dim) {
+                let score = |i: u32| dot(query, &rows[i as usize * dim..(i as usize + 1) * dim]);
+                let mut nearest: Vec<u32> = (0..count as u32).collect();
+                nearest.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+                let mut cut: Vec<u32> = Vec::new();
+                for blob in nearest.iter().map(|point| point % BLOBS as u32) {
+                    if cut.len() < CUT_BLOBS && !cut.contains(&blob) {
+                        cut.push(blob);
+                    }
+                }
+                let everywhere = 1.0 - CUT_BLOBS as f32 / BLOBS as f32;
+                let dots = coder.dots(query, coder.coded());
+                let query = CellQuery {
+                    dots: &dots,
+                    length: dot(query, query).sqrt(),
+                    leaf_scores: &router.scores(&dots, dot(query, &pca.mean)),
+                    tree: coder.tree(),
+                };
+                let passes = |id: u32| !cut.contains(&(id % BLOBS as u32));
+                let passing = Passing {
+                    points: &cell_points,
+                    passes: &passes,
+                    everywhere,
+                };
+                let found = |wanted: f64, passing: Option<&Passing<'_>>| {
+                    let budget = Budget {
+                        request: 100.0,
+                        cost: 1e9,
+                        wanted,
+                        coverage: 0.95,
+                    };
+                    let Chosen { ranges, care } = cells.choose(&query, 2, budget, passing);
+                    assert_eq!(care > 1.0, passing.is_some(), "{care}");
+                    let read: ahash::AHashSet<u32> = ranges
+                        .iter()
+                        .flat_map(|&(first, end)| &records[first as usize..end as usize])
+                        .copied()
+                        .collect();
+                    let passing = nearest.iter().filter(|&&point| passes(point));
+                    passing
+                        .take(TOP)
+                        .filter(|point| read.contains(point))
+                        .count()
+                };
+                let wanted = 2.0 * TOP as f64;
+                by_points += found(wanted, Some(&passing));
+                by_share += found(wanted / f64::from(everywhere), None);
+            }
+            let asked = (queries.len() / dim * TOP) as f64;
+            let shares = [by_points, by_share].map(|found| found as f64 / asked);
+            println!("blobs kept out: {shares:?}");
+            assert!(shares[0] > 0.75 && shares[1] < 0.4, "{shares:?}");
 
             // A tenth of the records, as a filter leaves them
             let listed_records: Vec<u32> = (0..records.len() as u32).step_by(10).collect();
@@ -292,21 +366,24 @@ mod tests {
             let mut nearest: Vec<u32> = (0..count as u32).collect();
             nearest.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
             let dots = coder.dots(query, coder.coded());
-            let ranges = cells.choose(
-                &CellQuery {
-                    dots: &dots,
-                    length: dot(query, query).sqrt(),
-                    leaf_scores: &router.scores(&dots, dot(query, &pca.mean)),
-                    tree: coder.tree(),
-                },
-                8,
-                Budget {
-                    request: 20.0,
-                    cost: 1e9,
-                    wanted: TOP as f64,
-                    coverage: 0.9,
-                },
-            );
+            let ranges = cells
+                .choose(
+                    &CellQuery {
+                        dots: &dots,
+                        length: dot(query, query).sqrt(),
+                        leaf_scores: &router.scores(&dots, dot(query, &pca.mean)),
+                        tree: coder.tree(),
+                    },
+                    8,
+                    Budget {
+                        request: 20.0,
+                        cost: 1e9,
+                        wanted: TOP as f64,
+                        coverage: 0.9,
+                    },
+                    None,
+                )
+                .ranges;
             let read: ahash::AHashSet<u32> = ranges
                 .iter()
                 .flat_map(|&(first, end)| &records[first as usize..end as usize])
@@ -383,7 +460,7 @@ mod tests {
                 wanted: 25.0,
                 coverage: 0.99,
             };
-            let ranges = cells.choose(&query, 6, budget);
+            let ranges = cells.choose(&query, 6, budget, None).ranges;
             // Something is read for a filter even when the scores say nothing
             let listed = Listed::new((0..total as u32).step_by(7).collect(), &cells);
             let of_listed = cells.choose_listed(&query, &listed, 100, budget);
