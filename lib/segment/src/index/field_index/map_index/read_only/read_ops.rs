@@ -10,6 +10,7 @@ use super::super::{IdIter, MapIndexKey};
 use super::ReadOnlyMapIndex;
 use crate::common::operation_error::OperationResult;
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 
 /// Dispatcher impl: forwards every [`MapIndexRead`] method to the active
 /// variant. Helper methods (`match_cardinality`, `except_cardinality`,
@@ -177,6 +178,19 @@ where
             ReadOnlyMapIndex::Appendable(index) => index.for_values_map(values, f),
             ReadOnlyMapIndex::Immutable(index) => index.for_values_map(values, f),
             ReadOnlyMapIndex::OnDisk(index) => index.for_values_map(values, f),
+        }
+    }
+
+    // Dispatch instead of using default impl, for on-disk impl to push whole postings
+    fn push_points_of_values<V: Borrow<N>>(
+        &self,
+        values: impl Iterator<Item = V>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.push_points_of_values(values, sink),
+            ReadOnlyMapIndex::Immutable(index) => index.push_points_of_values(values, sink),
+            ReadOnlyMapIndex::OnDisk(index) => index.push_points_of_values(values, sink),
         }
     }
 

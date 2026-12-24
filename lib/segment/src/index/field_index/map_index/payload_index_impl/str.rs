@@ -62,7 +62,7 @@ impl PayloadFieldIndexRead for MapIndex<str> {
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -109,7 +109,7 @@ where
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -162,6 +162,39 @@ fn scan_keys_for_substring<'a, T: MapIndexRead<'a, str>>(
         Ok(())
     })?;
     Ok(keys)
+}
+
+/// The points of [`filter_impl`], pushed. The postings of given values go straight into the sink.
+fn filter_into_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRead>(
+    index: &'a T,
+    condition: &'a FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    match &condition.r#match {
+        Some(Match::Value(MatchValue {
+            value: ValueVariants::String(keyword),
+        })) => {
+            index.push_points_of_values(iter::once(keyword.as_str()), sink)?;
+            Ok(true)
+        }
+        Some(Match::Any(MatchAny {
+            any: AnyVariants::Strings(keywords),
+        })) => {
+            index.push_points_of_values(keywords.iter().map(AsRef::<str>::as_ref), sink)?;
+            Ok(true)
+        }
+        Some(
+            Match::Value(_)
+            | Match::Any(_)
+            | Match::Except(_)
+            | Match::Prefix(_)
+            | Match::Substring(_)
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_),
+        )
+        | None => Ok(push_filtered(filter_impl(index, condition)?, sink)),
+    }
 }
 
 fn filter_impl<'a, T: MapIndexRead<'a, str> + StrMapIndexPrefixRead>(

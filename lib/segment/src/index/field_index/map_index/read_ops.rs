@@ -16,6 +16,7 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::stat_tools::number_of_selected_points;
 use crate::index::payload_config::{IndexMutability, StorageType};
+use crate::index::query_optimization::point_sink::{PointSink, push_all};
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::telemetry::PayloadIndexTelemetry;
 
@@ -180,6 +181,19 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
             f(value, &mut ids)?;
         }
         Ok(())
+    }
+
+    /// Push the points of every one of `values` into `sink`, a point once for each of the values it
+    /// has. Unlike [`Self::iter_for_values`] this takes no set of the points seen so far.
+    fn push_points_of_values<V: Borrow<N>>(
+        &self,
+        values: impl Iterator<Item = V>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        self.for_values_map(values, |_value, points| {
+            push_all(points, sink);
+            Ok(())
+        })
     }
 
     /// Iterator over deduplicated points matching **any** of the given `values`.
@@ -535,6 +549,19 @@ where
             MapIndex::Mutable(index) => index.for_values_map(values, f),
             MapIndex::Immutable(index) => index.for_values_map(values, f),
             MapIndex::OnDisk(index) => index.for_values_map(values, f),
+        }
+    }
+
+    // Dispatch instead of using default impl, for on-disk impl to push whole postings
+    fn push_points_of_values<V: Borrow<N>>(
+        &self,
+        values: impl Iterator<Item = V>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        match self {
+            MapIndex::Mutable(index) => index.push_points_of_values(values, sink),
+            MapIndex::Immutable(index) => index.push_points_of_values(values, sink),
+            MapIndex::OnDisk(index) => index.push_points_of_values(values, sink),
         }
     }
 

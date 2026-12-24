@@ -61,7 +61,7 @@ impl PayloadFieldIndexRead for MapIndex<UuidIntType> {
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -108,7 +108,7 @@ where
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -137,6 +137,40 @@ where
 
 // Shared bodies for `MapIndex<UuidIntType>` and
 // `ReadOnlyMapIndex<UuidIntType, S>`.
+
+/// The points of [`filter_impl`], pushed. The postings of given values go straight into the sink.
+fn filter_into_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
+    index: &'a T,
+    condition: &'a FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    match &condition.r#match {
+        Some(Match::Any(MatchAny {
+            any: AnyVariants::Strings(uuids),
+        })) => {
+            let uuids: Result<IndexSet<UuidIntType>, _> = uuids
+                .iter()
+                .map(|uuid| Uuid::from_str(uuid).map(|uuid| uuid.as_u128()))
+                .collect();
+            let Ok(uuids) = uuids else {
+                return Ok(false);
+            };
+            index.push_points_of_values(uuids.iter(), sink)?;
+            Ok(true)
+        }
+        Some(
+            Match::Value(_)
+            | Match::Any(_)
+            | Match::Except(_)
+            | Match::Prefix(_)
+            | Match::Substring(_)
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_),
+        )
+        | None => Ok(push_filtered(filter_impl(index, condition)?, sink)),
+    }
+}
 
 fn filter_impl<'a, T: MapIndexRead<'a, UuidIntType>>(
     index: &'a T,

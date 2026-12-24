@@ -612,6 +612,55 @@ fn test_for_values_map_on_disk_deleted() {
 
 // --- Prefix matching ---
 
+/// The points pushed for a condition are those its iterator gives.
+#[rstest]
+fn test_pushed_points_are_the_filtered_ones(
+    #[values(IndexType::MutableGridstore, IndexType::Mmap, IndexType::RamMmap)]
+    index_type: IndexType,
+    #[values(&[], &[3, 4, 40])] deleted: &[PointOffsetType],
+) {
+    // Points with one value and with two, both of which a condition may ask for
+    let data: Vec<Vec<IntPayloadType>> = (0..50i64)
+        .map(|id| match id % 5 {
+            0 => vec![5],
+            4 => vec![id % 3, 7],
+            _ => vec![id % 3],
+        })
+        .collect();
+    let dir = Builder::new().prefix("store_dir").tempdir().unwrap();
+    save_map_index::<IntPayloadType>(&data, dir.path(), index_type, |v| (*v).into());
+    let mut index = load_map_index::<IntPayloadType>(&data, dir.path(), index_type);
+    for &id in deleted {
+        index.remove_point(id).unwrap();
+    }
+    let any = |values: &[IntPayloadType]| {
+        Match::from(AnyVariants::Integers(values.iter().copied().collect()))
+    };
+    let conditions = [
+        Match::from(IntPayloadType::from(1)),
+        Match::from(IntPayloadType::from(100)),
+        any(&[0, 7]),
+        any(&[7, 100]),
+        any(&[]),
+        Match::new_except(AnyVariants::Integers([0, 7].into_iter().collect())),
+    ];
+    for r#match in conditions {
+        let condition = FieldCondition::new_match(JsonPath::new("key"), r#match);
+        let mut expected: Vec<PointOffsetType> =
+            index.filter(&condition).unwrap().unwrap().collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let mut pushed: Vec<PointOffsetType> = Vec::new();
+        assert!(index.filter_into(&condition, &mut pushed).unwrap());
+        pushed.sort_unstable();
+        pushed.dedup();
+        assert_eq!(pushed, expected, "{condition:?}");
+    }
+    let keyword = FieldCondition::new_match(JsonPath::new("key"), Match::from("1".to_string()));
+    let mut pushed: Vec<PointOffsetType> = Vec::new();
+    assert!(!index.filter_into(&keyword, &mut pushed).unwrap());
+}
+
 /// Ground truth for a prefix match: points with at least one value starting
 /// with the prefix.
 fn naive_prefix_points(data: &[Vec<EcoString>], prefix: &str) -> Vec<PointOffsetType> {

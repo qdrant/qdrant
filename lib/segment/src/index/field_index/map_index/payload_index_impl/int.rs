@@ -1,3 +1,4 @@
+use std::iter;
 use std::path::PathBuf;
 
 use blobstore::Blob;
@@ -57,7 +58,7 @@ impl PayloadFieldIndexRead for MapIndex<IntPayloadType> {
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -104,7 +105,7 @@ where
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        filter_into_impl(self, condition, sink)
     }
 
     fn estimate_cardinality(
@@ -133,6 +134,39 @@ where
 
 // Shared bodies for `MapIndex<IntPayloadType>` and
 // `ReadOnlyMapIndex<IntPayloadType, S>`.
+
+/// The points of [`filter_impl`], pushed. The postings of given values go straight into the sink.
+fn filter_into_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
+    index: &'a T,
+    condition: &'a FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    match &condition.r#match {
+        Some(Match::Value(MatchValue {
+            value: ValueVariants::Integer(integer),
+        })) => {
+            index.push_points_of_values(iter::once(integer), sink)?;
+            Ok(true)
+        }
+        Some(Match::Any(MatchAny {
+            any: AnyVariants::Integers(integers),
+        })) => {
+            index.push_points_of_values(integers.iter(), sink)?;
+            Ok(true)
+        }
+        Some(
+            Match::Value(_)
+            | Match::Any(_)
+            | Match::Except(_)
+            | Match::Prefix(_)
+            | Match::Substring(_)
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_),
+        )
+        | None => Ok(push_filtered(filter_impl(index, condition)?, sink)),
+    }
+}
 
 fn filter_impl<'a, T: MapIndexRead<'a, IntPayloadType>>(
     index: &'a T,

@@ -15,6 +15,7 @@ use super::OnDiskMapIndex;
 use crate::common::operation_error::OperationResult;
 use crate::index::field_index::on_disk_point_to_values::ValuesIter;
 use crate::index::payload_config::{ImmutableLayout, StorageType};
+use crate::index::query_optimization::point_sink::{PointSink, push_all};
 
 impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, N>
     for OnDiskMapIndex<N, S>
@@ -149,31 +150,34 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         values: impl Iterator<Item = V>,
         mut f: impl FnMut(&N, &mut dyn Iterator<Item = PointOffsetType>) -> OperationResult<()>,
     ) -> OperationResult<()> {
-        let values: Vec<V> = values.collect();
-        let requests = values.iter().map(|value| {
-            let key: &N = value.borrow();
-            (key, key)
-        });
+        let deleted = &self.storage.deleted;
+        self.for_each_posting(values, |key, points| {
+            let mut ids = points
+                .iter()
+                .copied()
+                .filter(move |point| deleted.is_active(*point));
 
-        self.storage
-            .value_to_points
-            .for_each_entry_in_iter(requests, |key, point_ids| {
-                // Mirror `get_iterator`'s IO accounting.
-                let io_read = match point_ids {
-                    Some(ids) => size_of_val(ids) + READ_ENTRY_OVERHEAD,
-                    None => READ_ENTRY_OVERHEAD,
-                };
-                HwMetric::PayloadIndexIoRead.bump(io_read);
+            f(key, &mut ids)
+        })
+    }
 
-                let deleted = &self.storage.deleted;
-                let mut ids = point_ids
-                    .unwrap_or(&[])
-                    .iter()
-                    .copied()
-                    .filter(move |point| deleted.is_active(*point));
-
-                f(key, &mut ids)
-            })
+    /// Batched override of [`MapIndexRead::push_points_of_values`]: whole postings at once, as long as
+    /// no point of the index is deleted.
+    fn push_points_of_values<V: Borrow<N>>(
+        &self,
+        values: impl Iterator<Item = V>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        let deleted = &self.storage.deleted;
+        self.for_each_posting(values, |_key, points| {
+            if deleted.deleted_count() == 0 {
+                sink.extend_from_slice(points);
+            } else {
+                let active = points.iter().copied();
+                push_all(active.filter(|&point| deleted.is_active(point)), sink);
+            }
+            Ok(())
+        })
     }
 
     /// Batched override of [`MapIndexRead::iter_for_values`].
@@ -277,5 +281,34 @@ impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
 
     pub fn is_cold(&self) -> bool {
         self.cold
+    }
+}
+
+impl<N: MapIndexKey + Key + ?Sized, S: UniversalRead> OnDiskMapIndex<N, S> {
+    /// Calls `f` with the points of every one of `values`, the deleted ones too, in a single batched
+    /// read and in any order.
+    fn for_each_posting<V: Borrow<N>>(
+        &self,
+        values: impl Iterator<Item = V>,
+        mut f: impl FnMut(&N, &[PointOffsetType]) -> OperationResult<()>,
+    ) -> OperationResult<()> {
+        let values: Vec<V> = values.collect();
+        let requests = values.iter().map(|value| {
+            let key: &N = value.borrow();
+            (key, key)
+        });
+
+        self.storage
+            .value_to_points
+            .for_each_entry_in_iter(requests, |key, points| {
+                // Mirror `get_iterator`'s IO accounting.
+                let io_read = match points {
+                    Some(points) => size_of_val(points) + READ_ENTRY_OVERHEAD,
+                    None => READ_ENTRY_OVERHEAD,
+                };
+                HwMetric::PayloadIndexIoRead.bump(io_read);
+
+                f(key, points.unwrap_or(&[]))
+            })
     }
 }
