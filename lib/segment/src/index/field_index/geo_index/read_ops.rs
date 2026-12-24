@@ -24,7 +24,7 @@ use common::types::PointOffsetType;
 use common::universal_io::UserData;
 
 use super::GEO_QUERY_MAX_REGION;
-use super::cell_checks::{CellPlace, CheckGeoCell, place_of_cell};
+use super::cell_checks::CheckGeoCell;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::geo_hash::{
     GeoHash, circle_hashes, common_hash_prefix, geo_hash_to_box, polygon_hashes,
@@ -92,19 +92,29 @@ pub trait GeoIndexRead {
         values: Vec<GeoHash>,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + '_>>;
 
-    /// The points covered by any of the given hash prefixes, in two parts: those with a value in a
-    /// cell of the full precision that `place_of` tells to be inside, and those with a value it
-    /// cannot tell of. A point of several values can be in both parts, and repeat in each.
+    /// The points with a value in `shape`, which the regions of the given hash prefixes cover, in two
+    /// parts: those with a value in a cell that is inside, and those with a value that may be, for
+    /// its cell does not tell. A point of several values can be in both parts, and repeat in each.
     ///
     /// Only a variant that reads values from storage tells the cells apart: the values of the
     /// others are as cheap to check. Those return all points as ones that are yet to be checked.
     fn points_by_cell(
         &self,
         hashes: Vec<GeoHash>,
-        place_of: &dyn Fn(GeoHash) -> CellPlace,
+        shape: &dyn CheckGeoCell,
     ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
-        let _ = place_of;
+        let _ = shape;
         Ok((Vec::new(), self.iterator(hashes)?.collect()))
+    }
+
+    /// Bytes to read from storage for [`Self::points_by_cell`], with the price of the requests.
+    /// `None` if the points are in RAM, or if it can't be told without a read.
+    fn bytes_by_cell(
+        &self,
+        _hashes: Vec<GeoHash>,
+        _shape: &dyn CheckGeoCell,
+    ) -> OperationResult<Option<u64>> {
+        Ok(None)
     }
 
     /// Materialise (geohash, points_count) pairs filtered by `filter`. The
@@ -336,8 +346,7 @@ fn push_matching<G: GeoIndexRead + ?Sized>(
     shape: &impl CheckGeoCell,
     sink: &mut impl PointSink,
 ) -> OperationResult<()> {
-    let (mut inside, mut unknown) =
-        geo.points_by_cell(geo_hashes, &|hash| place_of_cell(shape, hash))?;
+    let (mut inside, mut unknown) = geo.points_by_cell(geo_hashes, shape)?;
     if geo.max_values_per_point() > 1 {
         // Every point once, as from an index in RAM
         for points in [&mut inside, &mut unknown] {
@@ -356,6 +365,29 @@ fn push_matching<G: GeoIndexRead + ?Sized>(
             }
         },
     )
+}
+
+/// See [`PayloadFieldIndexRead::list_bytes`](crate::index::field_index::PayloadFieldIndexRead::list_bytes).
+pub(super) fn list_bytes<G: GeoIndexRead + ?Sized>(
+    geo: &G,
+    condition: &FieldCondition,
+) -> OperationResult<Option<u64>> {
+    if let Some(geo_bounding_box) = &condition.geo_bounding_box {
+        let geo_hashes = rectangle_hashes(geo_bounding_box, GEO_QUERY_MAX_REGION)?;
+        return geo.bytes_by_cell(geo_hashes, geo_bounding_box);
+    }
+
+    if let Some(geo_radius) = &condition.geo_radius {
+        let geo_hashes = circle_hashes(geo_radius, GEO_QUERY_MAX_REGION)?;
+        return geo.bytes_by_cell(geo_hashes, geo_radius);
+    }
+
+    if let Some(geo_polygon) = &condition.geo_polygon {
+        let geo_hashes = polygon_hashes(geo_polygon, GEO_QUERY_MAX_REGION)?;
+        return geo.bytes_by_cell(geo_hashes, &geo_polygon.convert());
+    }
+
+    Ok(None)
 }
 
 pub(super) fn estimate_cardinality<G: GeoIndexRead + ?Sized>(

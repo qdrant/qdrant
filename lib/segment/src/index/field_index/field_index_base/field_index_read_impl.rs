@@ -86,6 +86,23 @@ impl PayloadFieldIndexRead for FieldIndex {
         }
     }
 
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        match self {
+            FieldIndex::IntIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::DatetimeIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::IntMapIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::KeywordIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::FloatIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::GeoIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::BoolIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::FullTextIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::UuidIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::UuidMapIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::NullIndex(idx) => idx.list_bytes(condition),
+            FieldIndex::Nested(idx) => idx.list_bytes(condition),
+        }
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,

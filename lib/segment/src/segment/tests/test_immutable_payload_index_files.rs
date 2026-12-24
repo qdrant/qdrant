@@ -491,10 +491,8 @@ fn snapshot_roundtrip_recovers_block_index_sidecars(#[case] format: crate::types
         snapshot_dir(payload_index_dir)
             .into_iter()
             .filter(|(path, _)| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .ends_with("_block_index.bin")
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.contains("_block_index") || name.contains("_block_points")
             })
             .collect()
     }
@@ -506,12 +504,13 @@ fn snapshot_roundtrip_recovers_block_index_sidecars(#[case] format: crate::types
         build_immutable_segment_with_indexed_payload(segments_dir.path(), temp_dir.path());
     let payload_index_dir = segment.data_path().join("payload_index");
 
-    // The on-disk numeric indexes (int, float, datetime) write one sidecar
-    // each, the geo index writes two.
+    // The on-disk numeric indexes (int, float, datetime) write one block index
+    // each, the geo index writes two. Each of the four has the points of its
+    // blocks in two files.
     let built_sidecars = block_index_sidecars(&payload_index_dir);
     assert_eq!(
         built_sidecars.len(),
-        5,
+        5 + 4 * 2,
         "expected block-index sidecars after build, got {:?}",
         built_sidecars.keys().collect::<Vec<_>>(),
     );

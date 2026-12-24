@@ -20,6 +20,7 @@ use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::RangeInterface;
 
 impl<T: Encodable + Numericable + StoredValue + Send + Sync + Default, S: UniversalRead>
@@ -119,6 +120,43 @@ where
             }
         };
         Ok(boxed)
+    }
+
+    fn push_values_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        match self {
+            ReadOnlyNumericIndexInner::Appendable(index) => {
+                index.push_values_range(start_bound, end_bound, sink)
+            }
+            ReadOnlyNumericIndexInner::Immutable(index) => {
+                index.push_values_range(start_bound, end_bound, sink)
+            }
+            ReadOnlyNumericIndexInner::OnDisk(index) => {
+                index.push_values_range(start_bound, end_bound, sink)
+            }
+        }
+    }
+
+    fn values_range_bytes(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Option<u64>> {
+        match self {
+            ReadOnlyNumericIndexInner::Appendable(index) => {
+                index.values_range_bytes(start_bound, end_bound)
+            }
+            ReadOnlyNumericIndexInner::Immutable(index) => {
+                index.values_range_bytes(start_bound, end_bound)
+            }
+            ReadOnlyNumericIndexInner::OnDisk(index) => {
+                index.values_range_bytes(start_bound, end_bound)
+            }
+        }
     }
 
     fn orderable_values_range(

@@ -1111,11 +1111,14 @@ fn test_block_index_fallback_equivalence() {
                 let estimation =
                     query::range_cardinality(index.inner(), &RangeInterface::Float(*query))
                         .unwrap();
+                // In no particular order, and a point of two values can repeat
                 let points = index
                     .inner()
                     .filter(&FieldCondition::new_range(JsonPath::new("unused"), *query))
                     .unwrap()
                     .unwrap()
+                    .sorted_unstable()
+                    .dedup()
                     .collect_vec();
                 (estimation.min, estimation.exp, estimation.max, points)
             })

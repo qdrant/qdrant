@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use common::types::PointOffsetType;
 use common::universal_io::{UniversalRead, UserData};
 
-use super::super::cell_checks::CellPlace;
+use super::super::cell_checks::CheckGeoCell;
 use super::super::read_ops::{self, GeoConditionChecker, GeoIndexRead};
 use super::ReadOnlyGeoIndex;
 use crate::common::operation_error::OperationResult;
@@ -142,18 +142,30 @@ impl<S: UniversalRead> GeoIndexRead for ReadOnlyGeoIndex<S> {
     fn points_by_cell(
         &self,
         hashes: Vec<GeoHash>,
-        place_of: &dyn Fn(GeoHash) -> CellPlace,
+        shape: &dyn CheckGeoCell,
     ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
         match self {
             ReadOnlyGeoIndex::Appendable(index) => {
-                GeoIndexRead::points_by_cell(index, hashes, place_of)
+                GeoIndexRead::points_by_cell(index, hashes, shape)
             }
             ReadOnlyGeoIndex::Immutable(index) => {
-                GeoIndexRead::points_by_cell(index, hashes, place_of)
+                GeoIndexRead::points_by_cell(index, hashes, shape)
             }
-            ReadOnlyGeoIndex::OnDisk(index) => {
-                GeoIndexRead::points_by_cell(index, hashes, place_of)
+            ReadOnlyGeoIndex::OnDisk(index) => GeoIndexRead::points_by_cell(index, hashes, shape),
+        }
+    }
+
+    fn bytes_by_cell(
+        &self,
+        hashes: Vec<GeoHash>,
+        shape: &dyn CheckGeoCell,
+    ) -> OperationResult<Option<u64>> {
+        match self {
+            ReadOnlyGeoIndex::Appendable(index) => {
+                GeoIndexRead::bytes_by_cell(index, hashes, shape)
             }
+            ReadOnlyGeoIndex::Immutable(index) => GeoIndexRead::bytes_by_cell(index, hashes, shape),
+            ReadOnlyGeoIndex::OnDisk(index) => GeoIndexRead::bytes_by_cell(index, hashes, shape),
         }
     }
 
@@ -262,6 +274,10 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyGeoIndex<S> {
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
         read_ops::filter_into(self, condition, sink)
+    }
+
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        read_ops::list_bytes(self, condition)
     }
 
     fn estimate_cardinality(

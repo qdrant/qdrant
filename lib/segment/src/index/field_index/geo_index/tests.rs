@@ -19,7 +19,6 @@ use serde_json::json;
 use tempfile::{Builder, TempDir};
 
 use super::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
-use super::cell_checks::place_of_cell;
 use super::on_disk_geo_index::OnDiskGeoIndex;
 use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
@@ -624,9 +623,7 @@ fn geohashes_tell_what_is_inside() {
         bottom_right: GeoPoint::new_unchecked(100.0, -45.0),
     };
     let hashes = rectangle_hashes(&shape, GEO_QUERY_MAX_REGION).unwrap();
-    let (inside, unknown) = index
-        .points_by_cell(hashes, &|hash| place_of_cell(&shape, hash))
-        .unwrap();
+    let (inside, unknown) = index.points_by_cell(hashes, &shape).unwrap();
     let matching = filtered_points(&index, &condition_for_geo_box("test", shape));
     assert!((300..1700).contains(&matching.len()));
     assert_eq!(inside.into_iter().sorted().collect_vec(), matching);

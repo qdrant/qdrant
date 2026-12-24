@@ -10,6 +10,7 @@ use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::payload_config::StorageType;
+use crate::index::query_optimization::point_sink::{PointSink, push_all};
 use crate::telemetry::PayloadIndexTelemetry;
 
 /// Read-only operations supported by every numeric-index storage variant
@@ -65,6 +66,28 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a>;
+
+    /// Pushes the points of [`Self::values_range`] into `sink`, in any order. A
+    /// point of several values can repeat.
+    fn push_values_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        push_all(self.values_range(start_bound, end_bound)?, sink);
+        Ok(())
+    }
+
+    /// Bytes to read from storage for the points of [`Self::values_range`],
+    /// with the price of the requests. `None` if they are in RAM.
+    fn values_range_bytes(
+        &self,
+        _start_bound: Bound<Point<T>>,
+        _end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Option<u64>> {
+        Ok(None)
+    }
 
     /// Pairs of the range in ascending order, double-ended for descending.
     ///

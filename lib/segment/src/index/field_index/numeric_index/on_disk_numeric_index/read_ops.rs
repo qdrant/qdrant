@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
-use common::universal_io::{BLOCK_SIZE_BYTES, ReadRange, UniversalRead, UserData};
+use common::universal_io::{BLOCK_SIZE_BYTES, ReadRange, UniversalKind, UniversalRead, UserData};
 use itertools::{Either, Itertools};
 
 use super::super::Encodable;
@@ -17,6 +17,23 @@ use crate::index::field_index::histogram::Histogram;
 use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::payload_config::{ImmutableLayout, StorageType};
+use crate::index::query_optimization::point_sink::{PointSink, push_all};
+
+/// Whether a range of storage of this `kind` is borrowed, and read when it is looked at. Other kinds
+/// read all of it at once.
+fn reads_as_it_goes(kind: UniversalKind) -> bool {
+    match kind {
+        UniversalKind::Mmap => true,
+        UniversalKind::IoUring
+        | UniversalKind::DiskCache
+        | UniversalKind::SimpleDiskCache
+        | UniversalKind::CachedBlob
+        | UniversalKind::S3
+        | UniversalKind::Gcs
+        | UniversalKind::Azure
+        | UniversalKind::UioGrpc => false,
+    }
+}
 
 impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalRead>
     NumericIndexRead<T> for OnDiskNumericIndex<T, S>
@@ -92,10 +109,38 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a> {
-        Ok(self
-            .values_range_iterator(start_bound, end_bound)?
-            .map(|point| point.idx)
-            .measure_hw(HwMetric::PayloadIndexIoRead, size_of::<Point<T>>()))
+        let mut points = Vec::new();
+        // Pairs in mapped memory are read as the caller goes on, and it may stop early
+        if !reads_as_it_goes(S::kind())
+            && self.push_points_of_blocks(&start_bound, &end_bound, &mut points)?
+        {
+            return Ok(Either::Left(points.into_iter()));
+        }
+        Ok(Either::Right(self.points_of_pairs(start_bound, end_bound)?))
+    }
+
+    fn push_values_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        if !self.push_points_of_blocks(&start_bound, &end_bound, sink)? {
+            push_all(self.points_of_pairs(start_bound, end_bound)?, sink);
+        }
+        Ok(())
+    }
+
+    fn values_range_bytes(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Option<u64>> {
+        if self.storage.pairs_block_index.is_none() {
+            // To tell would take a search in storage
+            return Ok(None);
+        }
+        Ok(Some(self.price_of_range(&start_bound, &end_bound)?))
     }
 
     /// Reads the range lazily from either end, so that an order_by with a
@@ -239,6 +284,18 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         };
 
         Ok((start_index, end_index))
+    }
+
+    /// The points of non-deleted pairs within the bounds, by reading the pairs.
+    fn points_of_pairs(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<impl Iterator<Item = PointOffsetType> + '_> {
+        Ok(self
+            .values_range_iterator(start_bound, end_bound)?
+            .map(|point| point.idx)
+            .measure_hw(HwMetric::PayloadIndexIoRead, size_of::<Point<T>>()))
     }
 
     /// Returns an iterator over non-deleted pairs.

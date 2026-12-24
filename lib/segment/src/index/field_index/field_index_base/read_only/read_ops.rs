@@ -90,6 +90,23 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
         }
     }
 
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::DatetimeIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::IntMapIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::KeywordIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::FloatIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::BoolIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::GeoIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::UuidIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::FullTextIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::UuidMapIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::NullIndex(idx) => idx.list_bytes(condition),
+            ReadOnlyFieldIndex::Nested(idx) => idx.list_bytes(condition),
+        }
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,

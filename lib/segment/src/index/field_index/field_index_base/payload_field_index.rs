@@ -50,6 +50,13 @@ pub trait PayloadFieldIndexRead {
         // Generic over the sink, so not callable through `dyn PayloadFieldIndex`.
         Self: Sized;
 
+    /// The bytes to read from storage for the points of [`Self::filter`], with the price of the
+    /// requests. An estimate that itself reads nothing. `None` if the index can't tell, or if it
+    /// is not on storage.
+    fn list_bytes(&self, _condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        Ok(None)
+    }
+
     /// Return estimation of amount of points which satisfy given condition.
     /// Returns `Ok(None)` if the condition does not match the index type
     fn estimate_cardinality(

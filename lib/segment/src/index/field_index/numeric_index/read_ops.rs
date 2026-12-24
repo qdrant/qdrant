@@ -16,7 +16,7 @@ use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
-use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, PayloadKeyType, Range, RangeInterface};
 
 pub trait StreamRange<T> {
@@ -73,7 +73,11 @@ where
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        self.inner.filter_into(condition, sink)
+    }
+
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        self.inner.list_bytes(condition)
     }
 
     fn estimate_cardinality(

@@ -20,14 +20,16 @@ use common::universal_io::{
 use fs_err as fs;
 use memmap2::MmapMut;
 
-use super::super::cell_checks::CellPlace;
+use super::super::cell_checks::{CellPlace, CheckGeoCell, place_of_cell};
 use super::super::mutable_geo_index::InMemoryGeoIndex;
 use super::{
-    COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH, OnDiskGeoIndex, POINTS_MAP,
-    POINTS_MAP_BLOCK_INDEX, POINTS_MAP_IDS, PointKeyValue, STATS_PATH, Storage, StoredGeoIndexStat,
+    BLOCK_POINTS, COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH,
+    OnDiskGeoIndex, POINTS_MAP, POINTS_MAP_BLOCK_INDEX, POINTS_MAP_IDS, PointKeyValue, STATS_PATH,
+    Storage, StoredGeoIndexStat,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::field_index::block_points::{BlockPoints, write_block_points};
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
@@ -105,6 +107,10 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             }
 
             SortedBlockIndex::write(&path.join(POINTS_MAP_BLOCK_INDEX), &points_map)?;
+            write_block_points(BLOCK_POINTS, path, &points_map, |entry, points| {
+                let ids = entry.ids_start as usize..entry.ids_end as usize;
+                points.extend_from_slice(&points_map_ids[ids]);
+            })?;
         }
 
         {
@@ -169,6 +175,14 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         }
     }
 
+    /// The same for the lists of the points of blocks, which `ImmutableGeoIndex` does not read.
+    fn block_points_load(memory: Memory) -> FileLoad {
+        match memory {
+            Memory::Cold | Memory::Pinned => FileLoad::Lazy,
+            Memory::Cached => FileLoad::Populate,
+        }
+    }
+
     fn file_populate(memory: Memory, stage: OpenStage) -> Populate {
         Self::file_load(memory).populate(stage)
     }
@@ -209,6 +223,13 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         // segments
         fs.schedule_open(&path.join(COUNTS_PER_HASH_BLOCK_INDEX), None, None);
         fs.schedule_open(&path.join(POINTS_MAP_BLOCK_INDEX), None, None);
+
+        // Points of the blocks; optional, absent on old segments
+        BLOCK_POINTS.preopen(
+            fs,
+            path,
+            Self::open_options(Self::block_points_load(memory).populate(OpenStage::Preopen)),
+        );
 
         // Point to values
         OnDiskPointToValues::<GeoPoint, S>::preopen(
@@ -261,6 +282,16 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &path.join(POINTS_MAP_BLOCK_INDEX),
             points_map.len()? as usize,
         )?;
+        let block_points = match &points_map_block_index {
+            Some(block_index) => BlockPoints::open(
+                fs,
+                BLOCK_POINTS,
+                path,
+                Self::open_options(Self::block_points_load(memory).populate(OpenStage::Open)),
+                block_index,
+            )?,
+            None => None,
+        };
         let points_map_ids =
             TypedStorage::new(fs.open(&points_map_ids_path, open_options, Default::default())?);
         let point_to_values =
@@ -289,6 +320,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
                 counts_per_hash_block_index,
                 points_map,
                 points_map_block_index,
+                block_points,
                 points_map_ids,
                 point_to_values,
                 deleted: DeletedBitVec::new(deleted),
@@ -462,7 +494,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             self.path.join(POINTS_MAP_IDS),
             self.path.join(STATS_PATH),
         ];
-        files.extend(self.block_index_files());
+        files.extend(self.optional_files());
         files.extend(self.storage.point_to_values.files());
         files
     }
@@ -475,19 +507,22 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             self.path.join(POINTS_MAP_IDS),
             self.path.join(STATS_PATH),
         ];
-        files.extend(self.block_index_files());
+        files.extend(self.optional_files());
         files.extend(self.storage.point_to_values.immutable_files());
         files
     }
 
-    /// Paths of the optional block-index sidecar files which are present.
-    fn block_index_files(&self) -> Vec<PathBuf> {
+    /// Paths of the optional sidecar files which are present.
+    fn optional_files(&self) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if self.storage.counts_per_hash_block_index.is_some() {
             files.push(self.path.join(COUNTS_PER_HASH_BLOCK_INDEX));
         }
         if self.storage.points_map_block_index.is_some() {
             files.push(self.path.join(POINTS_MAP_BLOCK_INDEX));
+        }
+        if self.storage.block_points.is_some() {
+            files.extend(BLOCK_POINTS.paths(&self.path));
         }
         files
     }
@@ -525,14 +560,14 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     /// The points with a value in any of the geo-hash prefixes, in two parts: those with a value
     /// in a cell inside a shape, and those with a value in a cell next to its border. A point of
     /// several values can be in both, and repeat in each.
-    pub(in super::super) fn points_by_cell(
+    pub(super) fn points_by_cell(
         &self,
         geo_hashes: Vec<GeoHash>,
-        place_of: impl Fn(GeoHash) -> CellPlace,
+        shape: &dyn CheckGeoCell,
     ) -> OperationResult<(Vec<PointOffsetType>, Vec<PointOffsetType>)> {
         let (mut inside, mut unknown): (Vec<Range<u32>>, Vec<Range<u32>>) = Default::default();
         self.for_each_entry(geo_hashes, |hash, ids| {
-            let ranges = match place_of(hash) {
+            let ranges = match place_of_cell(shape, hash) {
                 CellPlace::Inside => &mut inside,
                 CellPlace::NearBorder => &mut unknown,
                 CellPlace::Outside => return,
@@ -553,7 +588,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
 
     /// Passes the ids of the points that are not deleted from the ascending `ranges` of
     /// `points_map_ids` to `f`.
-    fn read_ids(
+    pub(super) fn read_ids(
         &self,
         ranges: Vec<Range<u32>>,
         mut f: impl FnMut(PointOffsetType),
@@ -748,6 +783,9 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     pub fn populate(&self) -> OperationResult<()> {
         self.storage.counts_per_hash.populate()?;
         self.storage.points_map.populate()?;
+        if let Some(block_points) = &self.storage.block_points {
+            block_points.populate()?;
+        }
         self.storage.points_map_ids.populate()?;
         self.storage.point_to_values.populate()?;
         Ok(())
@@ -768,6 +806,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             counts_per_hash_block_index,
             points_map,
             points_map_block_index,
+            block_points,
             points_map_ids,
             point_to_values,
             deleted: _,
@@ -784,6 +823,9 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         points_map.clear_ram_cache()?;
         if points_map_block_index.is_some() {
             clear_disk_cache(&path.join(POINTS_MAP_BLOCK_INDEX))?;
+        }
+        if let Some(block_points) = block_points {
+            block_points.clear_cache(BLOCK_POINTS, path)?;
         }
         points_map_ids.clear_ram_cache()?;
         point_to_values.clear_cache()?;

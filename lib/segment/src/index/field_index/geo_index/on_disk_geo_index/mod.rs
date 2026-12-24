@@ -5,13 +5,18 @@ use common::types::PointOffsetType;
 use common::universal_io::{MmapFile, SortedBlockIndex, TypedStorage, UniversalRead};
 use serde::{Deserialize, Serialize};
 
+use crate::index::field_index::block_points::{BlockPoints, BlockPointsFiles};
 use crate::index::field_index::geo_hash::GeoHashRaw;
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
 use crate::types::GeoPoint;
 
+mod blocks_of_shape;
 mod lifecycle;
 mod live_reload;
+mod points_in_shape;
 mod read_ops;
+#[cfg(test)]
+mod tests;
 
 pub(super) const DELETED_PATH: &str = "deleted.bin";
 pub(super) const COUNTS_PER_HASH: &str = "counts_per_hash.bin";
@@ -19,6 +24,11 @@ pub(super) const COUNTS_PER_HASH_BLOCK_INDEX: &str = "counts_per_hash_block_inde
 pub(super) const POINTS_MAP: &str = "points_map.bin";
 pub(super) const POINTS_MAP_BLOCK_INDEX: &str = "points_map_block_index.bin";
 pub(super) const POINTS_MAP_IDS: &str = "points_map_ids.bin";
+/// Points of the blocks of [`POINTS_MAP`].
+pub(super) const BLOCK_POINTS: BlockPointsFiles = BlockPointsFiles {
+    lists: "points_map_block_points.bin",
+    offsets: "points_map_block_points_offsets.bin",
+};
 pub(super) const STATS_PATH: &str = "mmap_field_index_stats.json";
 
 #[repr(C)]
@@ -90,6 +100,10 @@ pub(in super::super) struct Storage<S: UniversalRead = MmapFile> {
     /// Optional in-RAM block index over `points_map`; see
     /// `counts_per_hash_block_index`.
     pub(in super::super) points_map_block_index: Option<SortedBlockIndex<PointKeyValue>>,
+    /// Lists of the points of the blocks of `points_map`: a shape reads them instead of the entries
+    /// and their ids, except for the blocks at its border. Absent on segments built before the files
+    /// were introduced.
+    pub(in super::super) block_points: Option<BlockPoints<S>>,
     /// A storage of associations between geo-hashes and point ids. (See the diagram above)
     pub(in super::super) points_map_ids: TypedStorage<S, PointOffsetType>,
     /// One-to-many mapping of the PointOffsetType to the GeoPoint.
@@ -107,6 +121,7 @@ impl<S: UniversalRead> Storage<S> {
             counts_per_hash_block_index,
             points_map,
             points_map_block_index,
+            block_points,
             points_map_ids,
             point_to_values,
             deleted,
@@ -120,6 +135,9 @@ impl<S: UniversalRead> Storage<S> {
             + points_map_block_index
                 .as_ref()
                 .map_or(0, |index| index.ram_usage_bytes())
+            + block_points
+                .as_ref()
+                .map_or(0, |points| points.ram_usage_bytes())
             + points_map_ids.ram_usage_bytes()
             + point_to_values.ram_usage_bytes()
             + deleted.ram_usage_bytes()

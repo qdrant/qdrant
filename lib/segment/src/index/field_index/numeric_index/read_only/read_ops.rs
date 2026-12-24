@@ -21,7 +21,7 @@ use crate::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::index::payload_config::StorageType;
-use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{FieldCondition, PayloadKeyType};
 
 impl<T: Encodable + Numericable + StoredValue + Send + Sync + Default, P, S: UniversalRead>
@@ -79,6 +79,23 @@ where
         self.inner.values_range(start_bound, end_bound)
     }
 
+    fn push_values_range(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<()> {
+        self.inner.push_values_range(start_bound, end_bound, sink)
+    }
+
+    fn values_range_bytes(
+        &self,
+        start_bound: Bound<Point<T>>,
+        end_bound: Bound<Point<T>>,
+    ) -> OperationResult<Option<u64>> {
+        self.inner.values_range_bytes(start_bound, end_bound)
+    }
+
     fn orderable_values_range(
         &self,
         start_bound: Bound<Point<T>>,
@@ -134,7 +151,11 @@ where
         condition: &FieldCondition,
         sink: &mut impl PointSink,
     ) -> OperationResult<bool> {
-        Ok(push_filtered(self.filter(condition)?, sink))
+        self.inner.filter_into(condition, sink)
+    }
+
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        self.inner.list_bytes(condition)
     }
 
     fn estimate_cardinality(

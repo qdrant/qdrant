@@ -32,7 +32,9 @@ use crate::index::{BuildIndexResult, FilterCandidates, PayloadIndex, PayloadInde
 use crate::json_path::JsonPath;
 use crate::payload_storage::query_checker::SimpleConditionChecker;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef};
+use crate::types::{
+    FieldCondition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
+};
 
 /// Implementation of `PayloadIndex` which does not really indexes anything.
 ///
@@ -106,6 +108,11 @@ impl PayloadIndexRead for PlainPayloadIndex {
     fn filter_io(&self, _filter: &Filter, _estimation: &CardinalityEstimation) -> Option<FilterIo> {
         // No field indexes: checks read the payload storage, which isn't priced as cold
         None
+    }
+
+    fn list_bytes(&self, _condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        // No field indexes
+        Ok(None)
     }
 
     /// Forward to non nested implementation.

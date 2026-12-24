@@ -32,7 +32,8 @@ use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{
-    Condition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
+    Condition, FieldCondition, Filter, Payload, PayloadFieldSchema, PayloadKeyType,
+    PayloadKeyTypeRef,
 };
 use crate::vector_storage::VectorStorageRead;
 
@@ -65,6 +66,18 @@ where
 
     fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo> {
         self.estimate_filter_io(filter, estimation)
+    }
+
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        let Some(indexes) = self.field_indexes.get(&condition.key) else {
+            return Ok(None);
+        };
+        for index in indexes {
+            if let Some(bytes) = index.list_bytes(condition)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
     }
 
     fn estimate_nested_cardinality(

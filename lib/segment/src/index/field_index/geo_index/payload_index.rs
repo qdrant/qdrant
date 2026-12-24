@@ -126,6 +126,10 @@ impl PayloadFieldIndexRead for GeoIndex {
         read_ops::filter_into(self, condition, sink)
     }
 
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>> {
+        read_ops::list_bytes(self, condition)
+    }
+
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,

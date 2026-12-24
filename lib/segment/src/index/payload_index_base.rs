@@ -20,7 +20,9 @@ use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef};
+use crate::types::{
+    FieldCondition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
+};
 
 pub enum BuildIndexResult {
     /// Index was built
@@ -64,6 +66,11 @@ pub trait PayloadIndexRead {
     /// indexes (`memory: cold`), see [`FilterIo`]. `None` if no check of the filter reads a
     /// cold field index.
     fn filter_io(&self, filter: &Filter, estimation: &CardinalityEstimation) -> Option<FilterIo>;
+
+    /// The bytes to read from storage for the points of a condition on a field, with the price of
+    /// the requests. An estimate that itself reads nothing. `None` if the index of the field can't
+    /// tell, or if it is not on storage.
+    fn list_bytes(&self, condition: &FieldCondition) -> OperationResult<Option<u64>>;
 
     /// Estimate amount of points (min, max) which satisfies filtering of a nested condition.
     fn estimate_nested_cardinality(

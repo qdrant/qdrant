@@ -130,7 +130,7 @@ impl GeoHash {
 
     const LEN_BITS: u32 = 4;
 
-    const CHAR_BITS: u32 = 5;
+    pub(super) const CHAR_BITS: u32 = 5;
 
     /// The alphabet for the base32 encoding used in geohashing.
     const BASE32: [u8; 32] = *b"0123456789bcdefghjkmnpqrstuvwxyz";
@@ -161,6 +161,17 @@ impl GeoHash {
 
     pub fn iter(&self) -> GeoHashIterator {
         GeoHashIterator(self.0)
+    }
+
+    /// The characters as a number, 5 bits each: that of the first geohash of the full length that
+    /// begins with this one. Longer geohashes are in the order of their numbers.
+    pub fn number(&self) -> u64 {
+        self.0 >> Self::LEN_BITS
+    }
+
+    /// Whether the geohash has the full length.
+    pub fn is_full(&self) -> bool {
+        self.len() == Self::MAX_LEN
     }
 
     pub fn is_empty(&self) -> bool {
@@ -284,23 +295,20 @@ pub fn geo_hash_to_box(geo_hash: GeoHash) -> GeoBoundingBox {
     }
 }
 
-/// The south-west corner of the cell of a geohash of the full length, `None` for a shorter one.
+/// The south-west corner of the cell of the geohash of the full length with a
+/// [number](GeoHash::number).
 ///
 /// The same as the corner of [`geo_hash_to_box`], for the many hashes of a list.
-pub fn corner_of_full_hash(hash: GeoHash) -> Option<GeoPoint> {
-    if hash.len() != GeoHash::MAX_LEN {
-        return None;
-    }
+pub fn corner_of_full_hash(number: u64) -> GeoPoint {
     // Bits of the longitude and the latitude take turns, a longitude bit first
     const BITS_OF_EACH: u32 = GeoHash::MAX_LEN as u32 * GeoHash::CHAR_BITS / 2;
-    let bits = hash.0 >> GeoHash::LEN_BITS;
-    let lon = every_other_bit(bits >> 1) as f64 / f64::from(1u32 << BITS_OF_EACH);
-    let lat = every_other_bit(bits) as f64 / f64::from(1u32 << BITS_OF_EACH);
+    let lon = every_other_bit(number >> 1) as f64 / f64::from(1u32 << BITS_OF_EACH);
+    let lat = every_other_bit(number) as f64 / f64::from(1u32 << BITS_OF_EACH);
     let within = |range: Range<f64>, share: f64| range.start + (range.end - range.start) * share;
-    Some(GeoPoint {
+    GeoPoint {
         lon: OrderedFloat(within(LON_RANGE, lon)),
         lat: OrderedFloat(within(LAT_RANGE, lat)),
-    })
+    }
 }
 
 /// Bits 0, 2, 4 and so on of `bits`, next to each other.
@@ -925,13 +933,14 @@ mod tests {
             (-0.000_001, 0.000_001),
         ] {
             let hash = encode_max_precision(lon, lat).unwrap();
-            let corner = corner_of_full_hash(hash).unwrap();
+            assert!(hash.is_full());
+            let corner = corner_of_full_hash(hash.number());
             let cell = geo_hash_to_box(hash);
             assert!((corner.lon.0 - cell.top_left.lon.0).abs() < 1e-9);
             assert!((corner.lat.0 - cell.bottom_right.lat.0).abs() < 1e-9);
             assert!((0.0..4e-7).contains(&(lon - corner.lon.0)), "{lon}");
             assert!((0.0..2e-7).contains(&(lat - corner.lat.0)), "{lat}");
-            assert!(corner_of_full_hash(hash.truncate(11)).is_none());
+            assert!(!hash.truncate(11).is_full());
         }
     }
 

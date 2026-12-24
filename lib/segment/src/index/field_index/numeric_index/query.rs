@@ -30,6 +30,7 @@ use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::utils::check_boundaries;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{
     FieldCondition, FloatPayloadType, IntPayloadType, Match, MatchValue, PayloadKeyType, Range,
     RangeInterface, UuidIntType, ValueVariants,
@@ -125,6 +126,50 @@ where
     Ok((range_size as f32 / avg_values_per_point).max(1.0).round() as usize)
 }
 
+/// Which values a `match`/`range` field condition selects.
+enum Selected<T: Numericable> {
+    /// Those between the bounds.
+    Between(Bound<Point<T>>, Bound<Point<T>>),
+    /// None: the range is empty.
+    Nothing,
+}
+
+/// Returns `None` when the condition is not one a numeric index can serve.
+fn selected_values<T>(condition: &FieldCondition) -> Option<Selected<T>>
+where
+    T: Encodable + Numericable,
+{
+    if let Some(Match::Value(MatchValue {
+        value: ValueVariants::String(keyword),
+    })) = &condition.r#match
+    {
+        let keyword = keyword.as_str();
+
+        if let Ok(uuid) = Uuid::from_str(keyword) {
+            let value = T::from_u128(uuid.as_u128());
+            let start = Bound::Included(Point::new(value, PointOffsetType::MIN));
+            let end = Bound::Included(Point::new(value, PointOffsetType::MAX));
+            return Some(Selected::Between(start, end));
+        }
+    }
+
+    let (start_bound, end_bound) = match condition.range.as_ref()? {
+        RangeInterface::Float(float_range) => T::from_f64_range(*float_range),
+        RangeInterface::DateTime(datetime_range) => {
+            datetime_range.map(|dt| T::from_u128(dt.timestamp() as u128))
+        }
+    }
+    .as_index_key_bounds();
+
+    // map.range
+    // Panics if range start > end. Panics if range start == end and both bounds are Excluded.
+    if !check_boundaries(&start_bound, &end_bound) {
+        return Some(Selected::Nothing);
+    }
+
+    Some(Selected::Between(start_bound, end_bound))
+}
+
 /// Point iterator for a `match`/`range` field condition.
 ///
 /// Returns `Ok(None)` when the condition is not one a numeric index can
@@ -137,39 +182,47 @@ where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,
 {
-    if let Some(Match::Value(MatchValue {
-        value: ValueVariants::String(keyword),
-    })) = &condition.r#match
-    {
-        let keyword = keyword.as_str();
+    Ok(match selected_values(condition) {
+        Some(Selected::Between(start, end)) => Some(Box::new(index.values_range(start, end)?)),
+        Some(Selected::Nothing) => Some(Box::new(std::iter::empty())),
+        None => None,
+    })
+}
 
-        if let Ok(uuid) = Uuid::from_str(keyword) {
-            let value = T::from_u128(uuid.as_u128());
-            let start = Bound::Included(Point::new(value, PointOffsetType::MIN));
-            let end = Bound::Included(Point::new(value, PointOffsetType::MAX));
-            return Ok(Some(Box::new(index.values_range(start, end)?)));
+/// Counterpart of [`filter`] that pushes the points into `sink`.
+pub(super) fn filter_into<T, I>(
+    index: &I,
+    condition: &FieldCondition,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool>
+where
+    T: Encodable + Numericable + StoredValue + Send + Sync + Default,
+    I: NumericIndexRead<T>,
+{
+    Ok(match selected_values(condition) {
+        Some(Selected::Between(start, end)) => {
+            index.push_values_range(start, end, sink)?;
+            true
         }
+        Some(Selected::Nothing) => true,
+        None => false,
+    })
+}
+
+/// See [`PayloadFieldIndexRead::list_bytes`](crate::index::field_index::PayloadFieldIndexRead::list_bytes).
+pub(super) fn list_bytes<T, I>(
+    index: &I,
+    condition: &FieldCondition,
+) -> OperationResult<Option<u64>>
+where
+    T: Encodable + Numericable + StoredValue + Send + Sync + Default,
+    I: NumericIndexRead<T>,
+{
+    match selected_values(condition) {
+        Some(Selected::Between(start, end)) => index.values_range_bytes(start, end),
+        Some(Selected::Nothing) => Ok(Some(0)),
+        None => Ok(None),
     }
-
-    let Some(range_cond) = condition.range.as_ref() else {
-        return Ok(None);
-    };
-
-    let (start_bound, end_bound) = match range_cond {
-        RangeInterface::Float(float_range) => T::from_f64_range(*float_range),
-        RangeInterface::DateTime(datetime_range) => {
-            datetime_range.map(|dt| T::from_u128(dt.timestamp() as u128))
-        }
-    }
-    .as_index_key_bounds();
-
-    // map.range
-    // Panics if range start > end. Panics if range start == end and both bounds are Excluded.
-    if !check_boundaries(&start_bound, &end_bound) {
-        return Ok(Some(Box::new(std::iter::empty())));
-    }
-
-    Ok(Some(Box::new(index.values_range(start_bound, end_bound)?)))
 }
 
 /// Cardinality estimation for a `match`/`range` field condition.

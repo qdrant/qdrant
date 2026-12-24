@@ -6,6 +6,7 @@ use common::types::PointOffsetType;
 use crate::index::query_optimization::resolved_points::ResolvedPoints;
 use crate::types::{Condition, FieldCondition, PointIdType, VectorNameBuf};
 
+mod block_points;
 pub mod bool_index;
 mod deleted_mask;
 pub(super) mod facet_index;

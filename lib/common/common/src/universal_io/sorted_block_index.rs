@@ -66,7 +66,7 @@ impl<T: bytemuck::Pod> SortedBlockIndex<T> {
     ///
     /// Readers must use the value recorded in the file header instead, so the
     /// constant can change without breaking existing files.
-    fn default_block_entries() -> usize {
+    pub fn default_block_entries() -> usize {
         (BLOCK_SIZE_BYTES / size_of::<T>()).max(1)
     }
 
@@ -168,6 +168,27 @@ impl<T: bytemuck::Pod> SortedBlockIndex<T> {
             block_entries: block_entries as usize,
             total_len: total_len as usize,
         })
+    }
+
+    /// The first element of every block.
+    pub fn firsts(&self) -> &[T] {
+        &self.firsts
+    }
+
+    /// Number of elements in a block, the last one aside.
+    pub fn block_entries(&self) -> usize {
+        self.block_entries
+    }
+
+    /// Length of the indexed array.
+    pub fn total_len(&self) -> usize {
+        self.total_len
+    }
+
+    /// Element index range of neighboring blocks.
+    pub fn elements_of(&self, blocks: Range<usize>) -> Range<usize> {
+        let element = |block: usize| (block * self.block_entries).min(self.total_len);
+        element(blocks.start)..element(blocks.end)
     }
 
     /// Element index range of the single block that may contain the target.

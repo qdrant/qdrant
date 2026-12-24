@@ -15,10 +15,12 @@ use serde::{Deserialize, Serialize};
 use super::super::Encodable;
 use super::super::mutable_numeric_index::InMemoryNumericIndex;
 use super::{
-    CONFIG_PATH, DELETED_PATH, OnDiskNumericIndex, PAIRS_BLOCK_INDEX_PATH, PAIRS_PATH, Storage,
+    BLOCK_POINTS, CONFIG_PATH, DELETED_PATH, OnDiskNumericIndex, PAIRS_BLOCK_INDEX_PATH,
+    PAIRS_PATH, Storage,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::field_index::block_points::{BlockPoints, write_block_points};
 use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
@@ -33,6 +35,8 @@ use crate::types::Memory;
 enum NumericIndexFile {
     /// Sorted (value, point) pairs.
     Pairs,
+    /// Points of the blocks of pairs.
+    BlockPoints,
     PointToValues,
 }
 
@@ -80,6 +84,9 @@ where
         {
             let pairs = MmapSlice::create(&pairs_path, in_memory_index.map.into_iter())?;
             SortedBlockIndex::write(&path.join(PAIRS_BLOCK_INDEX_PATH), &pairs)?;
+            write_block_points(BLOCK_POINTS, path, &pairs, |pair, points| {
+                points.push(pair.idx);
+            })?;
         }
 
         save_deleted_mask(
@@ -105,10 +112,10 @@ where
             Memory::Cold => FileLoad::Lazy,
             Memory::Cached => FileLoad::Populate,
             // `ImmutableNumericIndex::load_from_on_disk` only walks point-to-values. Populating
-            // the sorted pairs would read them only to evict them right after.
+            // the sorted pairs or their points would read them only to evict them right after.
             Memory::Pinned => match file {
                 NumericIndexFile::PointToValues => FileLoad::Populate,
-                NumericIndexFile::Pairs => FileLoad::Lazy,
+                NumericIndexFile::Pairs | NumericIndexFile::BlockPoints => FileLoad::Lazy,
             },
         }
     }
@@ -160,6 +167,17 @@ where
 
         // Block index over the value pairs; optional, absent on old segments
         fs.schedule_open(&path.join(PAIRS_BLOCK_INDEX_PATH), None, None);
+
+        // Points of the blocks; optional, absent on old segments
+        BLOCK_POINTS.preopen(
+            fs,
+            path,
+            Self::open_options(Self::file_populate(
+                NumericIndexFile::BlockPoints,
+                memory,
+                stage,
+            )),
+        );
 
         // Point to values
         OnDiskPointToValues::<T, S>::preopen(
@@ -214,6 +232,21 @@ where
             pairs.len()? as usize,
         )?;
 
+        let block_points = match &pairs_block_index {
+            Some(block_index) => BlockPoints::open(
+                fs,
+                BLOCK_POINTS,
+                path,
+                Self::open_options(Self::file_populate(
+                    NumericIndexFile::BlockPoints,
+                    memory,
+                    stage,
+                )),
+                block_index,
+            )?,
+            None => None,
+        };
+
         let point_to_values = OnDiskPointToValues::open(
             fs,
             path,
@@ -241,6 +274,7 @@ where
                 deleted: DeletedBitVec::new(deleted),
                 pairs,
                 pairs_block_index,
+                block_points: block_points.map(Box::new),
                 point_to_values,
             },
             histogram,
@@ -277,6 +311,9 @@ where
         if self.storage.pairs_block_index.is_some() {
             files.push(self.path.join(PAIRS_BLOCK_INDEX_PATH));
         }
+        if self.storage.block_points.is_some() {
+            files.extend(BLOCK_POINTS.paths(&self.path));
+        }
         files.extend(self.storage.point_to_values.files());
         files.extend(Histogram::<T>::files(&self.path));
         files
@@ -290,6 +327,9 @@ where
         ];
         if self.storage.pairs_block_index.is_some() {
             files.push(self.path.join(PAIRS_BLOCK_INDEX_PATH));
+        }
+        if self.storage.block_points.is_some() {
+            files.extend(BLOCK_POINTS.paths(&self.path));
         }
         files.extend(self.storage.point_to_values.immutable_files());
         files.extend(Histogram::<T>::immutable_files(&self.path));
@@ -314,6 +354,9 @@ where
     /// Block until all pages are populated.
     pub fn populate(&self) -> OperationResult<()> {
         self.storage.pairs.populate()?;
+        if let Some(block_points) = &self.storage.block_points {
+            block_points.populate()?;
+        }
         self.storage.point_to_values.populate()?;
         Ok(())
     }
@@ -332,11 +375,15 @@ where
             deleted: _,
             pairs,
             pairs_block_index,
+            block_points,
             point_to_values,
         } = storage;
         pairs.clear_ram_cache()?;
         if pairs_block_index.is_some() {
             clear_disk_cache(&path.join(PAIRS_BLOCK_INDEX_PATH))?;
+        }
+        if let Some(block_points) = block_points {
+            block_points.clear_cache(BLOCK_POINTS, path)?;
         }
         clear_disk_cache(&deleted_mask_file(
             path,
