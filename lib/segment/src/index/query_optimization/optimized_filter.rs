@@ -1,3 +1,4 @@
+use common::bitvec::BitVec;
 use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
 use common::iterator_ext::IteratorExt;
 use common::types::PointOffsetType;
@@ -5,6 +6,7 @@ use itertools::Either;
 use smallvec::SmallVec;
 
 use super::clause_order::{ClauseOrder, Side};
+use super::filter_bits::{Merge, merge};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
@@ -223,6 +225,46 @@ impl ConditionChecker for OptimizedFilter<'_> {
 }
 
 impl OptimizedFilter<'_> {
+    /// The points that pass, a bit for each of `total_points`. `None` if some condition has to be
+    /// checked point by point, or if the filter counts the conditions that a point matches.
+    pub fn passing_bits(&self, total_points: usize) -> Option<BitVec> {
+        let OptimizedFilter {
+            should,
+            min_should: _,
+            min_should_count,
+            must,
+            must_not,
+            order: _,
+        } = self;
+        if *min_should_count > 0 {
+            return None;
+        }
+        // `should`: at least one matches, if not empty.
+        let mut passing: Option<BitVec> = None;
+        for condition in should {
+            let bits = condition.passing_bits(total_points)?;
+            match &mut passing {
+                Some(passing) => merge(passing, &bits, Merge::Add),
+                None => passing = Some(bits.into_owned()),
+            }
+        }
+        // `must`: all match.
+        for condition in must {
+            let bits = condition.passing_bits(total_points)?;
+            match &mut passing {
+                Some(passing) => merge(passing, &bits, Merge::Keep),
+                None => passing = Some(bits.into_owned()),
+            }
+        }
+        // `must_not`: none match.
+        let mut passing = passing.unwrap_or_else(|| BitVec::repeat(true, total_points));
+        for condition in must_not {
+            let bits = condition.passing_bits(total_points)?;
+            merge(&mut passing, &bits, Merge::Remove);
+        }
+        Some(passing)
+    }
+
     /// Whether `point_id` passes `should` and `min_should`.
     #[inline]
     fn check_should_side(&self, point_id: PointOffsetType) -> OperationResult<bool> {

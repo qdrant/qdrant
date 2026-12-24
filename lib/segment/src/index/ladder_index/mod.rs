@@ -13,6 +13,7 @@
 //! A filtered search reads cells of leaves or the points it lists (see [`search`]). Exact searches
 //! and queries other than the nearest points scan the storage as on a segment without an index.
 
+mod alive;
 mod build;
 mod byte_rows;
 mod cells;

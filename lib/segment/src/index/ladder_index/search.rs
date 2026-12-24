@@ -9,7 +9,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
-use super::cells::{Budget, CellQuery, Chosen, Passing};
+use super::cells::{Budget, CellQuery, Chosen, Passes, Passing};
 use super::config::RECORD_ID_BYTES;
 use super::coverage::coverage_for;
 use super::data::LadderData;
@@ -21,7 +21,7 @@ use super::matching::{
 };
 use super::pca::dot;
 use super::points_plan::{Limits, ListedRecords, PointsPlan, runs};
-use super::split::{Known, Split, SplitFilter, has_conditions, split_filter};
+use super::split::{DeletedPoints, Known, Split, SplitFilter, has_conditions, split_filter};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::operation_time_statistics::{
     OperationDurationsAggregator, ScopeDurationMeasurer,
@@ -215,10 +215,17 @@ impl<S: UniversalRead> LadderData<S> {
                 passing: None,
             });
         }
-        let passes = |id: PointOffsetType| match &filter {
-            LeafFilter::Everything => true,
-            LeafFilter::Points(points) => points.get_bit(id as usize).unwrap_or(false),
-            LeafFilter::Known(known) => known.passes(id),
+        let alive = match &filter {
+            LeafFilter::Known(known) => known.alive(),
+            LeafFilter::Everything | LeafFilter::Points(_) => None,
+        };
+        let may_return = |id: PointOffsetType| match (&filter, alive) {
+            (_, Some(alive)) => alive.has(id),
+            (LeafFilter::Everything, None) => !is_deleted(id),
+            (LeafFilter::Points(points), None) => {
+                points.get_bit(id as usize).unwrap_or(false) && !is_deleted(id)
+            }
+            (LeafFilter::Known(known), None) => !is_deleted(id) && known.passes(id),
         };
 
         // Leaves by the dot product with their coded centroid
@@ -251,10 +258,9 @@ impl<S: UniversalRead> LadderData<S> {
                     LeafFilter::Known(_) if first_leaves > 0 => self.cell_points()?,
                     LeafFilter::Known(_) | LeafFilter::Everything | LeafFilter::Points(_) => None,
                 };
-                let alive = |id: PointOffsetType| !is_deleted(id) && passes(id);
                 let passing_points = points.map(|points| Passing {
                     points,
-                    passes: &alive,
+                    passes: alive.map_or(Passes::Check(&may_return), Passes::Bits),
                     everywhere: passing as f32,
                 });
                 budget.wanted *= thinned;
@@ -308,7 +314,7 @@ impl<S: UniversalRead> LadderData<S> {
         for (index, record) in arena.chunks_exact(record_bytes).enumerate() {
             let (id, stages) = record.split_at(RECORD_ID_BYTES);
             let id = PointOffsetType::from_le_bytes([id[0], id[1], id[2], id[3]]);
-            if is_deleted(id) || !passes(id) {
+            if !may_return(id) {
                 continue;
             }
             first.push((codes.est1(&stages[..stage0_bytes]), id, index as u32));
@@ -563,6 +569,10 @@ where
         view.vector_storage.is_deleted_vector(id)
             || point_deleted.get_bit(id as usize).unwrap_or(false)
     };
+    let deleted = DeletedPoints {
+        flags: [point_deleted, view.vector_storage.deleted_vector_bitslice()],
+        total_points: view.id_tracker.total_point_count(),
+    };
     let distance = view.vector_storage.distance();
     let dim = data.config.dim;
 
@@ -675,7 +685,7 @@ where
                     let mut points = points_of(points);
                     let mut rest = None;
                     if let Some(asked) = asked {
-                        let filter = SplitFilter::new(payload_index, &split, to_pass)?;
+                        let filter = SplitFilter::new(payload_index, &split, to_pass, deleted)?;
                         if let Some(question) = filter.asked()
                             && points.len() <= expected_to_ask(to_pass, asked.passing)
                         {
@@ -705,7 +715,7 @@ where
                     }
                 }
                 None => FilterPlan::Leaves {
-                    filter: Box::new(SplitFilter::new(payload_index, &split, to_pass)?),
+                    filter: Box::new(SplitFilter::new(payload_index, &split, to_pass, deleted)?),
                     probe: limits.wanted_leaves(expected).min(most_leaves),
                     passing: split.listed.as_ref().map_or(1.0, |listed| {
                         (listed.points.max(1) as f64 / indexed as f64).min(1.0)

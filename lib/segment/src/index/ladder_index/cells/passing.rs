@@ -1,5 +1,6 @@
 use common::types::PointOffsetType;
 
+use super::super::alive::Alive;
 use super::table::Cells;
 
 /// Records a leaf counts for in the share of a cell of it, and all points in that of a leaf: what
@@ -50,9 +51,27 @@ impl CellPoints {
 /// The points a filter lets through, as far as the cells need to know them.
 pub struct Passing<'a> {
     pub points: &'a CellPoints,
-    pub passes: &'a dyn Fn(PointOffsetType) -> bool,
+    pub passes: Passes<'a>,
     /// The share of all points that pass.
     pub everywhere: f32,
+}
+
+/// How to tell whether a point passes.
+pub enum Passes<'a> {
+    /// By its bit.
+    Bits(&'a Alive),
+    /// By asking.
+    Check(&'a dyn Fn(PointOffsetType) -> bool),
+}
+
+impl Passes<'_> {
+    /// How many of `points` pass.
+    fn count(&self, points: &[PointOffsetType]) -> usize {
+        match self {
+            Self::Bits(alive) => alive.count(points),
+            Self::Check(passes) => points.iter().filter(|&&id| passes(id)).count(),
+        }
+    }
 }
 
 impl Passing<'_> {
@@ -71,7 +90,7 @@ impl Passing<'_> {
         let (mut passed_in_leaf, mut in_leaf) = (0f32, 0f32);
         for cell in cells.clone() {
             let own = points.of(cell);
-            let passed = own.iter().filter(|&&id| passes(id)).count() as f32;
+            let passed = passes.count(own) as f32;
             passed_in_leaf += passed;
             in_leaf += own.len() as f32;
             shares.push(passed);

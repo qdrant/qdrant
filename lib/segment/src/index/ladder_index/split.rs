@@ -13,10 +13,12 @@ use std::cell::OnceCell;
 use std::sync::atomic::AtomicBool;
 
 use ahash::AHashSet;
+use common::bitvec::BitSlice;
 use common::condition_checker::ConditionChecker as _;
 use common::iterator_ext::IteratorExt as _;
 use common::types::{DeferredBehavior, PointOffsetType};
 
+use super::alive::Alive;
 use super::env::WideAnswers;
 use super::estimates::Estimates;
 use super::listed_form::listed_form;
@@ -401,11 +403,21 @@ impl ListedPart {
 pub(super) struct Known<'a> {
     listed: Option<&'a OptimizedFilter<'a>>,
     others: Option<&'a OptimizedFilter<'a>>,
+    alive: Option<&'a Alive>,
 }
 
-impl Known<'_> {
+impl<'a> Known<'a> {
+    /// The points that pass and are not deleted, if they are known all at once.
+    pub(super) fn alive(&self) -> Option<&'a Alive> {
+        self.alive
+    }
+
     pub(super) fn passes(&self, id: PointOffsetType) -> bool {
-        let Self { listed, others } = self;
+        let Self {
+            listed,
+            others,
+            alive: _,
+        } = self;
         [listed, others]
             .into_iter()
             .flatten()
@@ -424,6 +436,20 @@ pub(super) struct SplitFilter<'a, P> {
     /// The others, once they had to be listed too.
     others: OnceCell<OptimizedFilter<'a>>,
     asked: Option<Asked<'a>>,
+    deleted: DeletedPoints<'a>,
+    /// The points that pass the conditions to list, and those that pass all, once a search needs them.
+    /// `None` inside if some condition has to be checked point by point.
+    alive_listed: OnceCell<Option<Alive>>,
+    alive_all: OnceCell<Option<Alive>>,
+}
+
+/// The points that no search returns.
+#[derive(Clone, Copy)]
+pub(super) struct DeletedPoints<'a> {
+    /// The deleted points, and the points whose vector is.
+    pub(super) flags: [&'a BitSlice; 2],
+    /// All points of the segment, the deleted ones too.
+    pub(super) total_points: usize,
 }
 
 /// The conditions to ask about.
@@ -450,7 +476,12 @@ impl Asked<'_> {
 }
 
 impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
-    pub(super) fn new(index: &'a P, split: &'a Split, wanted: usize) -> OperationResult<Self> {
+    pub(super) fn new(
+        index: &'a P,
+        split: &'a Split,
+        wanted: usize,
+        deleted: DeletedPoints<'a>,
+    ) -> OperationResult<Self> {
         let asked = match &split.asked {
             Some(part) => Some(Asked {
                 filter: index.filter_context(&part.filter)?,
@@ -465,6 +496,9 @@ impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
             listed: OnceCell::new(),
             others: OnceCell::new(),
             asked,
+            deleted,
+            alive_listed: OnceCell::new(),
+            alive_all: OnceCell::new(),
         })
     }
 
@@ -501,9 +535,11 @@ impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
         let Some(part) = &self.split.listed else {
             return Ok(None);
         };
+        let listed = Some(self.list(&self.listed, &part.filter)?);
         Ok(Some(Known {
-            listed: Some(self.list(&self.listed, &part.filter)?),
+            listed,
             others: None,
+            alive: self.alive(&self.alive_listed, [listed, None]),
         }))
     }
 
@@ -521,6 +557,7 @@ impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
         Ok(Some(Known {
             listed: None,
             others: Some(self.list(&self.others, filter)?),
+            alive: None,
         }))
     }
 
@@ -530,10 +567,27 @@ impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
         if self.split.asked.is_none() {
             return Ok(listed);
         }
+        let listed = listed.and_then(|listed| listed.listed);
         Ok(self.others()?.map(|others| Known {
-            listed: listed.and_then(|listed| listed.listed),
+            listed,
             others: others.others,
+            alive: self.alive(&self.alive_all, [listed, others.others]),
         }))
+    }
+
+    /// The points that pass `filters` and are not deleted. `known` keeps them for the next query.
+    fn alive<'b>(
+        &self,
+        known: &'b OnceCell<Option<Alive>>,
+        filters: [Option<&OptimizedFilter<'_>>; 2],
+    ) -> Option<&'b Alive> {
+        let DeletedPoints {
+            flags,
+            total_points,
+        } = self.deleted;
+        known
+            .get_or_init(|| Alive::new(filters.into_iter().flatten(), flags, total_points))
+            .as_ref()
     }
 
     fn list<'b>(

@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use common::bitvec::BitVec;
 use common::condition_checker::{
     CheckItem, ConditionChecker, ConstantConditionChecker, Rest, Select, default_check_batched,
 };
@@ -30,6 +32,7 @@ use crate::index::field_index::numeric_index::{
 };
 #[cfg(feature = "testing")]
 use crate::index::plain_payload_index::PlainFilterContext;
+use crate::index::query_optimization::filter_bits::PassingBits;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::point_set::PointSet;
 use crate::index::struct_payload_index::IdsConditionChecker;
@@ -140,6 +143,52 @@ impl ConditionCheckerEnum<'_> {
             Self::MapIntRoMmap(c) => c.index().is_cold(),
             Self::MapStrRoMmap(c) => c.index().is_cold(),
             Self::MapUuidRoMmap(c) => c.index().is_cold(),
+        }
+    }
+}
+
+impl ConditionCheckerEnum<'_> {
+    /// The points that match, a bit for each of `total_points`, if the condition is answered from a
+    /// set of points in RAM, or is a filter of such conditions.
+    pub fn passing_bits(&self, total_points: usize) -> Option<PassingBits<'_>> {
+        match self {
+            Self::Points(set) => set.as_bits(total_points),
+            Self::Filter(filter) => filter.passing_bits(total_points).map(Cow::Owned),
+            Self::Constant(constant) => {
+                let every = constant.check_infallible(0);
+                Some(Cow::Owned(BitVec::repeat(every, total_points)))
+            }
+            #[cfg(feature = "testing")]
+            Self::Plain(_) | Self::TestBitOfId(_) => None,
+            Self::DynCold(_)
+            | Self::Dyn(_)
+            | Self::Ids(_)
+            | Self::BoolImmutable(_)
+            | Self::BoolMutable(_)
+            | Self::BoolRoMmap(_)
+            | Self::NullImmutable(_)
+            | Self::NullMutable(_)
+            | Self::NullRoMmap(_)
+            | Self::FullTextWritable(_)
+            | Self::FullTextRoMmap(_)
+            | Self::GeoRadiusWritable(_)
+            | Self::GeoBoundingBoxWritable(_)
+            | Self::GeoPolygonWritable(_)
+            | Self::GeoRadiusRoMmap(_)
+            | Self::GeoBoundingBoxRoMmap(_)
+            | Self::GeoPolygonRoMmap(_)
+            | Self::NumericFloatWritable(_)
+            | Self::NumericIntWritable(_)
+            | Self::NumericUuidWritable(_)
+            | Self::NumericFloatRoMmap(_)
+            | Self::NumericIntRoMmap(_)
+            | Self::NumericUuidRoMmap(_)
+            | Self::MapIntWritable(_)
+            | Self::MapStrWritable(_)
+            | Self::MapUuidWritable(_)
+            | Self::MapIntRoMmap(_)
+            | Self::MapStrRoMmap(_)
+            | Self::MapUuidRoMmap(_) => None,
         }
     }
 }

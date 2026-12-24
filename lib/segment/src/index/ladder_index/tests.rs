@@ -803,3 +803,63 @@ fn filters_without_lists_are_honoured() {
     }
     set_filter_knobs_for_test(default_knobs);
 }
+
+/// A filter whose points are known as bits finds what the same filter does when it is checked point
+/// by point, with deleted points too.
+#[test]
+fn bits_find_what_checks_of_points_do() {
+    let _knobs = KNOBS.lock();
+    let _scope = ambient::test_guard();
+    let default_knobs = filter_knobs();
+    let mut rng = StdRng::seed_from_u64(79);
+    let centers: Vec<Vec<f32>> = (0..CENTERS)
+        .map(|_| (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect())
+        .collect();
+    let vectors = clustered(&mut rng, POINTS, &centers);
+    let queries = clustered(&mut rng, 20, &centers);
+    let segments_dir = Builder::new().prefix("ladder_segments").tempdir().unwrap();
+    let mut segment = with_ladder_enabled(|| build(&vectors, segments_dir.path()));
+    let is_deleted = |row: usize| row.is_multiple_of(4);
+    for row in (0..POINTS).filter(|&row| is_deleted(row)) {
+        let op_num = (POINTS + row) as u64 + 1;
+        segment.delete_point(op_num, point_id(row)).unwrap();
+    }
+    let rows: HashMap<PointIdType, usize> = (0..POINTS).map(|row| (point_id(row), row)).collect();
+
+    let groups = json!({"key": "group", "match": {"any": ["g1", "g2"]}});
+    let rank = json!({"key": "rank", "range": {"lt": 1000}});
+    let west = serde_json::to_value(west_of(0.4)).unwrap();
+    type Passes = fn(usize) -> bool;
+    let conditions: [(Vec<serde_json::Value>, Passes); 3] = [
+        (vec![groups.clone()], |row| [1, 2].contains(&(row % GROUPS))),
+        (vec![groups.clone(), rank], |row| {
+            [1, 2].contains(&(row % GROUPS)) || row < 1000
+        }),
+        (vec![groups, west], |row| {
+            [1, 2].contains(&(row % GROUPS)) || longitude(row) < 0.4 * 360.0 - 180.0
+        }),
+    ];
+    for answers in [WideAnswers::Listed, WideAnswers::Asked] {
+        let mut knobs = default_knobs;
+        knobs.wide_answers = answers;
+        knobs.narrow_bytes = 0;
+        knobs.leaf_bytes = 0;
+        set_filter_knobs_for_test(knobs);
+        for (conditions, passes) in &conditions {
+            // How many conditions a point passes is counted for each point on its own
+            let bits: Filter = serde_json::from_value(json!({"should": conditions})).unwrap();
+            let checks = json!({"min_should": {"conditions": conditions, "min_count": 1}});
+            let checks: Filter = serde_json::from_value(checks).unwrap();
+            for query in &queries {
+                let found = search(&segment, query, Some(&bits), None);
+                assert_eq!(found.len(), TOP);
+                assert!(found.iter().all(|(id, _)| {
+                    let row = rows[id];
+                    passes(row) && !is_deleted(row)
+                }));
+                assert_eq!(found, search(&segment, query, Some(&checks), None));
+            }
+        }
+    }
+    set_filter_knobs_for_test(default_knobs);
+}

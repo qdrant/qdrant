@@ -27,7 +27,7 @@ pub use self::choose::{CellQuery, Chosen};
 pub use self::codes::cell_dirs;
 pub use self::divide::{Divided, divide};
 pub use self::listed::Listed;
-pub use self::passing::{CellPoints, Passing};
+pub use self::passing::{CellPoints, Passes, Passing};
 pub use self::stop::Budget;
 pub use self::table::Cells;
 
@@ -238,7 +238,7 @@ mod tests {
                 let passes = |id: u32| !cut.contains(&(id % BLOBS as u32));
                 let passing = Passing {
                     points: &cell_points,
-                    passes: &passes,
+                    passes: Passes::Check(&passes),
                     everywhere,
                 };
                 let found = |wanted: f64, passing: Option<&Passing<'_>>| {
