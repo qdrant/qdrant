@@ -84,25 +84,29 @@ pub struct LadderFilterKnobs {
     /// the records of the points of a filter by their cells. For the default number of leaves to
     /// probe: a request for more of them misses fewer points.
     pub coverage: usize,
-    /// How the points of a filter that leaves many of them get known.
+    /// How the points of a filter get known.
     pub wide_answers: WideAnswers,
 }
 
-/// Where the answers of a filter that leaves many points come from.
+/// Where the answers of the conditions of a filter come from, when the payload index is on storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WideAnswers {
-    /// The cheaper of the two.
+    /// The cheapest way for every condition.
     Cheapest,
-    /// The lists of the points of its conditions, unless some condition has none.
+    /// The lists of the points of all conditions, but for those that have none.
     Listed,
-    /// The payload index is asked about the best candidates, and the lists are read only if too few
-    /// of those pass.
+    /// The list of the shortest one. The payload index is asked about the best candidates by the
+    /// others.
+    Shortest,
+    /// The payload index is asked about the best candidates by all conditions. As with the others,
+    /// the lists are read after all if too few of the candidates pass.
     Asked,
 }
 
 fn wide_answers() -> WideAnswers {
     match std::env::var(WIDE_ANSWERS_ENV).as_deref() {
         Ok("listed") => WideAnswers::Listed,
+        Ok("shortest") => WideAnswers::Shortest,
         Ok("asked") => WideAnswers::Asked,
         Ok(other) => {
             log::warn!("ignoring {WIDE_ANSWERS_ENV}={other:?}");

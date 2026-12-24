@@ -120,9 +120,7 @@ impl Cells {
                 && let Some(passing) = passing
             {
                 let around = passing_around(&groups, &sizes, budget.wanted);
-                let missed = (around / f64::from(passing.everywhere)).clamp(LEAST_MISSED, 1.0);
-                budget.coverage = 1.0 - (1.0 - budget.coverage) * missed;
-                care = 1.0 / missed;
+                care = budget.take_care(around / f64::from(passing.everywhere));
             }
             let hardly_any = LAST_LEAVES_SHARE * (1.0 - budget.coverage) * budget.wanted;
             let in_last: f64 = chances[before..]
@@ -174,9 +172,19 @@ impl Cells {
     }
 }
 
+impl Budget {
+    /// Covers more when the records around the query pass a filter `around` times as often as all
+    /// others do. Returns how many times less is missed.
+    pub(super) fn take_care(&mut self, around: f64) -> f64 {
+        let missed = around.clamp(LEAST_MISSED, 1.0);
+        self.coverage = 1.0 - (1.0 - self.coverage) * missed;
+        1.0 / missed
+    }
+}
+
 /// The share that passes a filter of the `count` records nearest to the query. The `groups` count
 /// the records that pass, and `sizes` all of them.
-fn passing_around(groups: &Groups, sizes: &[f32], count: f64) -> f64 {
+pub(super) fn passing_around(groups: &Groups, sizes: &[f32], count: f64) -> f64 {
     let Some(chances) = groups.chances_among(sizes, count) else {
         return 1.0;
     };

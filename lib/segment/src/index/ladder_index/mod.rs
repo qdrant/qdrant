@@ -21,21 +21,24 @@ mod config;
 mod data;
 mod encode;
 pub mod env;
+mod estimates;
 mod final_code;
 mod index;
 mod leaves;
+mod listed_form;
 mod matching;
 pub mod pca;
 pub mod points;
+mod points_plan;
 mod projection;
 pub mod read_only;
 pub mod rng;
 pub mod router;
 mod search;
+mod split;
 #[cfg(test)]
 mod tests;
 pub mod tree;
-mod wide;
 mod widest;
 
 pub use self::config::LadderConfig;

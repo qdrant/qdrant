@@ -295,7 +295,7 @@ mod tests {
                     leaf_scores: &leaf_scores,
                     tree: coder.tree(),
                 };
-                let ranges = cells.choose_listed(&query, &listed, 1000, budget);
+                let ranges = cells.choose_listed(&query, &listed, 1000, budget).ranges;
                 assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
                 // A range starts and ends with a listed record
                 assert!(ranges.iter().all(|(a, b)| a % 10 == 0 && (b - 1) % 10 == 0));
@@ -463,7 +463,7 @@ mod tests {
             let ranges = cells.choose(&query, 6, budget, None).ranges;
             // Something is read for a filter even when the scores say nothing
             let listed = Listed::new((0..total as u32).step_by(7).collect(), &cells);
-            let of_listed = cells.choose_listed(&query, &listed, 100, budget);
+            let of_listed = cells.choose_listed(&query, &listed, 100, budget).ranges;
             assert!(!of_listed.is_empty(), "{name}");
             let cost: u32 = of_listed.iter().map(|(first, end)| end - first + 100).sum();
             assert!(cost <= 500, "{name}: {cost}");

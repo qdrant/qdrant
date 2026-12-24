@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::chances::{Groups, Scorer};
-use super::choose::CellQuery;
+use super::choose::{CellQuery, Chosen, passing_around};
 use super::stop::{Budget, Reads, Stop, stop};
 use super::table::Cells;
 
@@ -117,16 +117,19 @@ impl Cells {
     ///
     /// Every listed record of a cell has the same chance to be wanted, see [`Groups::chances`]. The
     /// ranges are those with the largest sum of chances less `level` times the cost, for the
-    /// highest level that covers what is wanted, or the lowest one the budget allows.
+    /// highest level that covers what is wanted, or the lowest one the budget allows. The fewer of
+    /// the records around the query are listed, next to all others, the more of the wanted ones it
+    /// covers.
     pub fn choose_listed(
         &self,
         query: &CellQuery<'_>,
         listed: &Listed,
         pool: usize,
         mut budget: Budget,
-    ) -> Vec<(u32, u32)> {
+    ) -> Chosen {
         let leaves = listed.best_leaves(query.leaf_scores, pool);
         let scorer = Scorer::new(self, query);
+        let care = budget.take_care(self.listed_around(query, &scorer, listed, budget.wanted));
         let mut groups = Groups::default();
         let mut records: Vec<u32> = Vec::new();
         let mut cells: Vec<&ListedCell> = Vec::new();
@@ -144,7 +147,7 @@ impl Cells {
             }
         }
         if records.is_empty() {
-            return Vec::new();
+            return Chosen::default();
         }
         budget.wanted = budget.wanted.min(records.len() as f64);
         let mean_chance = budget.wanted / records.len() as f64;
@@ -162,11 +165,59 @@ impl Cells {
         let Stop { found, too_much } = stop(budget, mean_chance, |level| {
             best_ranges(&records, &chances, level, budget.request, &mut steps)
         });
-        if found.ranges.is_empty() {
+        let ranges = if found.ranges.is_empty() {
             // Many equal chances: all of these records are over the budget and none is under it
-            return within(too_much.ranges, budget);
+            within(too_much.ranges, budget)
+        } else {
+            found.ranges
+        };
+        Chosen { ranges, care }
+    }
+
+    /// How many times as often as elsewhere the records around the query are listed. Around it are
+    /// as many records as hold the `wanted` ones of a list that has nothing to do with the query.
+    /// One if that is about all records.
+    fn listed_around(
+        &self,
+        query: &CellQuery<'_>,
+        scorer: &Scorer<'_>,
+        listed: &Listed,
+        wanted: f64,
+    ) -> f64 {
+        let leaves = self.leaves();
+        let records = f64::from(self.first_record.last().copied().unwrap_or(0));
+        let everywhere = listed.records.len() as f64 / records.max(1.0);
+        let around = wanted / everywhere.max(f64::MIN_POSITIVE);
+        // The leaves that hold them, and as many more
+        let nearest = (2.0 * around / records.max(1.0) * leaves as f64).ceil();
+        if nearest >= leaves as f64 {
+            return 1.0;
         }
-        found.ranges
+        let nearest = (nearest as usize).max(1);
+        let mut ranked: Vec<u32> = (0..leaves as u32).collect();
+        ranked.select_nth_unstable_by(nearest - 1, |&a, &b| {
+            query.leaf_scores[b as usize].total_cmp(&query.leaf_scores[a as usize])
+        });
+        let mut groups = Groups::default();
+        let mut sizes: Vec<f32> = Vec::new();
+        for &leaf in &ranked[..nearest] {
+            let leaf = leaf as usize;
+            let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
+            let mut from = listed
+                .records
+                .partition_point(|&record| record < self.first_record[cells.start]);
+            for cell in cells {
+                let end = self.first_record[cell + 1];
+                let count = listed.records[from..]
+                    .iter()
+                    .take_while(|&&record| record < end)
+                    .count();
+                from += count;
+                scorer.push(leaf, cell, count as f32, &mut groups);
+                sizes.push((end - self.first_record[cell]) as f32);
+            }
+        }
+        passing_around(&groups, &sizes, around) / everywhere
     }
 }
 

@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use ahash::AHashSet;
 use common::ambient;
 use common::flags::FeatureFlags;
+use parking_lot::Mutex;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng};
 use serde_json::json;
@@ -13,14 +14,16 @@ use uuid::Uuid;
 
 use super::config::{LadderConfig, PointMap};
 use super::env::{
-    LadderFilterKnobs, LadderSearchKnobs, filter_knobs, search_knobs, set_filter_knobs_for_test,
-    set_search_knobs_for_test, with_ladder_enabled,
+    LadderFilterKnobs, LadderSearchKnobs, WideAnswers, filter_knobs, search_knobs,
+    set_filter_knobs_for_test, set_search_knobs_for_test, with_ladder_enabled,
 };
 use super::search::{FilterPlanKind, filter_plan_counts};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};
-use crate::entry::entry_point::{ReadSegmentEntry, SegmentEntry as _, StorageSegmentEntry as _};
+use crate::entry::entry_point::{
+    NonAppendableSegmentEntry as _, ReadSegmentEntry, SegmentEntry as _, StorageSegmentEntry as _,
+};
 use crate::fixtures::cold_fs_fixtures::{ColdFile, ColdFs};
 use crate::index::VectorIndexEnum;
 use crate::json_path::JsonPath;
@@ -30,9 +33,10 @@ use crate::segment_constructor::build_segment;
 use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::types::{
     Condition, Distance, FieldCondition, Filter, HasIdCondition, HnswConfig, HnswGlobalConfig,
-    Indexes, PayloadFieldSchema, PointIdType, Range, SearchParams, SegmentConfig, SeqNumberType,
-    VectorDataConfig, VectorStorageType, WithPayload,
+    Indexes, Payload, PayloadFieldSchema, PointIdType, Range, SearchParams, SegmentConfig,
+    SeqNumberType, VectorDataConfig, VectorStorageType, WithPayload,
 };
+use crate::vector_storage::query::RecoQuery;
 
 const DIM: usize = 128;
 const POINTS: usize = 3_000;
@@ -40,6 +44,13 @@ const CENTERS: usize = 30;
 const TOP: usize = 10;
 /// Values of the `group` payload field, each on an equal share of the points.
 const GROUPS: usize = 5;
+/// Values of the first of the `parts` of a point.
+const KINDS: usize = 300;
+/// The only row without a `score`.
+const NO_SCORE: usize = 13;
+
+/// The knobs are those of the process: held by a test that sets them.
+static KNOBS: Mutex<()> = Mutex::new(());
 
 /// Points around `CENTERS` random centers.
 fn clustered(rng: &mut StdRng, count: usize, centers: &[Vec<f32>]) -> Vec<Vec<f32>> {
@@ -89,8 +100,12 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             "group": format!("g{}", row % GROUPS),
             "rank": row,
             "place": {"lon": longitude(row), "lat": 0.0},
+            "parts": [{"kind": row % KINDS}, {"kind": KINDS + row % 2}],
         });
-        let payload = serde_json::from_value(payload).unwrap();
+        let mut payload: Payload = serde_json::from_value(payload).unwrap();
+        if row != NO_SCORE {
+            payload.0.insert("score".to_owned(), json!(row));
+        }
         source
             .set_full_payload(op_num, point_id(row), &payload)
             .unwrap();
@@ -115,6 +130,11 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             json!({"type": "integer", "lookup": false, "range": true, "memory": "cold"}),
         ),
         ("place", json!({"type": "geo", "memory": "cold"})),
+        ("parts[].kind", json!({"type": "integer", "memory": "cold"})),
+        (
+            "score",
+            json!({"type": "integer", "lookup": false, "range": true, "memory": "cold"}),
+        ),
     ] {
         builder.add_indexed_field(
             JsonPath::new(field),
@@ -180,6 +200,7 @@ fn search(
 
 #[test]
 fn ladder_replaces_hnsw_behind_the_switch() {
+    let _knobs = KNOBS.lock();
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(42);
     let centers: Vec<Vec<f32>> = (0..CENTERS)
@@ -485,6 +506,287 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
     for (query, expected) in queries.iter().zip(&filtered_by_plan[3]) {
         assert_eq!(&search(&read_only, query, Some(&group), None), expected);
+    }
+    set_filter_knobs_for_test(default_knobs);
+}
+
+/// Filters of several conditions. Whichever of them are listed and whichever the payload index is
+/// asked about, the points found pass all and are the nearest.
+#[test]
+fn conditions_are_listed_or_asked_about() {
+    let _knobs = KNOBS.lock();
+    let _scope = ambient::test_guard();
+    let default_knobs = filter_knobs();
+    let mut rng = StdRng::seed_from_u64(77);
+    let centers: Vec<Vec<f32>> = (0..CENTERS)
+        .map(|_| (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect())
+        .collect();
+    let vectors = clustered(&mut rng, POINTS, &centers);
+    let queries = clustered(&mut rng, 20, &centers);
+    let segments_dir = Builder::new().prefix("ladder_segments").tempdir().unwrap();
+    let segment = with_ladder_enabled(|| build(&vectors, segments_dir.path()));
+    let path = segment.data_path();
+    let cold = ColdFs::new(&path);
+    let read_only =
+        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+
+    let group = json!({"key": "group", "match": {"value": "g1"}});
+    let west = |share: f64| {
+        json!({"key": "place", "geo_bounding_box": {
+            "top_left": {"lon": -180.0, "lat": 80.0},
+            "bottom_right": {"lon": share * 360.0 - 180.0, "lat": -80.0},
+        }})
+    };
+    let is_west = |row: usize, share: f64| longitude(row) < share * 360.0 - 180.0;
+    let rank = json!({"key": "rank", "range": {"lt": 2000}});
+    type Passes<'a> = Box<dyn Fn(usize) -> bool + 'a>;
+    let filters: [(serde_json::Value, Passes<'_>); 6] = [
+        (
+            json!({"must": [group, west(0.5)]}),
+            Box::new(|row| row % GROUPS == 1 && is_west(row, 0.5)),
+        ),
+        (
+            json!({"must": [group, rank], "must_not": [west(0.3)]}),
+            Box::new(|row| row % GROUPS == 1 && row < 2000 && !is_west(row, 0.3)),
+        ),
+        (
+            json!({"must": [group, {"should": [west(0.2), rank]}]}),
+            Box::new(|row| row % GROUPS == 1 && (row < 2000 || is_west(row, 0.2))),
+        ),
+        (
+            json!({"must": [rank], "should": [group, west(0.4)]}),
+            Box::new(|row| row < 2000 && (row % GROUPS == 1 || is_west(row, 0.4))),
+        ),
+        // A condition without a list
+        (
+            json!({"must": [group, {"key": "group", "values_count": {"gte": 1}}, west(0.6)]}),
+            Box::new(|row| row % GROUPS == 1 && is_west(row, 0.6)),
+        ),
+        // Many more points are expected to pass than do
+        (
+            json!({"must": [group, west(0.05)]}),
+            Box::new(|row| row % GROUPS == 1 && is_west(row, 0.05)),
+        ),
+    ];
+    let rows: HashMap<PointIdType, usize> = (0..POINTS).map(|row| (point_id(row), row)).collect();
+    let exact = SearchParams {
+        exact: true,
+        ..Default::default()
+    };
+    let queries_by = |kind: FilterPlanKind| {
+        let counts = filter_plan_counts();
+        counts.iter().find(|(other, _)| *other == kind).unwrap().1
+    };
+    let kinds = [FilterPlanKind::AskedOfListed, FilterPlanKind::AskedAgain];
+    for answers in [
+        WideAnswers::Cheapest,
+        WideAnswers::Listed,
+        WideAnswers::Shortest,
+        WideAnswers::Asked,
+    ] {
+        // With final records of all points of a filter, and without
+        for narrow_bytes in [default_knobs.narrow_bytes, 0] {
+            let mut knobs = default_knobs;
+            knobs.wide_answers = answers;
+            knobs.narrow_bytes = narrow_bytes;
+            set_filter_knobs_for_test(knobs);
+            let before = kinds.map(queries_by);
+            for (filter, passes) in &filters {
+                let json = filter;
+                let filter: Filter = serde_json::from_value(filter.clone()).unwrap();
+                let mut hits = 0;
+                let mut asked = 0;
+                for query in &queries {
+                    let expected = search(&segment, query, Some(&filter), Some(&exact));
+                    let found = search(&read_only, query, Some(&filter), None);
+                    assert!(found.iter().all(|(id, _)| passes(rows[id])), "{json}");
+                    asked += expected.len();
+                    hits += found.iter().filter(|id| expected.contains(id)).count();
+                }
+                let recall = hits as f64 / asked as f64;
+                println!("{answers:?}, {narrow_bytes} B, {json}: recall {recall}");
+                assert!(
+                    recall >= 0.9,
+                    "{answers:?}, {narrow_bytes} B, {json}: {recall}"
+                );
+            }
+            let counts = kinds.map(queries_by);
+            println!("{answers:?}, {narrow_bytes} B: {before:?} and {counts:?} queries asked");
+            match answers {
+                WideAnswers::Shortest => assert!(counts[0] > before[0]),
+                WideAnswers::Asked => assert!(counts[1] > before[1]),
+                WideAnswers::Cheapest | WideAnswers::Listed => {}
+            }
+        }
+    }
+
+    // Several queries at once: the lists one of them had to read serve the others
+    for answers in [WideAnswers::Shortest, WideAnswers::Asked] {
+        let mut knobs = default_knobs;
+        knobs.wide_answers = answers;
+        knobs.narrow_bytes = 0;
+        set_filter_knobs_for_test(knobs);
+        for (filter, passes) in &filters {
+            let filter: Filter = serde_json::from_value(filter.clone()).unwrap();
+            let vectors: Vec<QueryVector> = queries
+                .iter()
+                .map(|query| QueryVector::Nearest(VectorInternal::Dense(query.clone())))
+                .collect();
+            let query_context = QueryContext::new(usize::MAX, ambient::current());
+            let found = read_only
+                .search_batch(
+                    DEFAULT_VECTOR_NAME,
+                    &vectors.iter().collect::<Vec<_>>(),
+                    &WithPayload::from(false),
+                    &false.into(),
+                    Some(&filter),
+                    TOP,
+                    None,
+                    &query_context.get_segment_query_context(),
+                )
+                .unwrap();
+            assert_eq!(found.len(), queries.len());
+            let (mut hits, mut asked) = (0, 0);
+            for (query, found) in queries.iter().zip(found) {
+                let expected = search(&segment, query, Some(&filter), Some(&exact));
+                assert!(found.iter().all(|point| passes(rows[&point.id])));
+                asked += expected.len();
+                let is_expected = |id| expected.iter().any(|(other, _)| *other == id);
+                hits += found.iter().filter(|point| is_expected(point.id)).count();
+            }
+            assert!(hits as f64 >= 0.9 * asked as f64, "{hits} of {asked}");
+        }
+    }
+    set_filter_knobs_for_test(default_knobs);
+}
+
+/// Filters that say nothing, that have no list of points of their own, or that an index of another
+/// kind cannot list, and queries that do not go through the ladder.
+#[test]
+fn filters_without_lists_are_honoured() {
+    let _knobs = KNOBS.lock();
+    let _scope = ambient::test_guard();
+    let default_knobs = filter_knobs();
+    let mut rng = StdRng::seed_from_u64(78);
+    let centers: Vec<Vec<f32>> = (0..CENTERS)
+        .map(|_| (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect())
+        .collect();
+    let vectors = clustered(&mut rng, POINTS, &centers);
+    let queries = clustered(&mut rng, 20, &centers);
+    let segments_dir = Builder::new().prefix("ladder_segments").tempdir().unwrap();
+    let mut segment = with_ladder_enabled(|| build(&vectors, segments_dir.path()));
+    let path = segment.data_path();
+    let cold = ColdFs::new(&path);
+    let read_only =
+        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+    let rows: HashMap<PointIdType, usize> = (0..POINTS).map(|row| (point_id(row), row)).collect();
+    let exact = SearchParams {
+        exact: true,
+        ..Default::default()
+    };
+
+    let kind = |kind: usize| {
+        let of_part = json!({"must": [{"key": "kind", "match": {"value": kind}}]});
+        json!({"nested": {"key": "parts", "filter": of_part}})
+    };
+    type Passes = fn(usize) -> bool;
+    let filters: [(serde_json::Value, Passes); 7] = [
+        (json!({}), |_| true),
+        (json!({"must": [], "should": []}), |_| true),
+        // Only what is not wanted
+        (
+            json!({"must_not": [{"key": "rank", "range": {"lt": POINTS - 25}}]}),
+            |row| row >= POINTS - 25,
+        ),
+        // The index of the field only knows ranges
+        (
+            json!({"must": [{"key": "rank", "match": {"value": 77}}]}),
+            |row| row == 77,
+        ),
+        (json!({"must": [kind(5)]}), |row| row % KINDS == 5),
+        (json!({"must": [kind(KINDS + 1)]}), |row| row % 2 == 1),
+        (
+            json!({"must": [{"should": [
+                {"key": "group", "match": {"value": "g1"}},
+                {"key": "group", "match": {"value": "g2"}},
+            ]}]}),
+            |row| [1, 2].contains(&(row % GROUPS)),
+        ),
+    ];
+    // Narrow filters have their points listed, and none is narrow without bytes to read
+    for leaf_bytes in [default_knobs.leaf_bytes, 0] {
+        let mut knobs = default_knobs;
+        knobs.leaf_bytes = leaf_bytes;
+        set_filter_knobs_for_test(knobs);
+        for (json, passes) in &filters {
+            let filter: Filter = serde_json::from_value(json.clone()).unwrap();
+            let (mut hits, mut asked) = (0, 0);
+            for query in &queries {
+                let expected = search(&segment, query, Some(&filter), Some(&exact));
+                let found = search(&read_only, query, Some(&filter), None);
+                assert!(found.iter().all(|(id, _)| passes(rows[id])), "{json}");
+                asked += expected.len();
+                hits += found.iter().filter(|id| expected.contains(id)).count();
+            }
+            println!("{leaf_bytes} B, {json}: {hits} of {asked}");
+            let is_narrow = (0..POINTS).filter(|&row| passes(row)).count() < 100;
+            if leaf_bytes > 0 || !is_narrow {
+                assert!(
+                    hits as f64 >= 0.9 * asked as f64,
+                    "{json}: {hits} of {asked}"
+                );
+            }
+        }
+    }
+    set_filter_knobs_for_test(default_knobs);
+
+    // Other queries are answered by a plain scan, that has a filter too
+    let filter: Filter = serde_json::from_value(filters[4].0.clone()).unwrap();
+    let nearest = QueryVector::Nearest(VectorInternal::Dense(queries[0].clone()));
+    let recommended = QueryVector::RecommendBestScore(RecoQuery::new(
+        vec![VectorInternal::Dense(queries[0].clone())],
+        vec![],
+    ));
+    let query_context = QueryContext::new(usize::MAX, ambient::current());
+    for batch in [&[&recommended][..], &[&nearest, &recommended]] {
+        let found = read_only
+            .search_batch(
+                DEFAULT_VECTOR_NAME,
+                batch,
+                &WithPayload::from(false),
+                &false.into(),
+                Some(&filter),
+                TOP,
+                None,
+                &query_context.get_segment_query_context(),
+            )
+            .unwrap();
+        assert_eq!(found.len(), batch.len());
+        for found in found {
+            assert_eq!(found.len(), POINTS / KINDS);
+            let mut found = found.iter().map(|point| rows[&point.id]);
+            assert!(found.all(filters[4].1));
+        }
+    }
+
+    // The index of the field still counts a point deleted since, and so as many points as there are.
+    // One of them has no value
+    segment.append_only_mutations = true;
+    segment
+        .delete_point(POINTS as u64 + 10, point_id(NO_SCORE + 1))
+        .unwrap();
+    let filter = json!({"must": [{"key": "score", "range": {"gte": 0}}]});
+    let filter: Filter = serde_json::from_value(filter).unwrap();
+    for answers in [WideAnswers::Listed, WideAnswers::Asked] {
+        let mut knobs = default_knobs;
+        knobs.wide_answers = answers;
+        // The points of a narrow filter are taken from the list of the condition as it is
+        knobs.leaf_bytes = 0;
+        set_filter_knobs_for_test(knobs);
+        let found = search(&segment, &vectors[NO_SCORE], Some(&filter), None);
+        assert_eq!(found.len(), TOP);
+        let mut found = found.iter().map(|(id, _)| rows[id]);
+        assert!(found.all(|row| row != NO_SCORE && row != NO_SCORE + 1));
     }
     set_filter_knobs_for_test(default_knobs);
 }
