@@ -639,7 +639,8 @@ where
         None => FilterPlan::Unfiltered,
         Some(filter) => {
             let points = view.id_tracker.available_point_count();
-            let estimates = Estimates::new(payload_index, points);
+            let estimates =
+                Estimates::new(payload_index, points, view.id_tracker.total_point_count());
             let expected = estimates.of(filter)?.exp;
             // Points are listed if their stage codes fit the budget of the leaves, or if the leaves
             // the filter wants do not fit it and the list itself does: the search then needs to know
@@ -791,6 +792,7 @@ where
                             let ids = found.iter().map(|found| found.scored.idx);
                             let ask = Ask {
                                 filter: &asked.filter,
+                                reads_storage: asked.reads_storage(),
                                 passing: asked.passing(),
                                 least: 0.0,
                                 answers: &mut Answers::default(),

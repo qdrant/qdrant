@@ -27,6 +27,8 @@ fn first_batch(wanted: usize, passing: f64) -> usize {
 /// A question to the payload index about the best candidates of a search.
 pub(super) struct Ask<'a> {
     pub(super) filter: &'a OptimizedFilter<'a>,
+    /// Whether a check of the filter reads storage.
+    pub(super) reads_storage: bool,
     /// The share of the candidates expected to pass.
     pub(super) passing: f64,
     /// The search ends early when less than this share does.
@@ -75,12 +77,13 @@ pub(super) fn look_until_enough<T>(
         };
         let (found, share) = look(Ask {
             filter: &asked.filter,
+            reads_storage: asked.reads_storage(),
             passing,
             least,
             answers: &mut answers,
         })?;
         let share = share.unwrap_or(1.0);
-        if share >= least || answers.0.len() >= points {
+        if share >= least || answers.looked_at >= points {
             return Ok((found, how));
         }
         how = Looks::Again;
@@ -125,11 +128,15 @@ pub(super) fn pick_finals(
 
 /// What a filter has said about points so far. A query that looks again asks about many of the same.
 #[derive(Default)]
-pub(super) struct Answers(AHashMap<PointOffsetType, bool>);
+pub(super) struct Answers {
+    passes: AHashMap<PointOffsetType, bool>,
+    /// Candidates the last look went through.
+    looked_at: usize,
+}
 
 impl Answers {
     fn passes(&self, id: PointOffsetType) -> bool {
-        self.0.get(&id).copied().unwrap_or(false)
+        self.passes.get(&id).copied().unwrap_or(false)
     }
 
     /// Asks `filter` about those of `points` it has not been asked about.
@@ -139,14 +146,15 @@ impl Answers {
         points: impl Iterator<Item = PointOffsetType>,
     ) -> OperationResult<()> {
         let mut asked: Vec<PointOffsetType> =
-            points.filter(|id| !self.0.contains_key(id)).collect();
+            points.filter(|id| !self.passes.contains_key(id)).collect();
         if asked.is_empty() {
             return Ok(());
         }
-        self.0.extend(asked.iter().map(|&id| (id, false)));
+        self.passes.extend(asked.iter().map(|&id| (id, false)));
         // The matches come in any order
         let passed = filter.check_batched(&mut asked, Select::Matches, Rest::Discard)?;
-        self.0.extend(asked[..passed].iter().map(|&id| (id, true)));
+        let passed = asked[..passed].iter();
+        self.passes.extend(passed.map(|&id| (id, true)));
         Ok(())
     }
 }
@@ -163,6 +171,7 @@ pub(super) fn first_matching(
 ) -> OperationResult<(Vec<usize>, usize)> {
     let Ask {
         filter,
+        reads_storage,
         mut passing,
         least,
         answers,
@@ -175,14 +184,16 @@ pub(super) fn first_matching(
         Some(&last) if found.len() == wanted => last + 1,
         Some(_) | None => count,
     };
-    if !filter.reads_cold_index() {
+    if !reads_storage {
         let matching = candidates.filter(|&(_, id)| filter.check_infallible(id));
         found.extend(matching.map(|(place, _)| place).take(wanted));
         let looked_at = looked_at(&found);
+        answers.looked_at = looked_at;
         return Ok((found, looked_at));
     }
 
     let mut asked = 0usize;
+    answers.looked_at = 0;
     while found.len() < wanted {
         let batch = first_batch(wanted - found.len(), passing);
         let next: Vec<(usize, PointOffsetType)> = candidates.by_ref().take(batch).collect();
@@ -198,6 +209,7 @@ pub(super) fn first_matching(
         let share = (found.len() - before) as f64 / next.len() as f64;
         passing = share.min(passing);
         asked += next.len();
+        answers.looked_at = asked;
         if (found.len() as f64) < least * asked as f64 && found.len() < wanted {
             return Ok((found, asked));
         }

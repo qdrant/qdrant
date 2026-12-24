@@ -101,6 +101,7 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             "rank": row,
             "place": {"lon": longitude(row), "lat": 0.0},
             "parts": [{"kind": row % KINDS}, {"kind": KINDS + row % 2}],
+            "color": row % 7,
         });
         let mut payload: Payload = serde_json::from_value(payload).unwrap();
         if row != NO_SCORE {
@@ -690,7 +691,7 @@ fn filters_without_lists_are_honoured() {
         json!({"nested": {"key": "parts", "filter": of_part}})
     };
     type Passes = fn(usize) -> bool;
-    let filters: [(serde_json::Value, Passes); 7] = [
+    let filters: [(serde_json::Value, Passes); 9] = [
         (json!({}), |_| true),
         (json!({"must": [], "should": []}), |_| true),
         // Only what is not wanted
@@ -711,6 +712,18 @@ fn filters_without_lists_are_honoured() {
                 {"key": "group", "match": {"value": "g2"}},
             ]}]}),
             |row| [1, 2].contains(&(row % GROUPS)),
+        ),
+        // A field without an index, alone and with one that has it
+        (
+            json!({"must": [{"key": "color", "match": {"value": 3}}]}),
+            |row| row % 7 == 3,
+        ),
+        (
+            json!({"must": [
+                {"key": "group", "match": {"value": "g1"}},
+                {"key": "color", "match": {"value": 3}},
+            ]}),
+            |row| row % GROUPS == 1 && row % 7 == 3,
         ),
     ];
     // Narrow filters have their points listed, and none is narrow without bytes to read

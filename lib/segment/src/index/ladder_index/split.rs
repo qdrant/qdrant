@@ -101,6 +101,8 @@ pub(super) struct AskedPart {
     lists: Option<(Filter, usize)>,
     /// Conditions on fields.
     fields: usize,
+    /// Whether a check reads storage.
+    reads_storage: bool,
     /// The share expected to pass of the points that pass the listed conditions.
     pub(super) passing: f64,
 }
@@ -222,6 +224,7 @@ pub(super) fn split_filter(
         };
         let among = listed.as_ref().map_or(points, |listed| listed.points);
         Some(AskedPart {
+            reads_storage: estimates.reads_storage(&filter)?,
             filter,
             lists,
             fields: asked.iter().map(|part| part.fields.max(1)).sum(),
@@ -252,13 +255,33 @@ fn price_of_every_point(
     if !has_list(&cardinality) {
         return Ok(None);
     }
-    let candidates: usize = cardinality
+    // Whatever the kind of the list, at most
+    let list: usize = cardinality
         .primary_clauses
         .iter()
-        .map(|PrimaryClause { condition: _, exp }| *exp)
+        .map(|PrimaryClause { condition: _, exp }| exp.saturating_mul(PLACE_ENTRY_BYTES))
         .sum();
-    let reads = conditions(filter).count().max(1) * READS_PER_CHECK;
-    Ok(Some((candidates * reads * REQUEST_BYTES) as f64))
+    let check = count_conditions(filter) * READS_PER_CHECK * REQUEST_BYTES;
+    let checks = estimates.left_to_check(filter)? as f64 * check as f64;
+    Ok(Some(list as f64 + checks))
+}
+
+/// Conditions of `filter`, those of the filters in it too.
+fn count_conditions(filter: &Filter) -> usize {
+    conditions(filter)
+        .map(|condition| match condition {
+            Condition::Filter(filter) => count_conditions(filter),
+            Condition::Field(_)
+            | Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::Nested(_)
+            | Condition::CustomIdChecker(_)
+            | Condition::ResolvedPoints(_) => 1,
+        })
+        .sum()
 }
 
 /// Whether the index has lists of the points that `cardinality` was estimated from.
@@ -413,6 +436,11 @@ impl Asked<'_> {
     /// The share expected to pass of the points that pass the listed conditions.
     pub(super) fn passing(&self) -> f64 {
         self.part.passing
+    }
+
+    /// Whether a check reads storage. The conditions of an array do not tell so themselves.
+    pub(super) fn reads_storage(&self) -> bool {
+        self.part.reads_storage
     }
 
     /// Whether every condition has a list.

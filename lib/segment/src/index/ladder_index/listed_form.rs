@@ -4,10 +4,7 @@ use super::estimates::Estimates;
 use crate::common::operation_error::OperationResult;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead as _;
-use crate::types::{
-    Condition, FieldCondition, Filter, IsEmptyCondition, MinShould, PayloadField, Range,
-    RangeInterface,
-};
+use crate::types::{Condition, FieldCondition, Filter, MinShould, Range, RangeInterface};
 
 /// `filter` with every range that more than half of the `points` pass turned into what lies
 /// outside of it: the list of those is shorter, and says the same.
@@ -83,10 +80,12 @@ fn outside(
         return Ok(None);
     };
     let index = estimates.index;
+    // Against all points, for the index may still count deleted ones: compared with the visible
+    // points, those would hide that as many of the others have no value
     let one_value_each = index
         .numeric_index_for(key)
         .is_some_and(|index| index.has_single_values())
-        && index.indexed_points(key)? == points;
+        && index.indexed_points(key)? == estimates.slots;
     if !one_value_each || estimates.of_field(condition)?.exp <= points / 2 {
         return Ok(None);
     }
@@ -94,7 +93,7 @@ fn outside(
         RangeInterface::Float(range) => beyond(range).map(RangeInterface::Float).collect(),
         RangeInterface::DateTime(range) => beyond(range).map(RangeInterface::DateTime).collect(),
     };
-    let mut must_not: Vec<Condition> = parts
+    let must_not = parts
         .into_iter()
         .map(|range| {
             let mut outside = condition.clone();
@@ -102,11 +101,6 @@ fn outside(
             Condition::Field(outside)
         })
         .collect();
-    // The index may still count deleted points, and so hide that others have no value. Which ones
-    // is known in RAM
-    must_not.push(Condition::IsEmpty(IsEmptyCondition {
-        is_empty: PayloadField { key: key.clone() },
-    }));
     Ok(Some(Condition::Filter(Filter {
         should: None,
         min_should: None,
