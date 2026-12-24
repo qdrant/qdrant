@@ -28,6 +28,7 @@ pub(crate) use build::remote_executor::build_requested_graph;
 mod old_index;
 pub mod read_only;
 mod read_view;
+mod scan_estimates;
 mod telemetry;
 mod vector_index_impl;
 

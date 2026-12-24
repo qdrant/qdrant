@@ -52,6 +52,7 @@ impl VectorIndexRead for HNSWIndex {
             filtered_sparse: Default::default(),
             unfiltered_exact: tm.exact_unfiltered.lock().get_statistics(detail),
             unfiltered_sparse: Default::default(),
+            scan_estimates: tm.scan_estimates.get_telemetry_data(detail),
         }
     }
 

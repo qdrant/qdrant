@@ -11,7 +11,7 @@ use common::ambient;
 use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::ProgressTracker;
-use common::types::TelemetryDetail;
+use common::types::{DetailsLevel, TelemetryDetail};
 use ordered_float::OrderedFloat;
 use rand::SeedableRng;
 use rand::prelude::StdRng;
@@ -215,6 +215,20 @@ fn is_scan(segment: &Segment, query: &QueryVector, matches: usize, params: &Sear
     scan
 }
 
+/// Number of scans, HNSW and ACORN searches the cost model estimated.
+fn estimated_searches(segment: &Segment) -> [usize; 3] {
+    let telemetry = segment.vector_data[DEFAULT_VECTOR_NAME]
+        .vector_index
+        .borrow()
+        .get_telemetry_data(TelemetryDetail::new(DetailsLevel::Level4, false))
+        .scan_estimates;
+    [telemetry.scan, telemetry.hnsw, telemetry.acorn].map(|cost| {
+        assert_eq!(cost.count > 0, cost.estimated_micros > 0, "{cost:?}");
+        assert_eq!(cost.count > 0, cost.actual_micros > 0, "{cost:?}");
+        cost.count
+    })
+}
+
 #[test]
 fn scan_where_cheaper_than_graph_search() {
     let _scope = ambient::test_guard();
@@ -295,5 +309,12 @@ fn scan_where_cheaper_than_graph_search() {
     for segment in [&original, &quantized, &cold, &cold_quantized] {
         assert!(is_scan(segment, &nearest, below, &params(16)));
         assert!(is_scan(segment, &discover, below, &params(16)));
+    }
+
+    // Only the searches the model estimated are in its telemetry
+    assert_eq!(estimated_searches(&original), [2, 1, 0]);
+    assert_eq!(estimated_searches(&quantized), [1, 1, 0]);
+    for segment in [&cold, &cold_quantized, &multi] {
+        assert_eq!(estimated_searches(segment), [0, 0, 0]);
     }
 }

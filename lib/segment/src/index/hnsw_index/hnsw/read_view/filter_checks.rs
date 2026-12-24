@@ -58,8 +58,9 @@ where
             self.id_tracker.available_point_count(),
         );
 
-        let threshold =
-            self.scan_threshold(query_vectors.iter(), &cardinality, candidates, top, params);
+        let threshold = self
+            .scan_threshold(query_vectors.iter(), &cardinality, candidates, top, params)
+            .matches;
         if cardinality.max < threshold {
             return Ok(FilterChecks::Full);
         }

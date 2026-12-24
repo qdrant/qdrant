@@ -17,6 +17,7 @@ use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
+use crate::index::hnsw_index::hnsw::scan_estimates::SearchCosts;
 use crate::index::vector_index_search_common::{get_oversampled_top, is_quantized_search};
 use crate::types::{
     BinaryQuantization, BinaryQuantizationQueryEncoding, QuantizationConfig, SearchParams,
@@ -61,6 +62,25 @@ const ACORN_VISITED_LINKS_RATIO: f64 = 36.0;
 /// Points a graph search scores per unit of `ef`.
 const SCORED_PER_EF: f64 = 16.0;
 
+/// When to score all points that match the filter, see [`HNSWIndexReadView::scan_threshold`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ScanThreshold {
+    /// Number of matches below which to scan.
+    pub matches: usize,
+    /// What the threshold is based on. `None` if it is the configured one because the model does
+    /// not apply.
+    pub costs: Option<SearchCosts>,
+}
+
+impl ScanThreshold {
+    fn configured(matches: usize) -> Self {
+        Self {
+            matches,
+            costs: None,
+        }
+    }
+}
+
 /// A filtered graph search, as far as its cost and that of a scan go.
 #[derive(Debug, Clone, Copy)]
 struct FilteredSearch {
@@ -82,13 +102,21 @@ struct FilteredSearch {
 impl FilteredSearch {
     /// Number of matches a scan scores in the time of the graph search, less the safety margin.
     fn break_even_matches(&self) -> usize {
+        ((self.graph_cost() / SAFETY_MARGIN - self.checks_cost()) / self.score_cost()) as usize
+    }
+
+    fn scan_cost(&self) -> f64 {
+        self.checks_cost() + self.matches as f64 * self.score_cost()
+    }
+
+    /// Cost of finding the matches in a scan.
+    fn checks_cost(&self) -> f64 {
         // The candidates are the matches if the index answers the whole filter
-        let checks = if self.candidates > self.matches {
+        if self.candidates > self.matches {
             self.candidates as f64 * BATCHED_CHECK_COST
         } else {
             0.0
-        };
-        ((self.graph_cost() / SAFETY_MARGIN - checks) / self.score_cost()) as usize
+        }
     }
 
     fn score_cost(&self) -> f64 {
@@ -168,11 +196,11 @@ where
         candidates: usize,
         top: usize,
         params: Option<&SearchParams>,
-    ) -> usize {
-        let configured = self.config.full_scan_threshold;
+    ) -> ScanThreshold {
+        let configured = ScanThreshold::configured(self.config.full_scan_threshold);
 
         // Never more than what matches is scanned, so there is nothing to raise
-        if query_cardinality.max < configured {
+        if query_cardinality.max < configured.matches {
             return configured;
         }
 
@@ -235,7 +263,14 @@ where
             ef,
             algorithm,
         };
-        configured.max(search.break_even_matches())
+        ScanThreshold {
+            matches: configured.matches.max(search.break_even_matches()),
+            costs: Some(SearchCosts {
+                scan: search.scan_cost(),
+                graph: search.graph_cost(),
+                algorithm,
+            }),
+        }
     }
 }
 
