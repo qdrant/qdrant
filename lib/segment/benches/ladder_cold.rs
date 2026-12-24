@@ -17,6 +17,7 @@
 //!   quantization, quantile 0.99). `LADDER_BASELINE=hnsw` is the old spelling of `hnsw`.
 //!   `LADDER_INLINE_QUANT` picks the quantization of the neighbor vectors of `hnsw-inline`:
 //!   `int8` (default), or `turbo1`, `turbo2`, `turbo4`, `turbo8` for TurboQuant of that many bits.
+//!   `LADDER_HNSW_PAYLOAD_LINKS=0` builds only the main graph of the baselines (`payload_m: 0`).
 //! - `LADDER_POINTS` (100000), `LADDER_DISTANCE` (`dot` or `cosine`, default `dot`),
 //!   `LADDER_DATATYPE` (`f32`, default, `f16`, or `turbo16` elements in the vector storage).
 //! - `LADDER_ID_TRACKER`: `cold` (default, the disk-resident id tracker of the serverless
@@ -47,7 +48,9 @@
 //!   set and the default byte budgets, for the filter cases named in
 //!   `LADDER_POINT_REQUESTS_CASES` (`;`-separated parts of names),
 //!   `LADDER_HNSW_EF` (`64,128,256`)
-//!   for the baselines, `LADDER_HNSW_OVERSAMPLING` for the quantized baseline.
+//!   for the baselines, `LADDER_HNSW_OVERSAMPLING` for the quantized baseline,
+//!   `LADDER_HNSW_ACORN` (`off`): how the filter cases search them, a list of `off` and of the
+//!   highest selectivities that ACORN is used for (`0.4` is the default of the API, `1` is always).
 //! - `LADDER_PHASES` (`nocache,cold,warm`): `nocache` reads the local files as the remote with
 //!   every read a request (requests, bytes, recall); `cold` is the cold start through a fresh
 //!   disk cache (open, first query, the same query again); `warm` times every query a second
@@ -175,6 +178,8 @@ enum Knob {
     Hnsw {
         ef: usize,
         oversampling: Option<f64>,
+        /// The highest selectivity of a filter that ACORN is used for; `None`: it is off.
+        acorn: Option<f64>,
     },
 }
 
@@ -218,12 +223,18 @@ impl Knob {
             }
             Knob::Hnsw {
                 ef,
-                oversampling: None,
-            } => format!("ef={ef}"),
-            Knob::Hnsw {
-                ef,
-                oversampling: Some(oversampling),
-            } => format!("ef={ef},oversampling={oversampling}"),
+                oversampling,
+                acorn,
+            } => {
+                let mut label = format!("ef={ef}");
+                if let Some(oversampling) = oversampling {
+                    label.push_str(&format!(",oversampling={oversampling}"));
+                }
+                if let Some(acorn) = acorn {
+                    label.push_str(&format!(",acorn={acorn}"));
+                }
+                label
+            }
         }
     }
 
@@ -256,7 +267,11 @@ impl Knob {
                 "filter_coverage": filter_coverage,
                 "filter_wide_answers": format!("{wide_answers:?}"),
             }),
-            Knob::Hnsw { ef, oversampling } => json!({"hnsw_ef": ef, "oversampling": oversampling}),
+            Knob::Hnsw {
+                ef,
+                oversampling,
+                acorn,
+            } => json!({"hnsw_ef": ef, "oversampling": oversampling, "acorn": acorn}),
         }
     }
 
@@ -268,8 +283,15 @@ impl Knob {
                 set_filter_knobs_for_test(*filter);
                 None
             }
-            Knob::Hnsw { ef, oversampling } => {
+            Knob::Hnsw {
+                ef,
+                oversampling,
+                acorn,
+            } => {
                 let mut params = json!({"hnsw_ef": ef});
+                if let Some(acorn) = acorn {
+                    params["acorn"] = json!({"enable": true, "max_selectivity": acorn});
+                }
                 if let Some(oversampling) = oversampling {
                     params["quantization"] = json!({"rescore": true, "oversampling": oversampling});
                 }
@@ -318,6 +340,11 @@ struct Config {
     filter_phases: Vec<String>,
     /// Element type of the stored vectors; `None`: f32.
     datatype: Option<VectorStorageDatatype>,
+}
+
+/// Whether the graph of the baselines gets additional links for the indexed payload fields.
+fn hnsw_payload_links() -> bool {
+    std::env::var("LADDER_HNSW_PAYLOAD_LINKS").as_deref() != Ok("0")
 }
 
 /// Quantization of the neighbor vectors of HNSW with inline storage, by its short name.
@@ -462,11 +489,33 @@ impl Config {
                 let oversampling = std::env::var("LADDER_HNSW_OVERSAMPLING")
                     .ok()
                     .map(|value| value.parse().unwrap());
-                let knobs: Vec<Knob> = env_list("LADDER_HNSW_EF", "64,128,256")
-                    .into_iter()
-                    .map(|ef| Knob::Hnsw { ef, oversampling })
+                let efs = env_list("LADDER_HNSW_EF", "64,128,256");
+                let knobs: Vec<Knob> = efs
+                    .iter()
+                    .map(|&ef| Knob::Hnsw {
+                        ef,
+                        oversampling,
+                        acorn: None,
+                    })
                     .collect();
-                let filter_case_knobs = knobs.iter().copied().take(filter_knob_count).collect();
+                let acorns: Vec<Option<f64>> = env_or("LADDER_HNSW_ACORN", "off".to_owned())
+                    .split(',')
+                    .map(|acorn| match acorn.trim() {
+                        "off" => None,
+                        selectivity => Some(selectivity.parse().unwrap()),
+                    })
+                    .collect();
+                let filter_case_knobs = efs
+                    .iter()
+                    .take(filter_knob_count)
+                    .flat_map(|&ef| {
+                        acorns.iter().map(move |&acorn| Knob::Hnsw {
+                            ef,
+                            oversampling,
+                            acorn,
+                        })
+                    })
+                    .collect();
                 (knobs, filter_case_knobs, 1)
             }
         };
@@ -563,6 +612,9 @@ impl Config {
             Variant::Ladder => (),
             Variant::Hnsw | Variant::HnswInline => {
                 key["hnsw_memory"] = json!(self.hnsw_memory());
+                if !hnsw_payload_links() {
+                    key["hnsw_payload_links"] = json!(false);
+                }
             }
         }
         if self.datatype.is_some() {
@@ -1706,6 +1758,9 @@ fn main() {
                         if inline {
                             hnsw["inline_storage"] = json!(true);
                         }
+                        if !hnsw_payload_links() {
+                            hnsw["payload_m"] = json!(0);
+                        }
                         if let Some(memory) = cfg.hnsw_memory() {
                             hnsw["memory"] = json!(memory);
                         }
@@ -1867,6 +1922,7 @@ fn main() {
                 .hnsw_memory()
                 .unwrap_or("cached (the default)".to_owned());
             base.insert("hnsw_memory".to_owned(), json!(memory));
+            base.insert("hnsw_payload_links".to_owned(), json!(hnsw_payload_links()));
         }
     }
     let mut report = Report {
