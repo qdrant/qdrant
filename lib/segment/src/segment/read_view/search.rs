@@ -320,10 +320,14 @@ where
         let mut payloads = Vec::with_capacity(resolved_ids.len());
         let mut fallback = Vec::new();
         for (point_id, offset) in resolved_keys(resolved_ids, resolved_offsets, is_stopped) {
-            if let Some(values) = values_by_point
-                .remove(&offset)
-                .filter(|values| !values.is_empty())
-            {
+            // `value_to_integer` saturates `u64` values >= 2^63 (e.g. 9223372036854775808) to
+            // `i64::MAX`, so fall back to storage whenever `i64::MAX` appears to keep exact `GroupId`s.
+            if let Some(values) = values_by_point.remove(&offset).filter(|values| {
+                !values.is_empty()
+                    && !values
+                        .iter()
+                        .any(|v| matches!(v, FacetValue::Int(i64::MAX)))
+            }) {
                 payloads.push((point_id, build_payload_for_path(key, values)));
             } else {
                 fallback.push((point_id, offset));
@@ -1227,8 +1231,10 @@ mod tests {
                 &'q self,
                 parsed_formula: &'q ParsedFormula,
                 prefetches_scores: &'q [AHashMap<PointOffsetType, ScoreType>],
+                queried_points: &ahash::AHashSet<PointOffsetType>,
             ) -> OperationResult<FormulaScorer<'q>> {
-                self.0.formula_scorer(parsed_formula, prefetches_scores)
+                self.0
+                    .formula_scorer(parsed_formula, prefetches_scores, queried_points)
             }
 
             fn iter_filtered_points_first<'a>(
@@ -1813,5 +1819,43 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_retrieve_from_index_preserves_large_u64_group_keys() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let (mut segment, _) = build_two_point_segment(dir.path());
+        let _scope = ambient::test_guard();
+
+        let p1: Payload = serde_json::from_str(r#"{"g": 9223372036854775807}"#).unwrap();
+        let p2: Payload = serde_json::from_str(r#"{"g": 9223372036854775808}"#).unwrap();
+        segment.set_full_payload(200, 1.into(), &p1).unwrap();
+        segment.set_full_payload(201, 2.into(), &p2).unwrap();
+        segment
+            .create_field_index(
+                202,
+                &JsonPath::new("g"),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Integer)),
+            )
+            .unwrap();
+
+        let with_payload = WithPayload {
+            enable: true,
+            payload_selector: Some(PayloadSelector::Include(PayloadSelectorInclude::new(vec![
+                JsonPath::new("g"),
+            ]))),
+            from_index: true,
+        };
+        let (res, read_count) =
+            retrieve_counting_payload_reads(&segment, &[1.into(), 2.into()], &with_payload);
+        assert_eq!(read_count, 2);
+        assert_eq!(
+            res[&1.into()].payload.as_ref().unwrap().0["g"],
+            serde_json::json!(9223372036854775807_u64),
+        );
+        assert_eq!(
+            res[&2.into()].payload.as_ref().unwrap().0["g"],
+            serde_json::json!(9223372036854775808_u64),
+        );
     }
 }

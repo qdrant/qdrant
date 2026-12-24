@@ -122,6 +122,7 @@ fn execute_batch_search(
     let no_payload = WithPayload {
         enable: false,
         payload_selector: None,
+        from_index: false,
     };
     let no_vector = WithVector::Bool(false);
     let top = search.top();

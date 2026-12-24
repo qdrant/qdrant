@@ -568,6 +568,7 @@ async fn test_repeated_points_all_get_payload_and_vector() {
         params: None,
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
+        payload_from_index: false,
         with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     let sources = shard
