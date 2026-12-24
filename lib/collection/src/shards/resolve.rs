@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::hash;
-use std::iter::Peekable;
 use std::rc::Rc;
+use std::{hash, vec};
 
+use common::math::is_close;
+use common::types::ScoreType;
 use itertools::Itertools;
 use segment::data_types::facets::{FacetResponse, FacetValue, FacetValueHit};
 use segment::types::{Payload, ScoredPoint};
@@ -168,10 +169,19 @@ fn record_eq(this: &RecordInternal, other: &RecordInternal) -> bool {
 
 fn scored_point_eq(this: &ScoredPoint, other: &ScoredPoint) -> bool {
     this.id == other.id
-        && this.score == other.score
+        && score_eq(this.score, other.score)
         && this.order_value == other.order_value
         && this.vector == other.vector
         && payload_eq(&this.payload, &other.payload)
+}
+
+/// Whether two replicas computed the same score, up to rounding.
+///
+/// The last bits of a score depend on the order of the floating point operations, which differs
+/// between CPU architectures and may differ between Qdrant versions.
+fn score_eq(this: ScoreType, other: ScoreType) -> bool {
+    // Infinite scores are equal, but not close
+    this == other || is_close(f64::from(this), f64::from(other))
 }
 
 fn payload_eq(this: &Option<Payload>, other: &Option<Payload>) -> bool {
@@ -194,7 +204,7 @@ struct Resolver<'a, Item, Id, Ident, Cmp> {
 
 impl<'a, Item, Id, Ident, Cmp> Resolver<'a, Item, Id, Ident, Cmp>
 where
-    Id: Eq + hash::Hash,
+    Id: Copy + Eq + hash::Hash,
     Ident: Fn(&Item) -> Id + Copy,
     Cmp: Fn(&Item, &Item) -> bool,
 {
@@ -237,17 +247,26 @@ where
 
         // For majority, we need resolution_count = 2
 
-        // Select coordinates of accepted items, avoiding copying
-        let resolved_coords: HashSet<_> = resolver
+        // Select accepted items
+        let resolved_records = resolver
             .items
             .into_values()
             .filter_map(|points| {
                 points
                     .into_iter()
                     .find(|point| point.count >= resolution_count)
-                    .map(|point| point.coordinates.into_iter())
             })
-            .flatten()
+            .collect_vec();
+
+        // With majority, the first replica may miss items that enough other replicas agree on
+        let first_has_all_resolved = resolved_records
+            .iter()
+            .all(|record| record.coordinates.iter().any(|&(row, _)| row == 0));
+
+        // Select coordinates of accepted items, avoiding copying
+        let resolved_coords: HashSet<_> = resolved_records
+            .into_iter()
+            .flat_map(|record| record.coordinates)
             .collect();
 
         // resolved coords:
@@ -259,7 +278,7 @@ where
 
         // Shortcut if everything is consistent: return first items, avoiding filtering
         let all_items_len = items.iter().map(Vec::len).sum::<usize>();
-        let is_consistent = resolved_coords.len() == all_items_len;
+        let is_consistent = first_has_all_resolved && resolved_coords.len() == all_items_len;
 
         if is_consistent {
             // Return the first replica result as everything is consistent
@@ -282,7 +301,7 @@ where
         //  ]
         let resolved_coords = Rc::new(resolved_coords);
 
-        let resolved_iters = items
+        let resolved_rows = items
             .into_iter()
             .enumerate()
             .map(|(replica_id, replica_response)| {
@@ -302,15 +321,16 @@ where
                             .contains(&(replica_id, index))
                             .then_some(item)
                     })
+                    .collect_vec()
 
-                // Iterator of filtered items:
-                //  Iter<
+                // Filtered items:
+                //  [
                 //      { id: 10, item: A, score: 0.9 },
                 //      { id: 4, item: C, score: 0.7 },
-                //  >
+                //  ]
             });
 
-        MergeInOrder::new(resolved_iters, identify, resolution_count).collect_vec()
+        MergeInOrder::new(resolved_rows, identify, resolution_count).collect_vec()
     }
 
     fn new(capacity: usize, identify: Ident, compare: Cmp) -> Self {
@@ -396,42 +416,75 @@ impl<'a, T> ResolverRecord<'a, T> {
 ///  [A,  F,  B,  C]
 ///  [A,      B,  C]
 ///  [    F,  B,  C]
-struct MergeInOrder<I: Iterator, Ident> {
+///
+/// Rows may list items with nearly the same score in different orders. Each item is still returned
+/// once.
+struct MergeInOrder<Item, Id, Ident> {
     /// One iterator per set of results, which outputs items that comply with resolution count, in their original order
-    resolved_iters: Vec<Peekable<I>>,
+    resolved_iters: Vec<vec::IntoIter<Item>>,
     /// Closure which retrieves the item's ID
     ident: Ident,
-
-    /// Only used to debug_assert correctness
+    /// IDs of the items returned so far
+    returned: HashSet<Id>,
     resolution_count: usize,
 }
 
-impl<Iter, Ident, Id, Item> MergeInOrder<Iter, Ident>
+impl<Ident, Id, Item> MergeInOrder<Item, Id, Ident>
 where
-    Id: Eq + hash::Hash,
+    Id: Copy + Eq + hash::Hash,
     Ident: Fn(&Item) -> Id,
-    Iter: Iterator<Item = Item>,
 {
     fn new(
-        resolved_iters: impl Iterator<Item = Iter>,
+        resolved_rows: impl Iterator<Item = Vec<Item>>,
         identify: Ident,
         resolution_count: usize,
     ) -> Self {
-        let resolved_iters = resolved_iters.map(|iter| iter.peekable()).collect();
-
         Self {
-            resolved_iters,
+            resolved_iters: resolved_rows.map(Vec::into_iter).collect(),
             ident: identify,
+            returned: HashSet::new(),
             resolution_count,
         }
     }
 
     /// An iterator over all current heads of the resolved iterators
-    fn peek_heads(&mut self) -> impl Iterator<Item = (RowId, Id)> + '_ {
+    fn peek_heads(&self) -> impl Iterator<Item = (RowId, Id)> + '_ {
         self.resolved_iters
-            .iter_mut()
+            .iter()
             .enumerate()
-            .filter_map(|(row, iter)| iter.peek().map(|peeked| (row, (self.ident)(peeked))))
+            .filter_map(|(row, iter)| Some((row, (self.ident)(iter.as_slice().first()?))))
+    }
+
+    /// Advances each row to its first item that wasn't returned yet
+    fn skip_returned(&mut self) {
+        for iter in &mut self.resolved_iters {
+            while let Some(item) = iter.as_slice().first()
+                && self.returned.contains(&(self.ident)(item))
+            {
+                iter.next();
+            }
+        }
+    }
+
+    /// The row to take the next item from if the rows disagree on it, because they list some items
+    /// in different orders.
+    ///
+    /// Such items are interchangeable, but the head of another row may be a worse item, if that row
+    /// misses the better ones. So this skips a head that comes after another head in some row, and
+    /// never before it. Any two items share a row, because each is in a majority of the rows.
+    fn row_of_best_head(&self) -> Option<RowId> {
+        let row_contains = |row: RowId, id: Id| {
+            let items = self.resolved_iters[row].as_slice();
+            items.iter().any(|item| (self.ident)(item) == id)
+        };
+        let is_behind = |(row, id), (other_row, other_id)| {
+            id != other_id && row_contains(other_row, id) && !row_contains(row, other_id)
+        };
+
+        self.peek_heads()
+            .find(|&head| !self.peek_heads().any(|other| is_behind(head, other)))
+            .or_else(|| self.peek_heads().next())
+            .map(|(row, _)| row)
     }
 
     /// Peeks each row, then maps IDs to the peeked rows in which each ID appears
@@ -453,7 +506,7 @@ where
     ///     4:  [2],
     /// }
     /// ```
-    fn heads_map(&mut self) -> HashMap<Id, TinyVec<[RowId; EXPECTED_REPLICAS]>> {
+    fn heads_map(&self) -> HashMap<Id, TinyVec<[RowId; EXPECTED_REPLICAS]>> {
         let capacity = self.resolved_iters.len();
         self.peek_heads()
             .fold(HashMap::with_capacity(capacity), |mut map, (row, id)| {
@@ -464,11 +517,7 @@ where
     }
 
     /// Advances the rows and returns the item in the first of them
-    ///
-    /// Minimum len of `row_ids` should be the resolution count.
     fn advance_rows(&mut self, row_ids: &[RowId]) -> Option<Item> {
-        debug_assert!(row_ids.len() >= self.resolution_count);
-
         let mut merged_item = None;
         for row_id in row_ids {
             merged_item = self.resolved_iters[*row_id].next();
@@ -478,15 +527,16 @@ where
     }
 }
 
-impl<Iter, Ident, Id, Item> Iterator for MergeInOrder<Iter, Ident>
+impl<Ident, Id, Item> Iterator for MergeInOrder<Item, Id, Ident>
 where
-    Id: Eq + hash::Hash,
+    Id: Copy + Eq + hash::Hash,
     Ident: Fn(&Item) -> Id,
-    Iter: Iterator<Item = Item>,
 {
     type Item = Item;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.skip_returned();
+
         // Choose the item that appears the most times in the heads
 
         // heads_map: (id to source row_ids)
@@ -498,18 +548,23 @@ where
 
         // Most frequent row IDs - Assume most frequent item is the one to be resolved next
         // [0, 1]
-        let chosen_rows = heads_map.into_values().max_by_key(|kv| kv.len())?;
+        let mut chosen_rows = heads_map.into_values().max_by_key(|kv| kv.len())?;
+
+        if chosen_rows.len() < self.resolution_count {
+            chosen_rows.clear();
+            chosen_rows.push(self.row_of_best_head()?);
+        }
 
         // Pull the item from the chosen rows (return only one of them)
-        self.advance_rows(&chosen_rows)
+        let item = self.advance_rows(&chosen_rows)?;
+        self.returned.insert((self.ident)(&item));
+        Some(item)
     }
 }
 
 #[cfg(test)]
 mod test {
     use std::fmt;
-
-    use common::types::ScoreType;
 
     use super::*;
 
@@ -857,6 +912,88 @@ mod test {
     impl Resolve for Vec<Val> {
         fn resolve(values: Vec<Self>, condition: ResolveCondition) -> Self {
             Resolver::resolve(values, |val| val.0, PartialEq::eq, condition)
+        }
+    }
+
+    fn resolve_scored_points(
+        replicas: Vec<Vec<ScoredPoint>>,
+        condition: ResolveCondition,
+    ) -> Vec<ScoredPoint> {
+        let replicas = replicas.into_iter().map(|points| vec![points]).collect();
+        let mut batches = Vec::<Vec<ScoredPoint>>::resolve(replicas, condition);
+        assert_eq!(batches.len(), 1);
+        batches.remove(0)
+    }
+
+    #[test]
+    fn resolve_scores_with_rounding_differences() {
+        // The last point really differs between the replicas
+        let replicas = vec![
+            vec![point(1, 100.0), point(2, 0.5), point(3, 0.3)],
+            vec![point(1, 100.00001), point(2, 0.500_000_1), point(3, 0.2999)],
+        ];
+        for condition in [ResolveCondition::All, ResolveCondition::Majority] {
+            let resolved = resolve_scored_points(replicas.clone(), condition);
+            let ids: Vec<_> = resolved.iter().map(|point| point.id).collect();
+            assert_eq!(ids, [1.into(), 2.into()]);
+        }
+
+        let infinite = vec![vec![point(1, ScoreType::INFINITY)]; 2];
+        let resolved = resolve_scored_points(infinite, ResolveCondition::All);
+        assert_eq!(resolved.len(), 1);
+    }
+
+    /// Rounding may swap points with nearly the same score. Each of them must be returned once, and
+    /// a worse point must not get ahead of them.
+    #[test]
+    fn resolve_scores_swapped_by_rounding() {
+        const HIGH: ScoreType = 0.500_000_1;
+        const LOW: ScoreType = 0.5;
+
+        // Point 4 is on one replica only, otherwise the first response is returned without a merge
+        let two_replicas = vec![
+            vec![point(1, HIGH), point(2, LOW), point(3, 0.1), point(4, 0.0)],
+            vec![point(2, HIGH), point(1, LOW), point(3, 0.1)],
+        ];
+        // One replica misses both swapped points, so its first point is a worse one
+        let mut three_replicas = two_replicas.clone();
+        three_replicas.push(vec![point(3, 0.1)]);
+
+        // The merge used to depend on the order of a `HashMap`: repeat
+        for _ in 0..100 {
+            for (replicas, condition) in [
+                (&two_replicas, ResolveCondition::All),
+                (&three_replicas, ResolveCondition::Majority),
+            ] {
+                let resolved = resolve_scored_points(replicas.clone(), condition);
+                let mut ids: Vec<_> = resolved.iter().map(|point| point.id).collect();
+                assert_eq!(ids.len(), 3, "{ids:?}");
+                ids[..2].sort_unstable();
+                assert_eq!(ids, [1.into(), 2.into(), 3.into()]);
+            }
+        }
+    }
+
+    /// Every returned point is in a majority of the replicas, but one replica misses some of them.
+    /// The result must not depend on which replica responds first.
+    #[test]
+    fn resolve_majority_with_incomplete_replica() {
+        let full = vec![point(1, 0.9), point(2, 0.8), point(3, 0.7)];
+        let missing_best = vec![point(2, 0.8), point(3, 0.7)];
+        let missing_last = vec![point(1, 0.9), point(2, 0.8)];
+        // Differs from `full` only by rounding
+        let rounded = vec![point(1, 0.9), point(2, 0.8), point(3, 0.700_000_05)];
+
+        for replicas in [
+            [missing_best.clone(), full.clone(), full.clone()],
+            [missing_last, full.clone(), full.clone()],
+            [missing_best, full, rounded],
+        ] {
+            for order in replicas.into_iter().permutations(3) {
+                let resolved = resolve_scored_points(order, ResolveCondition::Majority);
+                let ids: Vec<_> = resolved.iter().map(|point| point.id).collect();
+                assert_eq!(ids, [1.into(), 2.into(), 3.into()]);
+            }
         }
     }
 
