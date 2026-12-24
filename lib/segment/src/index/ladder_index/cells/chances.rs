@@ -31,6 +31,18 @@ pub(super) struct Groups {
     pub(super) counts: Vec<f32>,
 }
 
+/// A threshold known to be too low, see [`Groups::chances`]. It stays so when groups are added, and
+/// spares a search most of its steps then.
+#[derive(Default)]
+pub(super) struct Floor(Option<f32>);
+
+/// A group that may have a chance.
+struct Near {
+    score: f32,
+    sharpness: f32,
+    count: f32,
+}
+
 impl<'a> Scorer<'a> {
     pub(super) fn new(cells: &'a Cells, query: &CellQuery<'a>) -> Self {
         let CellQuery {
@@ -76,29 +88,25 @@ impl Groups {
     /// `Phi((s - t) / sd)`, with `s` the score of the center, `sd` the spread of the scores, and
     /// `t` such that the chances of all records add up to `wanted`. `None` when the scores say
     /// nothing (a query of zeros, for one).
-    pub(super) fn chances(&self, wanted: f64) -> Option<Vec<f32>> {
-        self.chances_among(&self.counts, wanted)
+    ///
+    /// `floor` is for the next search: with the same `wanted`, and with these groups or more.
+    pub(super) fn chances(&self, wanted: f64, floor: &mut Floor) -> Option<Vec<f32>> {
+        self.chances_among(&self.counts, wanted, floor)
     }
 
     /// The same with other numbers of records in the groups, `counts`.
-    pub(super) fn chances_among(&self, counts: &[f32], wanted: f64) -> Option<Vec<f32>> {
+    pub(super) fn chances_among(
+        &self,
+        counts: &[f32],
+        wanted: f64,
+        Floor(floor): &mut Floor,
+    ) -> Option<Vec<f32>> {
         let Self {
             scores,
             sharpness,
             counts: _,
         } = self;
         let phi = &*PHI;
-        let mut chances = vec![0f32; scores.len()];
-        let chances_at = |threshold: f32, out: &mut [f32]| -> f64 {
-            let mut sum = 0f64;
-            for (((out, score), sharpness), count) in
-                out.iter_mut().zip(scores).zip(sharpness).zip(counts)
-            {
-                *out = phi.at((score - threshold) * sharpness);
-                sum += f64::from(*out * count);
-            }
-            sum
-        };
         let bounds = scores.iter().zip(sharpness).fold(
             (f32::INFINITY, f32::NEG_INFINITY),
             |(low, high), (score, sharpness)| {
@@ -110,16 +118,46 @@ impl Groups {
             return None;
         }
         let (mut low, mut high) = bounds;
+        let chance = |near: &Near, threshold: f32| {
+            let Near {
+                score,
+                sharpness,
+                count: _,
+            } = near;
+            phi.at((score - threshold) * sharpness)
+        };
+        // A group without a chance at the floor has none above it
+        let groups = scores.iter().zip(sharpness).zip(counts);
+        let mut near: Vec<Near> = groups
+            .map(|((&score, &sharpness), &count)| Near {
+                score,
+                sharpness,
+                count,
+            })
+            .filter(|near| floor.is_none_or(|floor| chance(near, floor) > 0.0))
+            .collect();
         for _ in 0..THRESHOLD_STEPS {
             let middle = low + (high - low) / 2.0;
-            if chances_at(middle, &mut chances) > wanted {
+            if floor.is_some_and(|floor| middle <= floor) {
                 low = middle;
+                continue;
+            }
+            let sum: f64 = near
+                .iter()
+                .map(|near| f64::from(chance(near, middle) * near.count))
+                .sum();
+            if sum > wanted {
+                low = middle;
+                *floor = Some(middle);
+                near.retain(|near| chance(near, middle) > 0.0);
             } else {
                 high = middle;
             }
         }
-        chances_at(low + (high - low) / 2.0, &mut chances);
-        Some(chances)
+        let threshold = low + (high - low) / 2.0;
+        let chances = scores.iter().zip(sharpness);
+        let chances = chances.map(|(score, sharpness)| phi.at((score - threshold) * sharpness));
+        Some(chances.collect())
     }
 }
 
@@ -164,7 +202,64 @@ impl Phi {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
+
     use super::*;
+
+    /// The chances by going through all groups at every step.
+    fn chances_of_all(groups: &Groups, counts: &[f32], wanted: f64) -> Vec<f32> {
+        let phi = &*PHI;
+        let at = |threshold: f32| -> Vec<f32> {
+            let groups = groups.scores.iter().zip(&groups.sharpness);
+            groups
+                .map(|(score, sharpness)| phi.at((score - threshold) * sharpness))
+                .collect()
+        };
+        let sum = |chances: &[f32]| -> f64 {
+            let expected = chances.iter().zip(counts);
+            expected
+                .map(|(chance, count)| f64::from(chance * count))
+                .sum()
+        };
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (score, sharpness) in groups.scores.iter().zip(&groups.sharpness) {
+            low = low.min(score - Phi::REACH / sharpness);
+            high = high.max(score + Phi::REACH / sharpness);
+        }
+        for _ in 0..THRESHOLD_STEPS {
+            let middle = low + (high - low) / 2.0;
+            if sum(&at(middle)) > wanted {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        at(low + (high - low) / 2.0)
+    }
+
+    /// A floor kept while groups are added changes nothing.
+    #[test]
+    fn chances_are_the_same_above_a_floor() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..50 {
+            for wanted in [0.5, 20.0, 500.0, 1e6] {
+                let mut groups = Groups::default();
+                let mut floor = Floor::default();
+                // As in a search, the groups added later are farther away
+                for look in 0..5 {
+                    for _ in 0..rng.random_range(1..500) {
+                        let score = rng.random_range(-1.0..1.0) - 0.3 * look as f32;
+                        groups.scores.push(score);
+                        groups.sharpness.push(rng.random_range(5.0..100.0));
+                        groups.counts.push(rng.random_range(0.0..40.0));
+                    }
+                    let expected = chances_of_all(&groups, &groups.counts, wanted);
+                    assert_eq!(groups.chances(wanted, &mut floor).unwrap(), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn phi_is_the_normal_distribution() {

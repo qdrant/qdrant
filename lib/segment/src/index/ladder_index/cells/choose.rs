@@ -1,5 +1,5 @@
 use super::super::tree::Tree;
-use super::chances::{Groups, Scorer};
+use super::chances::{Floor, Groups, Scorer};
 use super::passing::Passing;
 use super::stop::{Budget, Reads, stop};
 use super::table::Cells;
@@ -86,6 +86,7 @@ impl Cells {
         let mut shares: Vec<f32> = Vec::new();
         let mut held = 0f64;
         let mut care = 1.0;
+        let mut floor = Floor::default();
         let chances = loop {
             let before = groups.len();
             let rest = &mut ranked[scored.len()..];
@@ -113,7 +114,7 @@ impl Cells {
                     first,
                 });
             }
-            let Some(chances) = groups.chances(budget.wanted) else {
+            let Some(chances) = groups.chances(budget.wanted, &mut floor) else {
                 return Chosen::default();
             };
             if before == 0
@@ -137,9 +138,15 @@ impl Cells {
         let counts = &groups.counts;
         let records: f64 = sizes.iter().map(|&size| f64::from(size)).sum();
 
+        // The leaves read at the levels tried: a leaf that is not worth a request at one is not worth
+        // it at a higher one
+        let mut worth: Vec<(f64, Vec<&Scored>)> = vec![(0.0, scored.iter().collect())];
         let reads_at = |level: f64| {
+            let lower = worth.iter().filter(|(tried, _)| *tried <= level);
+            let leaves = lower.max_by(|(a, _), (b, _)| a.total_cmp(b));
             let mut reads = Reads::default();
-            for leaf in &scored {
+            let mut read = Vec::new();
+            for &leaf in leaves.map_or(&[][..], |(_, leaves)| leaves) {
                 let gains = leaf
                     .cells
                     .clone()
@@ -158,7 +165,9 @@ impl Cells {
                 reads.cost += records + budget.request;
                 reads.covered += f64::from(gain) + level * records;
                 reads.ranges.push(range);
+                read.push(leaf);
             }
+            worth.push((level, read));
             reads
         };
         let mut found = stop(budget, budget.wanted / records.max(1.0), reads_at)
@@ -185,7 +194,7 @@ impl Budget {
 /// The share that passes a filter of the `count` records nearest to the query. The `groups` count
 /// the records that pass, and `sizes` all of them.
 pub(super) fn passing_around(groups: &Groups, sizes: &[f32], count: f64) -> f64 {
-    let Some(chances) = groups.chances_among(sizes, count) else {
+    let Some(chances) = groups.chances_among(sizes, count, &mut Floor::default()) else {
         return 1.0;
     };
     let near = |counts: &[f32]| -> f64 {

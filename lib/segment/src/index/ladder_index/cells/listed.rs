@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::chances::{Groups, Scorer};
+use super::chances::{Floor, Groups, Scorer};
 use super::choose::{CellQuery, Chosen, passing_around};
 use super::stop::{Budget, Reads, Stop, stop};
 use super::table::Cells;
@@ -151,7 +151,7 @@ impl Cells {
         }
         budget.wanted = budget.wanted.min(records.len() as f64);
         let mean_chance = budget.wanted / records.len() as f64;
-        let chances: Vec<f32> = match groups.chances(budget.wanted) {
+        let chances: Vec<f32> = match groups.chances(budget.wanted, &mut Floor::default()) {
             Some(by_cell) => cells
                 .iter()
                 .zip(by_cell)
