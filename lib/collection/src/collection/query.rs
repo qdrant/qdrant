@@ -395,10 +395,7 @@ impl Collection {
                     }
                 };
                 if let Some(&score_threshold) = score_threshold.as_ref() {
-                    fused = fused
-                        .into_iter()
-                        .take_while(|point| point.score > score_threshold.0)
-                        .collect();
+                    fused.retain(|point| point.score > score_threshold.0);
                 }
                 if let Some(prefetch_results) = prefetch_results {
                     // Only the returned page needs the results

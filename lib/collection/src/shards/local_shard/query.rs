@@ -469,7 +469,7 @@ impl LocalShard {
         let top_fused: Vec<_> = if let Some(score_threshold) = score_threshold {
             fused
                 .into_iter()
-                .take_while(|point| point.score > score_threshold)
+                .filter(|point| point.score > score_threshold)
                 .take(limit)
                 .collect()
         } else {
@@ -598,5 +598,31 @@ mod tests {
             LocalShard::fusion_rescore(sources, fusion, Some(second_score), 10).unwrap();
         assert_eq!(at_second_score.len(), 1);
         assert_eq!(at_second_score[0].id, all[0].id);
+    }
+
+    #[test]
+    fn fusion_rescore_dbsf_with_order_by_keeps_later_points_above_threshold() {
+        use segment::data_types::order_by::OrderValue;
+
+        // Order-by prefetches carry `order_value` and a constant score of 1.0, which DBSF
+        // normalizes to 0.5. Because `ScoredPoint::cmp` sorts points with `order_value` ahead
+        // of points without one, filtering must not stop early at the first failing point.
+        let mut order_by_point = scored_point(1, 1.0);
+        order_by_point.order_value = Some(OrderValue::Int(10));
+
+        let sources = vec![
+            vec![order_by_point],
+            vec![scored_point(2, 1.0), scored_point(3, 0.5)],
+        ];
+        let fusion = FusionInternal::Dbsf { weights: None };
+
+        let all = LocalShard::fusion_rescore(sources.clone(), fusion.clone(), None, 10).unwrap();
+        assert_eq!(all[0].id, PointIdType::NumId(1));
+        assert_eq!(all[0].score, 0.5);
+
+        let above_half = LocalShard::fusion_rescore(sources, fusion, Some(0.5), 10).unwrap();
+        assert_eq!(above_half.len(), 1);
+        assert_eq!(above_half[0].id, PointIdType::NumId(2));
+        assert!(above_half[0].score > 0.5);
     }
 }
