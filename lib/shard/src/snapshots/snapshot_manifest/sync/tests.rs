@@ -169,7 +169,7 @@ fn test_unknown_history_keeps_manifest() {
     for generations in [
         // A reader without generations, such as an Edge shard
         list(&[]),
-        // A reader recovered from a snapshot without generations: its only generation is empty
+        // A reader whose only generation is empty
         list(&[(R, 120)]),
     ] {
         let reader = manifest(generations.clone(), reader_segments());

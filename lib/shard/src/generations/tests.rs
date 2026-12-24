@@ -276,41 +276,41 @@ fn test_fork_point_capped_at_reader_version() {
 }
 
 #[test]
-fn test_load_or_create_at() {
+fn test_load_or_create() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
 
-    let started = ShardGenerations::load_or_create_at(dir.path(), 42);
+    let started = ShardGenerations::load_or_create(dir.path());
     assert_eq!(started.as_slice().len(), 1);
-    assert_eq!(started.as_slice()[0].start, 42);
+    assert_eq!(started.as_slice()[0].start, 0);
     assert!(generations_path(dir.path()).exists());
 
-    // Loads the saved generations, ignoring the version
-    let loaded = ShardGenerations::load_or_create_at(dir.path(), 100);
+    // Loads the saved generations
+    let loaded = ShardGenerations::load_or_create(dir.path());
     assert_eq!(loaded, started);
 
     let recovered = ShardGenerations::recovered(&loaded, 100);
     recovered.save(dir.path()).unwrap();
-    let loaded = ShardGenerations::load_or_create_at(dir.path(), 100);
+    let loaded = ShardGenerations::load_or_create(dir.path());
     assert_eq!(loaded, recovered);
 }
 
-/// A shard created before generations existed: its history is unknown
+/// A shard with an empty list: its new history starts at 0
 #[test]
-fn test_load_or_create_at_replaces_empty() {
+fn test_load_or_create_replaces_empty() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
     fs::write(generations_path(dir.path()), "[]").unwrap();
 
-    let generations = ShardGenerations::load_or_create_at(dir.path(), 7);
+    let generations = ShardGenerations::load_or_create(dir.path());
     assert_eq!(generations.as_slice().len(), 1);
-    assert_eq!(generations.as_slice()[0].start, 7);
+    assert_eq!(generations.as_slice()[0].start, 0);
 
-    let loaded = ShardGenerations::load_or_create_at(dir.path(), 8);
+    let loaded = ShardGenerations::load_or_create(dir.path());
     assert_eq!(loaded, generations);
 }
 
 /// A shard whose list is lost: its new history starts at 0
 #[test]
-fn test_load_or_create_at_replaces_unreadable() {
+fn test_load_or_create_replaces_unreadable() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
 
     // Not JSON, and a list a shard can't have
@@ -323,43 +323,47 @@ fn test_load_or_create_at_replaces_unreadable() {
     for content in ["not json", decreasing.as_str()] {
         fs::write(generations_path(dir.path()), content).unwrap();
 
-        let generations = ShardGenerations::load_or_create_at(dir.path(), 7);
+        let generations = ShardGenerations::load_or_create(dir.path());
         assert_eq!(generations.as_slice().len(), 1, "{content}");
         assert_eq!(generations.as_slice()[0].start, 0, "{content}");
 
-        let loaded = ShardGenerations::load_or_create_at(dir.path(), 8);
+        let loaded = ShardGenerations::load_or_create(dir.path());
         assert_eq!(loaded, generations, "{content}");
     }
 }
 
-/// A reader whose list was lost shares no history with any source, so it syncs in full. A reader
-/// created before generations existed keeps its manifest, see `for_partial_snapshot`.
+/// A shard whose list was lost, or that was created before generations existed, shares no history
+/// with any other shard, so it syncs in full, both as a reader and as a source
 #[test]
-fn test_load_or_create_at_sync_kind() {
-    let source = list(&[(A, 0), (B, 100)]);
+fn test_load_or_create_sync_kind() {
+    let other = at(&list(&[(A, 0), (B, 100)]), 130);
 
-    let dir = tempfile::Builder::new().tempdir().unwrap();
-    fs::write(generations_path(dir.path()), "not json").unwrap();
-    let lost = ShardGenerations::load_or_create_at(dir.path(), 120);
-    assert_eq!(
-        ShardHistory::sync_kind(&at(&lost, 120), &at(&source, 130)),
-        SyncKind::Full,
-    );
+    let lost = tempfile::Builder::new().tempdir().unwrap();
+    fs::write(generations_path(lost.path()), "not json").unwrap();
 
-    let dir = tempfile::Builder::new().tempdir().unwrap();
-    let unknown = ShardGenerations::load_or_create_at(dir.path(), 120);
-    assert!(unknown.visible(120).is_empty());
+    let missing = tempfile::Builder::new().tempdir().unwrap();
+
+    for dir in [lost, missing] {
+        let generations = ShardGenerations::load_or_create(dir.path());
+
+        // The shard has a history before its next update
+        assert_eq!(generations.visible(120), generations);
+
+        let shard = at(&generations, 120);
+        assert_eq!(ShardHistory::sync_kind(&shard, &other), SyncKind::Full);
+        assert_eq!(ShardHistory::sync_kind(&other, &shard), SyncKind::Full);
+    }
 }
 
 /// A shard whose list can't be saved still loads
 #[test]
-fn test_load_or_create_at_without_saving() {
+fn test_load_or_create_without_saving() {
     let dir = tempfile::Builder::new().tempdir().unwrap();
     let missing = dir.path().join("missing");
 
-    let generations = ShardGenerations::load_or_create_at(&missing, 7);
+    let generations = ShardGenerations::load_or_create(&missing);
     assert_eq!(generations.as_slice().len(), 1);
-    assert_eq!(generations.as_slice()[0].start, 7);
+    assert_eq!(generations.as_slice()[0].start, 0);
     assert!(!generations_path(&missing).exists());
 }
 

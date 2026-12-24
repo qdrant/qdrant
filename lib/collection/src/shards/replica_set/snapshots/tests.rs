@@ -726,7 +726,6 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
             RecoveryType::Partial => Some(local_manifest(&target).await),
         };
         let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
-        let version = read_snapshot_history(&snapshot_path).version;
         fs_err::remove_file(snapshot_path.join(SNAPSHOT_GENERATIONS_FILE)).unwrap();
 
         recover(&target, &target_dir, &snapshot_path, recovery_type).await;
@@ -734,7 +733,7 @@ async fn test_snapshot_recovery_without_generations_starts_fresh() {
         let recovered = local_generations(&target).await;
         assert_eq!(recovered.as_slice().len(), 1, "{recovery_type:?}");
         let generation = recovered.as_slice().last().unwrap();
-        assert_eq!(generation.start, version, "{recovery_type:?}");
+        assert_eq!(generation.start, 0, "{recovery_type:?}");
         assert!(
             !contains_id(&source_generations, generation),
             "{recovery_type:?}"
