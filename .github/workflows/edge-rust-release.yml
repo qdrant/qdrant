@@ -37,7 +37,7 @@ jobs:
 
       - name: Install mold
         if: startsWith(matrix.os, 'ubuntu')
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf # v1
 
       - name: Install Just
         uses: ./.github/actions/setup-just
