@@ -35,7 +35,7 @@
 //! - `LADDER_QUERY_COUNT` (200) queries without a filter, `LADDER_FILTER_QUERIES` (50) per
 //!   filter case, `LADDER_TOPS` (`10,100`), `LADDER_FILTER_TOPS` (the same),
 //!   `LADDER_CASES` (`all`, `none`, or `;`-separated parts of case names).
-//! - `LADDER_SWEEP` (`probe:stage2:rescore[:cell_pool],...`, the knobs of
+//! - `LADDER_SWEEP` (`probe:stage2:rescore[:cell_pool[:coverage]],...`, the knobs of
 //!   [`segment::index::ladder_index::env`]) for the ladder, with `LADDER_FILTER_LEAF_MIB`
 //!   (the default and `128`) as the leaf byte budgets of its filtered searches and
 //!   `LADDER_FILTER_COVERAGE` (a list, the default without it) as their coverages,
@@ -185,12 +185,17 @@ impl Knob {
                     stage2_factor,
                     rescore_factor,
                     cell_pool,
+                    coverage,
                 },
                 filter,
             ) => {
                 let mut search = format!("{probe_leaves}:{stage2_factor}:{rescore_factor}");
-                if *cell_pool != search_knobs_default().cell_pool {
+                let default = search_knobs_default();
+                if *cell_pool != default.cell_pool || *coverage != default.coverage {
                     search.push_str(&format!(":{cell_pool}"));
+                }
+                if *coverage != default.coverage {
+                    search.push_str(&format!(":{coverage}"));
                 }
                 if *filter == filter_knobs_default() {
                     search
@@ -228,22 +233,24 @@ impl Knob {
                     stage2_factor,
                     rescore_factor,
                     cell_pool,
+                    coverage,
                 },
                 LadderFilterKnobs {
                     narrow_bytes,
                     leaf_bytes,
                     point_requests,
-                    coverage,
+                    coverage: filter_coverage,
                 },
             ) => json!({
                 "probe_leaves": probe_leaves,
                 "stage2_factor": stage2_factor,
                 "rescore_factor": rescore_factor,
                 "cell_pool": cell_pool,
+                "coverage": coverage,
                 "filter_narrow_bytes": narrow_bytes,
                 "filter_leaf_bytes": leaf_bytes,
                 "filter_point_requests": point_requests,
-                "filter_coverage": coverage,
+                "filter_coverage": filter_coverage,
             }),
             Knob::Hnsw { ef, oversampling } => json!({"hnsw_ef": ef, "oversampling": oversampling}),
         }
@@ -374,11 +381,12 @@ impl Config {
                             let parts: Vec<usize> =
                                 knobs.split(':').map(|p| p.parse().unwrap()).collect();
                             let (&[probe_leaves, stage2_factor, rescore_factor]
-                            | &[probe_leaves, stage2_factor, rescore_factor, _]) = &parts[..]
+                            | &[probe_leaves, stage2_factor, rescore_factor, _]
+                            | &[probe_leaves, stage2_factor, rescore_factor, _, _]) = &parts[..]
                             else {
                                 panic!(
                                     "LADDER_SWEEP entry {knobs:?} is not \
-                                     probe:stage2:rescore[:cell_pool]"
+                                     probe:stage2:rescore[:cell_pool[:coverage]]"
                                 );
                             };
                             LadderSearchKnobs {
@@ -389,6 +397,10 @@ impl Config {
                                     .get(3)
                                     .copied()
                                     .unwrap_or(search_knobs_default().cell_pool),
+                                coverage: parts
+                                    .get(4)
+                                    .copied()
+                                    .unwrap_or(search_knobs_default().coverage),
                             }
                         })
                         .collect(),

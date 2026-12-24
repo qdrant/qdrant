@@ -2,10 +2,8 @@ use std::ops::Range;
 
 use super::chances::{Groups, Scorer};
 use super::choose::CellQuery;
+use super::stop::{Budget, Reads, Stop, stop};
 use super::table::Cells;
-
-/// Halvings of the interval the level is looked for in.
-const LEVEL_STEPS: usize = 12;
 
 /// Records known by their places, those of the points of a filter, and the cells they are in.
 #[derive(Debug)]
@@ -31,32 +29,6 @@ struct ListedLeaf {
     /// Places of its records and cells in the lists.
     records: Range<u32>,
     cells: Range<u32>,
-}
-
-/// What a query may read of the listed records and what it looks for.
-#[derive(Debug, Clone, Copy)]
-pub struct ListedBudget {
-    /// The price of a request, in records read.
-    pub request: f64,
-    /// The most a query spends, in records read.
-    pub cost: f64,
-    /// Listed records whose chances are estimated, about: those of the best leaves.
-    pub pool: usize,
-    /// Nearest records wanted.
-    pub wanted: usize,
-    /// The share of the wanted records to expect in what is read, if the budget allows it.
-    pub coverage: f64,
-}
-
-/// What a query reads.
-#[derive(Debug, Default, PartialEq)]
-struct Reads {
-    /// Records `(first, end)`, ascending.
-    ranges: Vec<(u32, u32)>,
-    /// In records, the requests included.
-    cost: f64,
-    /// Wanted records expected in the ranges.
-    covered: f64,
 }
 
 /// The last of the ascending `firsts` that is not above `value`, from `from` on.
@@ -140,7 +112,8 @@ impl Listed {
 
 impl Cells {
     /// The ranges `(first, end)` of records worth reading for the wanted ones among `listed`,
-    /// ascending. Not empty unless `listed` is, or the budget too small for a record.
+    /// ascending. The chances of about `pool` listed records are estimated, those of the best
+    /// leaves. Not empty unless `listed` is, or the budget too small for a record.
     ///
     /// Every listed record of a cell has the same chance to be wanted, see [`Groups::chances`]. The
     /// ranges are those with the largest sum of chances less `level` times the cost, for the
@@ -149,9 +122,10 @@ impl Cells {
         &self,
         query: &CellQuery<'_>,
         listed: &Listed,
-        budget: ListedBudget,
+        pool: usize,
+        mut budget: Budget,
     ) -> Vec<(u32, u32)> {
-        let leaves = listed.best_leaves(query.leaf_scores, budget.pool);
+        let leaves = listed.best_leaves(query.leaf_scores, pool);
         let scorer = Scorer::new(self, query);
         let mut groups = Groups::default();
         let mut records: Vec<u32> = Vec::new();
@@ -171,9 +145,9 @@ impl Cells {
         if records.is_empty() {
             return Vec::new();
         }
-        let wanted = budget.wanted.min(records.len()) as f64;
-        let mean_chance = wanted / records.len() as f64;
-        let chances: Vec<f32> = match groups.chances(wanted) {
+        budget.wanted = budget.wanted.min(records.len() as f64);
+        let mean_chance = budget.wanted / records.len() as f64;
+        let chances: Vec<f32> = match groups.chances(budget.wanted) {
             Some(by_cell) => cells
                 .iter()
                 .zip(by_cell)
@@ -183,34 +157,10 @@ impl Cells {
             None => vec![mean_chance as f32; records.len()],
         };
 
-        // Levels by their logarithm, from one that reads records of a chance far below the mean
         let mut steps = Vec::with_capacity(records.len());
-        let mut found = Reads::default();
-        let mut too_much = Reads::default();
-        let (mut low, mut high) = ((mean_chance / 64.0 / (budget.request + 1.0)).log2(), 0f64);
-        for _ in 0..LEVEL_STEPS {
-            let middle = (low + high) / 2.0;
-            let reads = best_ranges(
-                &records,
-                &chances,
-                middle.exp2(),
-                budget.request,
-                &mut steps,
-            );
-            if reads.cost > budget.cost {
-                low = middle;
-                too_much = reads;
-            } else if reads.covered >= budget.coverage * wanted {
-                low = middle;
-                found = reads;
-            } else {
-                high = middle;
-                // Levels only get lower until one covers what is wanted
-                if found.covered < budget.coverage * wanted {
-                    found = reads;
-                }
-            }
-        }
+        let Stop { found, too_much } = stop(budget, mean_chance, |level| {
+            best_ranges(&records, &chances, level, budget.request, &mut steps)
+        });
         if found.ranges.is_empty() {
             // Many equal chances: all of these records are over the budget and none is under it
             return within(too_much.ranges, budget);
@@ -220,7 +170,7 @@ impl Cells {
 }
 
 /// The first of `ranges` that the budget allows, the last of them cut short.
-fn within(mut ranges: Vec<(u32, u32)>, budget: ListedBudget) -> Vec<(u32, u32)> {
+fn within(mut ranges: Vec<(u32, u32)>, budget: Budget) -> Vec<(u32, u32)> {
     let mut left = budget.cost;
     ranges.retain_mut(|(first, end)| {
         let records = (left - budget.request)
@@ -325,11 +275,10 @@ mod tests {
 
     #[test]
     fn ranges_are_cut_to_the_budget() {
-        let budget = |cost: f64| ListedBudget {
+        let budget = |cost: f64| Budget {
             request: REQUEST,
             cost,
-            pool: 1,
-            wanted: 1,
+            wanted: 1.0,
             coverage: 1.0,
         };
         let ranges = vec![(5, 25), (400, 430), (900, 901)];

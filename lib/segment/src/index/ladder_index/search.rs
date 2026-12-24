@@ -6,7 +6,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
-use super::cells::{Budget, CellQuery, Cells, Listed, ListedBudget};
+use super::cells::{Budget, CellQuery, Cells, Listed};
 use super::config::{PointMap, RECORD_ID_BYTES};
 use super::data::LadderData;
 use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
@@ -33,8 +33,7 @@ const LEAF_POINTS_PER_RESULT: usize = 16;
 /// Records of one point at most: its own and its copies.
 const MAX_RECORDS_PER_POINT: usize = 3;
 
-/// The price of a request in bytes read, for a filter whose points are read one by one: about what
-/// it is on S3 Express One Zone.
+/// The price of a request in bytes read: about what it is on S3 Express One Zone.
 const REQUEST_BYTES: usize = 50_000;
 
 /// The final records of all points of a filter are read if that takes at most this many times the
@@ -133,7 +132,9 @@ struct ListedRecords<'a> {
     listed: Listed,
     /// The points by offset.
     bits: BitVec,
-    budget: ListedBudget,
+    /// Points of the filter whose chances are estimated.
+    pool: usize,
+    budget: Budget,
 }
 
 /// The points of a filter, and where they are among the leaves.
@@ -155,9 +156,13 @@ struct ListedPoints {
 
 /// The leaves a search reads.
 enum LeafChoice<'a> {
-    /// The best cells for the price of reading `probe` whole leaves, when the share `passing` of
-    /// the points counts. The best `probe` leaves if the index has no cells.
-    Cells { probe: usize, passing: f64 },
+    /// The best cells, within `budget`: the first look is at `first_leaves` leaves. The best `probe`
+    /// leaves if the index has no cells.
+    Cells {
+        probe: usize,
+        first_leaves: usize,
+        budget: Budget,
+    },
     /// These.
     These(Vec<u32>),
     /// Not whole leaves but the records of the points of a filter.
@@ -210,9 +215,12 @@ impl<S: UniversalRead> LadderData<S> {
         let read = match leaves {
             LeafChoice::These(leaves) => self.records_of_leaves(leaves),
             LeafChoice::Records(listed) => self.listed_records(query, &dots, listed),
-            LeafChoice::Cells { probe, passing } => {
-                let wanted = top as f64 / passing;
-                let cells = self.best_cells(query, &dots, wanted, probe, knobs);
+            LeafChoice::Cells {
+                probe,
+                first_leaves,
+                budget,
+            } => {
+                let cells = self.best_cells(query, &dots, first_leaves, budget);
                 if cells.is_empty() {
                     self.records_of_leaves(best(probe))
                 } else {
@@ -342,26 +350,22 @@ impl<S: UniversalRead> LadderData<S> {
             .collect()
     }
 
-    /// The records `(first, end)` of the cells worth reading for the `wanted` nearest to `query`,
-    /// at the price of `probe` whole leaves, ascending. Empty when there are no cells, when the
-    /// knobs or the number of leaves ask for whole leaves, or when no cell is worth it.
+    /// The records `(first, end)` of the cells worth reading for `query` within `budget`, ascending.
+    /// Empty when there are no cells, when `first_leaves` is 0, or when no cell is worth it.
     fn best_cells(
         &self,
         query: &[f32],
         dots: &[f32],
-        wanted: f64,
-        probe: usize,
-        knobs: &LadderSearchKnobs,
+        first_leaves: usize,
+        budget: Budget,
     ) -> Vec<(u32, u32)> {
         let Some(cells) = &self.cells else {
             return Vec::new();
         };
-        if knobs.cell_pool == 0 || probe >= self.config.leaf_count {
+        if first_leaves == 0 {
             return Vec::new();
         }
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
-        let copies_and_own =
-            self.config.record_count as f64 / self.config.indexed_vector_count.max(1) as f64;
         cells.choose(
             &CellQuery {
                 dots,
@@ -369,11 +373,8 @@ impl<S: UniversalRead> LadderData<S> {
                 leaf_scores: &leaf_scores,
                 tree: self.coder.tree(),
             },
-            Budget {
-                leaves: probe,
-                pool: probe.saturating_mul(knobs.cell_pool),
-                wanted: (wanted * copies_and_own) as usize,
-            },
+            first_leaves,
+            budget,
         )
     }
 
@@ -394,6 +395,7 @@ impl<S: UniversalRead> LadderData<S> {
                 tree: self.coder.tree(),
             },
             &listed.listed,
+            listed.pool,
             listed.budget,
         )
     }
@@ -680,16 +682,44 @@ where
             .div_ceil(leaf_points_mean),
     );
 
+    let filter_knobs = filter_knobs();
+    let leaf_bytes = (data.config.record_count * data.config.record_bytes())
+        .div_ceil(data.config.leaf_count.max(1))
+        .max(1);
+    // The most leaves a search reads, and the price of that
+    let most_leaves = (filter_knobs.leaf_bytes / leaf_bytes).max(base_probe);
+    let request = REQUEST_BYTES as f64 / data.config.record_bytes() as f64;
+    let most_cost =
+        most_leaves as f64 * (leaf_bytes as f64 / data.config.record_bytes() as f64 + request);
+    // A request for twice the width is content to miss half as many of the records
+    let width = probe_leaves as f64 / knobs.probe_leaves.max(1) as f64;
+    let coverage_of = |thousandths: usize| {
+        let missed = 1.0 - thousandths as f64 / 1000.0;
+        1.0 - (missed / width).clamp(0.0, 0.5)
+    };
+    // An index of a few leaves is read whole
+    let first_leaves = |probe: usize| {
+        if base_probe < data.config.leaf_count {
+            probe.saturating_mul(knobs.cell_pool)
+        } else {
+            0
+        }
+    };
+    let records_per_point = data.config.record_count as f64 / indexed as f64;
+    // The budget of a search that does not know the points it looks for: the share `passing` of all
+    // points counts
+    let cells_budget = |passing: f64| Budget {
+        request,
+        cost: most_cost,
+        wanted: top as f64 / passing * records_per_point,
+        coverage: coverage_of(knobs.coverage),
+    };
+
     let plan = match filter {
         None => FilterPlan::Unfiltered,
         Some(filter) => {
-            let filter_knobs = filter_knobs();
             let cardinality = view.payload_index.estimate_cardinality(filter)?;
             // As many more leaves as the filter thins the points out
-            let leaf_bytes = (data.config.record_count * data.config.record_bytes())
-                .div_ceil(data.config.leaf_count.max(1))
-                .max(1);
-            let budget = (filter_knobs.leaf_bytes / leaf_bytes).max(base_probe);
             let wanted_for =
                 |points: usize| base_probe.saturating_mul(indexed.div_ceil(points.max(1)));
             // The points are listed if their stage codes fit the budget of the leaves, or if
@@ -698,7 +728,7 @@ where
             let by_codes = filter_knobs.leaf_bytes / data.config.point_code_bytes().max(1);
             let by_list = filter_knobs.leaf_bytes / size_of::<PointOffsetType>();
             let listed = cardinality.exp <= by_codes
-                || (wanted_for(cardinality.exp) > budget && cardinality.exp <= by_list);
+                || (wanted_for(cardinality.exp) > most_leaves && cardinality.exp <= by_list);
             if listed {
                 let is_stopped = query_context.is_stopped();
                 let mut points = view.payload_index.query_points(filter, &is_stopped)?;
@@ -723,7 +753,7 @@ where
                     // A final record cannot be scored without the stage codes of its point
                     FinalNesting::InStageRecords => false,
                 };
-                let probe = wanted_for(points.len()).min(budget);
+                let probe = wanted_for(points.len()).min(most_leaves);
                 let bits_of = |points: &[PointOffsetType]| {
                     let mut bits = BitVec::repeat(false, data.config.final_slots);
                     for &id in points {
@@ -744,26 +774,20 @@ where
                 if narrow {
                     FilterPlan::Points(points)
                 } else if let Some((cells, records)) = records {
-                    let request = REQUEST_BYTES as f64 / data.config.record_bytes() as f64;
-                    let leaf_records =
-                        data.config.record_count as f64 / data.config.leaf_count.max(1) as f64;
-                    // A request for twice the width is content to miss half as many points
-                    let missed = 1.0 - filter_knobs.coverage as f64 / 1000.0;
-                    let width = probe_leaves as f64 / knobs.probe_leaves.max(1) as f64;
                     FilterPlan::Records(ListedRecords {
                         cells,
                         listed: Listed::new(records, cells),
                         bits: bits_of(&points),
-                        budget: ListedBudget {
+                        // Of the points of the filter as many as the first look of a search
+                        // without one is at
+                        pool: base_probe
+                            .saturating_mul(leaf_points_mean)
+                            .saturating_mul(knobs.cell_pool),
+                        budget: Budget {
                             request,
-                            cost: budget as f64 * (leaf_records + request),
-                            // Of the points of the filter as many as the cells of a search without
-                            // one hold points
-                            pool: base_probe
-                                .saturating_mul(leaf_points_mean)
-                                .saturating_mul(knobs.cell_pool),
-                            wanted: top,
-                            coverage: 1.0 - (missed / width).clamp(0.0, 0.5),
+                            cost: most_cost,
+                            wanted: top as f64,
+                            coverage: coverage_of(filter_knobs.coverage),
                         },
                     })
                 } else if few_runs(probe.max(filter_knobs.point_requests)) {
@@ -784,7 +808,7 @@ where
                         leaf_points,
                         // As many points of the filter as a search without one sees points
                         target: base_probe.saturating_mul(leaf_points_mean),
-                        max_leaves: budget,
+                        max_leaves: most_leaves,
                         point_requests: filter_knobs.point_requests,
                         copies_per_leaf,
                     })
@@ -792,7 +816,7 @@ where
             } else {
                 FilterPlan::Leaves {
                     filter,
-                    probe: wanted_for(cardinality.exp).min(budget),
+                    probe: wanted_for(cardinality.exp).min(most_leaves),
                     passing: (cardinality.exp.max(1) as f64 / indexed as f64).min(1.0),
                 }
             }
@@ -850,7 +874,8 @@ where
                         top,
                         LeafChoice::Cells {
                             probe: base_probe,
-                            passing: 1.0,
+                            first_leaves: first_leaves(base_probe),
+                            budget: cells_budget(1.0),
                         },
                         knobs,
                         is_deleted,
@@ -926,7 +951,8 @@ where
                         top,
                         LeafChoice::Cells {
                             probe: *probe,
-                            passing: *passing,
+                            first_leaves: first_leaves(*probe),
+                            budget: cells_budget(*passing),
                         },
                         knobs,
                         is_deleted,

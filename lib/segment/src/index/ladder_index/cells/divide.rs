@@ -9,6 +9,7 @@ use super::super::points::Points;
 use super::super::router::Router;
 use super::super::tree::Tree;
 use super::codes::{CellCodes, cell_dirs};
+use super::strays::{Parted, part};
 use super::table::Cells;
 use super::{GROUPS, Spread, group_of};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
@@ -154,7 +155,7 @@ pub fn divide(
     for group in groups {
         centers.extend_from_slice(&group.centers);
     }
-    let codes = CellCodes::build(&centers, dirs, by.tree);
+    let codes = CellCodes::build(&centers, &counts, dirs, by.tree);
     Ok(Cells::new(&cells, counts, codes, spread))
 }
 
@@ -223,8 +224,9 @@ impl LeafCells {
     }
 }
 
-/// k-means of the records of a leaf, the cells in the order of [`axis_order`]. Adds the records by
-/// cell and their counts to `out`, and leaves the rows of the leaf in `scratch`.
+/// k-means of the records of a leaf, its strays apart, the cells in the order of [`axis_order`].
+/// Adds the records by cell and their counts to `out`, and leaves the rows of the leaf in
+/// `scratch`.
 fn divide_leaf(
     points: &impl Points,
     leaf: &[u32],
@@ -236,13 +238,25 @@ fn divide_leaf(
     let Scratch { vector, rows, work } = scratch;
     let dim = points.dim();
     rows.load(points, leaf, vector);
-    let wanted = ((leaf.len() as f64 / cell_records.max(1) as f64).round() as usize)
-        .clamp(1, leaf.len().clamp(1, usize::from(u16::MAX)));
+    let Parted { alike, strays } = part(rows);
     let mut cell_of = vec![0u32; leaf.len()];
-    if wanted > 1 {
-        let all: Vec<u32> = (0..leaf.len() as u32).collect();
-        let (centers, _) = kmeans(rows, &all, wanted, ROUNDS, seed, work);
-        centers.assign(rows, Rows::All, work, &mut cell_of);
+    let mut wanted = 0;
+    let of_alike = ((alike.len() as f64 / cell_records.max(1) as f64).round() as usize)
+        .clamp(1, usize::from(u16::MAX / 2));
+    // A stray has a cell of its own, unless there are more of them than cells
+    for (rows_of_part, cells) in [
+        (&alike, of_alike.min(alike.len())),
+        (&strays, of_alike.min(strays.len())),
+    ] {
+        let mut cell_of_part = vec![0u32; rows_of_part.len()];
+        if cells > 1 {
+            let (centers, _) = kmeans(rows, rows_of_part, cells, ROUNDS, seed, work);
+            centers.assign(rows, Rows::Of(rows_of_part), work, &mut cell_of_part);
+        }
+        for (&row, cell) in rows_of_part.iter().zip(cell_of_part) {
+            cell_of[row as usize] = wanted as u32 + cell;
+        }
+        wanted += cells;
     }
     let mut counts = vec![0u32; wanted];
     let mut sums = vec![0f32; wanted * dim];

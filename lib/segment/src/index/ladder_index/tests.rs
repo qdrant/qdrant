@@ -254,6 +254,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         stage2_factor: default_search.stage2_factor,
         rescore_factor: default_search.rescore_factor,
         cell_pool: 0,
+        coverage: default_search.coverage,
     };
     let no_narrow = LadderFilterKnobs {
         narrow_bytes: 0,
@@ -365,6 +366,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         stage2_factor: default_search.stage2_factor,
         rescore_factor: default_search.rescore_factor,
         cell_pool: 0,
+        coverage: default_search.coverage,
     });
     set_filter_knobs_for_test(LadderFilterKnobs {
         narrow_bytes: 0,

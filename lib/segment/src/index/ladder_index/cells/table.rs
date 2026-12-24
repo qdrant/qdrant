@@ -214,7 +214,7 @@ mod tests {
             variances: (1..=counts.len()).map(|i| 1e-3 * i as f32).collect(),
             factors: std::array::from_fn(|g| 1.0 + g as f32),
         };
-        let codes = CellCodes::build(&centers, dirs, &Tree::build());
+        let codes = CellCodes::build(&centers, &counts, dirs, &Tree::build());
         let table = Cells::new(&cells, counts, codes, spread.clone());
         let leaf_offsets = [0u32, 561, 816, 1729];
         let bytes = table.to_bytes();

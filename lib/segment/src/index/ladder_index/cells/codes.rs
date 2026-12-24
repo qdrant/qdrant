@@ -13,7 +13,7 @@ const BYTE_VALUES: usize = 256;
 /// The coded centers of the cells, each less the decoded code of its leaf.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellCodes {
-    /// Per direction, the root mean square of what the codes hold.
+    /// Per direction, the root mean square of what the codes hold, over the records of the cells.
     pub scales: Vec<f32>,
     /// [`Self::code_bytes`] per cell, the first direction in the low bits.
     pub data: Vec<u8>,
@@ -37,19 +37,22 @@ pub fn code_bytes(dirs: usize) -> usize {
 
 impl CellCodes {
     /// Codes the rows of `centers` (`cells x dirs`): the projections of the centers less those of
-    /// their leaves.
-    pub fn build(centers: &[f32], dirs: usize, tree: &Tree) -> Self {
+    /// their leaves. The cells count by their records (`counts`): the center of a stray with a cell
+    /// of its own is far from the leaf, and would make the codes of all others coarse.
+    pub fn build(centers: &[f32], counts: &[u16], dirs: usize, tree: &Tree) -> Self {
         /// Rows summed by one task; the sums are added in order.
         const TASK: usize = 4096;
         let count = centers.len() / dirs;
+        let records: f64 = counts.iter().map(|&count| f64::from(count)).sum();
         let parts: Vec<Vec<f64>> = centers
             .par_chunks(TASK * dirs)
-            .map(|rows| {
+            .zip(counts.par_chunks(TASK))
+            .map(|(rows, counts)| {
                 let mut sum = vec![0f64; dirs];
-                for row in rows.chunks_exact(dirs) {
+                for (row, &count) in rows.chunks_exact(dirs).zip(counts) {
                     sum.iter_mut()
                         .zip(row)
-                        .for_each(|(s, &x)| *s += f64::from(x) * f64::from(x));
+                        .for_each(|(s, &x)| *s += f64::from(count) * f64::from(x) * f64::from(x));
                 }
                 sum
             })
@@ -57,7 +60,7 @@ impl CellCodes {
         let scales: Vec<f32> = (0..dirs)
             .map(|d| {
                 let sum: f64 = parts.iter().map(|part| part[d]).sum();
-                ((sum / count.max(1) as f64).sqrt() as f32).max(1e-12)
+                ((sum / records.max(1.0)).sqrt() as f32).max(1e-12)
             })
             .collect();
         let bytes = code_bytes(dirs);
@@ -149,7 +152,7 @@ mod tests {
             let centers: Vec<f32> = (0..700 * dirs)
                 .map(|i| gaussian(&mut rng) as f32 / (1.0 + (i % dirs) as f32).sqrt())
                 .collect();
-            let codes = CellCodes::build(&centers, dirs, &tree);
+            let codes = CellCodes::build(&centers, &[1; 700], dirs, &tree);
             assert_eq!(codes.data.len(), 700 * code_bytes(dirs));
             let query: Vec<f32> = (0..dirs).map(|_| gaussian(&mut rng) as f32).collect();
             let scores = codes.scores(&query, &tree);
