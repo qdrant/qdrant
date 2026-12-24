@@ -126,8 +126,11 @@ fn execute_batch_search(
     let no_vector = WithVector::Bool(false);
     let top = search.top();
     let (params, with_payload, with_vector, kind) = match &search {
-        SegmentSearch::AsRequested { top: _ } => (
-            search_params.params,
+        SegmentSearch::AsRequested {
+            top: _,
+            auto_params,
+        } => (
+            auto_params.as_ref().or(search_params.params),
             &search_params.with_payload,
             &search_params.with_vector,
             SegmentResultKind::Scored,
