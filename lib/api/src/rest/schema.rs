@@ -627,8 +627,10 @@ pub struct Dbsf {
 #[serde(untagged)]
 pub enum VectorInput {
     DenseVector(DenseVector),
-    SparseVector(SparseVector),
+    // Serde can also read a sparse vector struct from a two-element sequence.
+    // Try the dense multivector first so integer coordinates aren't read as indices.
     MultiDenseVector(MultiDenseVector),
+    SparseVector(SparseVector),
     Id(segment::types::PointIdType),
     Document(Document),
     Image(Image),
@@ -1832,5 +1834,41 @@ mod tests {
         let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
         // Bm25 option is used only for schema, actual deserialization will happen in specialized code
         assert_matches!(options, DocumentOptions::Common(_));
+    }
+
+    #[test]
+    fn test_query_multivector_accepts_integer_coordinates() {
+        for query in [
+            "[[1,1],[0,1]]",
+            "[[1,1],[0.0,1.0]]",
+            "[[1.0,1.0],[0,1]]",
+            "[[1.0,1.0],[0.0,1.0]]",
+        ] {
+            let request: QueryRequestInternal = serde_json::from_str(&format!(
+                r#"{{"using":"tokens","query":{query},"limit":1,"params":{{"exact":true}}}}"#,
+            ))
+            .unwrap();
+            request.validate().unwrap();
+            let Some(QueryInterface::Nearest(VectorInput::MultiDenseVector(vector))) =
+                request.query
+            else {
+                panic!(
+                    "expected a dense multivector from {query}, got {:?}",
+                    request.query
+                );
+            };
+            assert_eq!(vector, vec![vec![1.0, 1.0], vec![0.0, 1.0]]);
+        }
+    }
+
+    #[test]
+    fn test_query_sparse_vector_accepts_named_fields() {
+        let query: QueryInterface =
+            serde_json::from_str(r#"{"indices":[1,3],"values":[1,2]}"#).unwrap();
+        let QueryInterface::Nearest(VectorInput::SparseVector(vector)) = query else {
+            panic!("expected a sparse vector, got {query:?}");
+        };
+        assert_eq!(vector.indices, vec![1, 3]);
+        assert_eq!(vector.values, vec![1.0, 2.0]);
     }
 }
