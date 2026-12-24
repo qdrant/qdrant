@@ -97,7 +97,7 @@ where
         // Handle score threshold.
         let rescored = match score_threshold {
             Some(threshold) => {
-                Either::Left(rescored_iter.filter(move |point| point.score >= threshold))
+                Either::Left(rescored_iter.filter(move |point| point.score > threshold))
             }
             None => Either::Right(rescored_iter),
         }
@@ -265,5 +265,44 @@ mod tests {
             let expected = id * 10 + u64::from(id == 3);
             assert_eq!(point.score, expected as f32, "point {id}");
         }
+    }
+
+    #[test]
+    fn rescore_score_threshold_is_strict() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+        let _scope = ambient::test_guard();
+
+        for id in [1, 2, 3] {
+            let mut vectors = NamedVectors::default();
+            vectors.insert(
+                DEFAULT_VECTOR_NAME.to_owned(),
+                VectorInternal::Dense(vec![id as f32, 0.0]),
+            );
+            segment
+                .upsert_point(id, PointIdType::NumId(id), vectors)
+                .unwrap();
+        }
+
+        let ctx = FormulaContext {
+            formula: ParsedFormula {
+                payload_vars: HashSet::new(),
+                conditions: Vec::new(),
+                defaults: HashMap::new(),
+                formula: ParsedExpression::new_score_id(0),
+            },
+            prefetches_results: vec![vec![scored(1, 0.5), scored(2, 0.75), scored(3, 0.25)]],
+            limit: 10,
+            score_threshold: Some(0.5),
+            is_stopped: Arc::new(AtomicBool::new(false)),
+        };
+
+        let rescored = segment.rescore_with_formula(Arc::new(ctx)).unwrap();
+
+        let scores: Vec<_> = rescored
+            .into_iter()
+            .map(|point| (point.id, point.score))
+            .collect();
+        assert_eq!(scores, vec![(PointIdType::NumId(2), 0.75)]);
     }
 }
