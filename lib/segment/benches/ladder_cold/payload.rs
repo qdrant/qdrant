@@ -702,6 +702,65 @@ pub fn synthetic_cases(
                 .collect(),
         });
     }
+    // A narrow condition together with one that many points pass
+    for (name, definition, pred) in [
+        (
+            "both: keyword 0.1% AND range 50%",
+            "label = l01 AND num < 500000",
+            vec![has_label("l01"), num_below(percent_of(50))],
+        ),
+        (
+            "both: keyword 1% AND range 90%",
+            "label = l1 AND num < 900000",
+            vec![has_label("l1"), num_below(percent_of(90))],
+        ),
+        (
+            "both: keyword 1% AND geo 30%",
+            "label = l1 AND place in 30% of the longitudes",
+            vec![has_label("l1"), west_of(30)],
+        ),
+        (
+            "both: tenant 1% AND geo 60%",
+            "tenant = t1 AND place in 60% of the longitudes",
+            vec![is_tenant("t1"), west_of(60)],
+        ),
+        (
+            "both: keyword 10% AND geo 10%",
+            "label = l10 AND place in 10% of the longitudes",
+            vec![has_label("l10"), west_of(10)],
+        ),
+        (
+            "both: keyword 10% AND range 60%",
+            "label = l10 AND num < 600000",
+            vec![has_label("l10"), num_below(percent_of(60))],
+        ),
+        (
+            "both: keyword 1% AND (geo 30% OR range 20%)",
+            "label = l1 AND (place in 30% of the longitudes OR num < 200000)",
+            vec![
+                has_label("l1"),
+                Pred::Any(vec![west_of(30), num_below(percent_of(20))]),
+            ],
+        ),
+    ] {
+        cases.push(fixed(name, definition, Pred::All(pred)));
+    }
+    cases.push(Case {
+        name: "both: keyword 1% AND topics cut 40".to_owned(),
+        definition: format!(
+            "label = l1 AND NOT cluster in the 40 of {CLUSTERS} nearest to the query"
+        ),
+        queries: (0..count)
+            .map(|q| {
+                let near = Pred::AnyNum {
+                    field: cluster,
+                    values: numbers(&query_clusters[q][..40]),
+                };
+                let not_near = Pred::Not(Box::new(near));
+                (q, Some(Pred::All(vec![has_label("l1"), not_near])))
+            })
+            .collect(),
+    });
     for keep in [5, 20] {
         cases.push(Case {
             name: format!("topics kept {keep:02}, the nearest"),
