@@ -1,3 +1,4 @@
+mod pending_index;
 pub mod segment_entry;
 pub mod snapshot_entry;
 
