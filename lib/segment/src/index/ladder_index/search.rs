@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 
 use super::cells::{Budget, CellQuery, Chosen, Passing};
 use super::config::RECORD_ID_BYTES;
+use super::coverage::coverage_for;
 use super::data::LadderData;
 use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
 use super::estimates::Estimates;
@@ -589,10 +590,7 @@ where
         most_leaves as f64 * (leaf_bytes as f64 / data.config.record_bytes() as f64 + request);
     // A request for twice the width is content to miss half as many of the records
     let width = probe_leaves as f64 / knobs.probe_leaves.max(1) as f64;
-    let coverage_of = |thousandths: usize| {
-        let missed = 1.0 - thousandths as f64 / 1000.0;
-        1.0 - (missed / width).clamp(0.0, 0.5)
-    };
+    let coverage_of = |thousandths: usize| coverage_for(thousandths, width, top);
     // An index of a few leaves is read whole
     let first_leaves = |probe: usize| {
         if base_probe < data.config.leaf_count {

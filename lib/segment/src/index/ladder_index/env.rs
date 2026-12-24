@@ -33,7 +33,7 @@ pub struct LadderSearchKnobs {
     pub cell_pool: usize,
     /// Thousandths of the records looked for that a search expects in the cells it reads: it reads
     /// the best ones until they add up to this. A point has several records, so more of the points
-    /// are found.
+    /// are found. For up to 10 results: a search for more misses up to twice as many.
     pub coverage: usize,
 }
 
@@ -82,7 +82,8 @@ pub struct LadderFilterKnobs {
     pub point_requests: usize,
     /// Thousandths of the points looked for that a search expects in what it reads, when it picks
     /// the records of the points of a filter by their cells. For the default number of leaves to
-    /// probe: a request for more of them misses fewer points.
+    /// probe and up to 10 results: a request for more leaves misses fewer points, a request for
+    /// more results up to twice as many.
     pub coverage: usize,
     /// How the points of a filter get known.
     pub wide_answers: WideAnswers,

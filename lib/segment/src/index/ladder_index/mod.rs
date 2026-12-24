@@ -18,6 +18,7 @@ mod byte_rows;
 mod cells;
 pub mod codes;
 mod config;
+mod coverage;
 mod data;
 mod encode;
 pub mod env;
