@@ -39,7 +39,9 @@ pub fn create_field_index(
         // stay cheap; those resolve to `AlreadyExists` in the build below.
         let already_indexed =
             write_segment.get_indexed_fields().get(field_name) == Some(field_schema);
-        if !already_indexed {
+        // Also skipped for segments that never held a point (`is_empty` counts deleted points
+        // too): the build observes no payload state that could be lost in a crash.
+        if !already_indexed && !write_segment.is_empty() {
             // Also flushes the destinations of pending copy-on-write moves out of this
             // segment first; see `SegmentHolder::flush_segment_with_cow_destinations`.
             segments.flush_segment_with_cow_destinations(segment_id, &**write_segment)?;
