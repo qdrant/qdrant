@@ -50,9 +50,13 @@ impl EdgeShard {
         &self,
         budget: ResourceBudget,
         payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
-        stopped: &AtomicBool,
+        scope: &EdgeScope,
     ) -> OperationResult<bool> {
-        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        let stopped: &AtomicBool = scope.is_stopped();
+        // The scope carries `stopped`, so work that takes no stop flag, such as populating the
+        // page cache, stops with it too, see `common::ambient::is_stopped`.
+        let _scope = scope.handoff().into_scope();
+        let _unmeasured = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let optimizers = self.build_blocking_optimizers(payload_schema.clone());
         let mut optimized_any = false;
 
@@ -206,8 +210,7 @@ impl Scoped<'_, EdgeShard> {
 
     /// [`EdgeShard::optimize_with_budget`] in this scope, see [`optimize`](Self::optimize).
     pub fn optimize_with_budget(&self, budget: ResourceBudget) -> OperationResult<bool> {
-        self.shard
-            .optimize_with(budget, None, self.scope.is_stopped())
+        self.shard.optimize_with(budget, None, self.scope)
     }
 }
 

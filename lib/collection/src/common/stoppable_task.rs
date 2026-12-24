@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
+use common::ambient::{AmbientContext, Handoff};
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -57,6 +58,10 @@ impl<T> StoppableTaskHandle<T> {
 }
 
 /// Spawn stoppable task `f`
+///
+/// `f` runs in an unmeasured ambient scope that carries its stop flag, so work deep inside it
+/// that takes no stop flag, such as populating the page cache, stops with it too, see
+/// [`common::ambient::is_stopped`].
 pub fn spawn_stoppable<F, T>(f: F) -> StoppableTaskHandle<T>
 where
     F: FnOnce(&AtomicBool) -> T + Send + 'static,
@@ -79,7 +84,10 @@ where
         // TODO: Should we use `Ordering::Release` or `Ordering::SeqCst`? 🤔
         started.store(true, Ordering::Relaxed);
 
-        Some(f(&stopped))
+        let scope = Handoff::Unmeasured(Some(
+            AmbientContext::root("stoppable task", None, None).with_stop(Arc::clone(&stopped)),
+        ));
+        Some(scope.enter(|| f(&stopped)))
     });
 
     StoppableTaskHandle {
