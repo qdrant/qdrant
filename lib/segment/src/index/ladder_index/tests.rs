@@ -350,6 +350,23 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         2 * queries.len() as u64
     );
 
+    // Most of the points: the stage codes of all are read at once
+    set_filter_knobs_for_test(no_narrow);
+    let by_codes = queries_by(FilterPlanKind::PointCodes);
+    let most = west_of(0.6);
+    let mut hits = 0;
+    for query in &queries {
+        let expected = search(&segment, query, Some(&most), Some(&exact));
+        let found = search(&segment, query, Some(&most), None);
+        hits += found.iter().filter(|id| expected.contains(id)).count();
+    }
+    let recall = hits as f64 / (queries.len() * TOP) as f64;
+    assert!(recall >= 0.9, "recall {recall} by stage codes");
+    assert_eq!(
+        queries_by(FilterPlanKind::PointCodes) - by_codes,
+        queries.len() as u64
+    );
+
     // Filters whose index is asked about every point: the answers come back in another order. On
     // their own and as one of two conditions
     set_filter_knobs_for_test(no_budget);

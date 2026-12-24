@@ -257,12 +257,17 @@ fn price_of_every_point(
     if !has_list(&cardinality) {
         return Ok(None);
     }
-    // Whatever the kind of the list, at most
-    let list: usize = cardinality
-        .primary_clauses
-        .iter()
-        .map(|PrimaryClause { condition: _, exp }| exp.saturating_mul(PLACE_ENTRY_BYTES))
-        .sum();
+    let mut list = 0u64;
+    for PrimaryClause { condition, exp } in &cardinality.primary_clauses {
+        let known = match condition {
+            PrimaryCondition::Condition(condition) => estimates.index.list_bytes(condition)?,
+            PrimaryCondition::Ids(_)
+            | PrimaryCondition::HasVector(_)
+            | PrimaryCondition::Points(_) => None,
+        };
+        // Whatever the kind of the list, at most
+        list += known.unwrap_or(exp.saturating_mul(PLACE_ENTRY_BYTES) as u64);
+    }
     let check = count_conditions(filter) * READS_PER_CHECK * REQUEST_BYTES;
     let checks = estimates.left_to_check(filter)? as f64 * check as f64;
     Ok(Some(list as f64 + checks))
@@ -755,5 +760,10 @@ fn reach_of_field(
         (None, None) if is_empty.is_some() || is_null.is_some() => return Ok(Reach::Listed(0)),
         (None, None) => return Ok(Reach::ByPoint),
     };
-    Ok(Reach::Listed(cardinality.exp.saturating_mul(entry_bytes)))
+    let bytes = match estimates.index.list_bytes(condition)? {
+        Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
+        // As if every point of the list was read with its value
+        None => cardinality.exp.saturating_mul(entry_bytes),
+    };
+    Ok(Reach::Listed(bytes))
 }

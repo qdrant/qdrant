@@ -1,6 +1,7 @@
 //! Searches among the listed points of a filter.
 
 use std::cell::OnceCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use common::bitvec::BitVec;
@@ -14,12 +15,16 @@ use super::data::LadderData;
 use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
 use super::matching::{Ask, pick_finals};
 use super::pca::dot;
-use super::search::{Candidates, FilterPlanKind, LeafChoice, LeafFilter};
+use super::search::{Candidates, FilterPlanKind, LeafChoice, LeafFilter, REQUEST_BYTES};
 use crate::common::operation_error::{OperationError, OperationResult};
 
 /// The final records of all points are read if that takes at most this many times the requests for
 /// those of the best points alone.
 const NARROW_REQUESTS: usize = 3;
+
+/// The stage codes of listed points and of those between them are read at once if there are at most so
+/// many codes to a point of the list. In a small segment those of any filter would be, and most of it.
+const MOST_CODES_PER_POINT: usize = 4;
 
 /// The chances of at least this many times the points wanted are estimated.
 const POOL_PER_WANTED: usize = 4;
@@ -29,8 +34,8 @@ pub(super) enum PointsPlan<'a> {
     /// The points are few, or a few runs of them: their final records are read, whatever their
     /// leaves.
     Finals(Vec<PointOffsetType>),
-    /// The points lie in fewer runs of offsets than there are leaves to probe: their stage codes
-    /// are read by offset, then the final records of the best.
+    /// The points lie in fewer runs of offsets than there are leaves to probe, or near each other:
+    /// their stage codes are read by offset, then the final records of the best.
     Codes(ListedCodes),
     /// The points are scattered, and their records are known. Every query reads the records of the
     /// points that are likely near it.
@@ -84,6 +89,8 @@ pub(super) struct Limits {
     /// Leaves probed without a filter, and the most under one.
     pub(super) base_probe: usize,
     pub(super) most_leaves: usize,
+    /// Bytes to read for a leaf, counting its request as so many too.
+    pub(super) leaf_price: usize,
     /// Points whose stage codes fit the budget of the leaves.
     pub(super) by_codes: usize,
     /// The budget of a search among listed points.
@@ -142,10 +149,24 @@ impl<S: UniversalRead> LadderData<S> {
             bits
         };
         let few_runs = |most: usize| points.len() <= limits.by_codes && runs(&points).len() <= most;
+        // As the points of a tenant that pass another condition too. The codes between them are read
+        // along if they are not most of what is read, and if the leaves would take twice as much: a
+        // search seldom reads all of those
+        let are_near = || {
+            let spans = self.spans_of_codes(&points);
+            let codes: usize = spans
+                .iter()
+                .map(|span| offsets(&points[span.clone()]).len())
+                .sum();
+            let price = codes * self.config.point_code_bytes() + spans.len() * REQUEST_BYTES;
+            codes <= limits.by_codes.min(points.len() * MOST_CODES_PER_POINT)
+                && price <= probe * limits.leaf_price / 2
+        };
         // The records are looked up in a map of all points: not for a few runs of them, whose stage
         // codes take as few requests
         if let Some(cells) = cells
             && !few_runs(limits.base_probe)
+            && !are_near()
             && let Some(records) = self.records_of_points(&points)?
         {
             return Ok(PointsPlan::Records(ListedRecords {
@@ -162,7 +183,7 @@ impl<S: UniversalRead> LadderData<S> {
                 budget: limits.listed,
             }));
         }
-        if few_runs(probe.max(filter_knobs.point_requests)) {
+        if few_runs(probe.max(filter_knobs.point_requests)) || are_near() {
             return Ok(PointsPlan::Codes(ListedCodes {
                 points,
                 codes: OnceCell::new(),
@@ -346,24 +367,37 @@ impl<S: UniversalRead> LadderData<S> {
         Ok(best)
     }
 
-    /// The stage codes of `points`, ascending offsets. One read round: a range per run of
-    /// consecutive offsets.
+    /// The places in `points`, ascending offsets, of those whose stage codes are read at once: the
+    /// codes between them take less than another request.
+    fn spans_of_codes(&self, points: &[PointOffsetType]) -> Vec<Range<usize>> {
+        spans(
+            points,
+            REQUEST_BYTES / self.config.point_code_bytes().max(1),
+        )
+    }
+
+    /// The stage codes of `points`, ascending offsets. One read round.
     fn codes_of_points(&self, points: &[PointOffsetType]) -> OperationResult<Vec<u8>> {
         let stride = self.config.point_code_bytes();
-        let runs = runs(points);
         let mut codes = vec![0u8; points.len() * stride];
         self.point_codes
-            .read_batch::<Random, u8, (usize, usize), OperationError>(
-                runs.iter().map(|&(start, count)| {
-                    let range = ReadRange::new(
-                        u64::from(points[start]) * stride as u64,
-                        (count * stride) as u64,
-                    );
-                    ((start, count), range)
+            .read_batch::<Random, u8, Range<usize>, OperationError>(
+                self.spans_of_codes(points).into_iter().map(|span| {
+                    let offsets = offsets(&points[span.clone()]);
+                    let start = (offsets.start * stride) as u64;
+                    let range = ReadRange::new(start, (offsets.len() * stride) as u64);
+                    (span, range)
                 }),
                 Random,
-                |(start, count), bytes| {
-                    codes[start * stride..(start + count) * stride].copy_from_slice(bytes);
+                |span, bytes| {
+                    let points = &points[span.clone()];
+                    let first = offsets(points).start;
+                    let codes = &mut codes[span.start * stride..];
+                    for (place, count) in runs(points) {
+                        let from = (points[place] as usize - first) * stride;
+                        let len = count * stride;
+                        codes[place * stride..][..len].copy_from_slice(&bytes[from..from + len]);
+                    }
                     Ok(())
                 },
             )?;
@@ -420,6 +454,30 @@ impl<S: UniversalRead> LadderData<S> {
     }
 }
 
+/// Places of the ascending `points` in groups: from one point to the next in a group there are at most
+/// `most_between` others.
+fn spans(points: &[PointOffsetType], most_between: usize) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for (place, &id) in points.iter().enumerate() {
+        match spans.last_mut() {
+            Some(span) if (id - points[span.end - 1]) as usize <= most_between + 1 => {
+                span.end = place + 1;
+            }
+            Some(_) | None => spans.push(place..place + 1),
+        }
+    }
+    spans
+}
+
+/// The offsets from the first to the last of the ascending `points`.
+fn offsets(points: &[PointOffsetType]) -> Range<usize> {
+    match points {
+        [] => 0..0,
+        [first, .., last] => *first as usize..*last as usize + 1,
+        [only] => *only as usize..*only as usize + 1,
+    }
+}
+
 /// `(first place, points)` of every run of consecutive offsets in the ascending `points`.
 pub(super) fn runs(points: &[PointOffsetType]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -432,4 +490,21 @@ pub(super) fn runs(points: &[PointOffsetType]) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_points_are_one_span() {
+        let points = [3, 4, 7, 20, 23, 40];
+        assert_eq!(spans(&points, 0), [0..2, 2..3, 3..4, 4..5, 5..6]);
+        assert_eq!(spans(&points, 2), [0..3, 3..5, 5..6]);
+        assert_eq!(spans(&points, 16), [0..6]);
+        assert!(spans(&[], 16).is_empty());
+        assert_eq!(offsets(&points), 3..41);
+        assert_eq!(offsets(&points[5..]), 40..41);
+        assert_eq!(offsets(&[]), 0..0);
+    }
 }

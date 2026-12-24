@@ -622,6 +622,7 @@ where
         leaf_points_mean,
         base_probe,
         most_leaves,
+        leaf_price: leaf_bytes + REQUEST_BYTES,
         by_codes: filter_knobs.leaf_bytes / data.config.point_code_bytes().max(1),
         listed: Budget {
             request,
