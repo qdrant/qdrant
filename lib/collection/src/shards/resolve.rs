@@ -247,17 +247,26 @@ where
 
         // For majority, we need resolution_count = 2
 
-        // Select coordinates of accepted items, avoiding copying
-        let resolved_coords: HashSet<_> = resolver
+        // Select accepted items
+        let resolved_records = resolver
             .items
             .into_values()
             .filter_map(|points| {
                 points
                     .into_iter()
                     .find(|point| point.count >= resolution_count)
-                    .map(|point| point.coordinates.into_iter())
             })
-            .flatten()
+            .collect_vec();
+
+        // With majority, the first replica may miss items that enough other replicas agree on
+        let first_has_all_resolved = resolved_records
+            .iter()
+            .all(|record| record.coordinates.iter().any(|&(row, _)| row == 0));
+
+        // Select coordinates of accepted items, avoiding copying
+        let resolved_coords: HashSet<_> = resolved_records
+            .into_iter()
+            .flat_map(|record| record.coordinates)
             .collect();
 
         // resolved coords:
@@ -269,7 +278,7 @@ where
 
         // Shortcut if everything is consistent: return first items, avoiding filtering
         let all_items_len = items.iter().map(Vec::len).sum::<usize>();
-        let is_consistent = resolved_coords.len() == all_items_len;
+        let is_consistent = first_has_all_resolved && resolved_coords.len() == all_items_len;
 
         if is_consistent {
             // Return the first replica result as everything is consistent
@@ -960,6 +969,29 @@ mod test {
                 let mut ids: Vec<_> = resolved.iter().map(|point| point.id).collect();
                 assert_eq!(ids.len(), 3, "{ids:?}");
                 ids[..2].sort_unstable();
+                assert_eq!(ids, [1.into(), 2.into(), 3.into()]);
+            }
+        }
+    }
+
+    /// Every returned point is in a majority of the replicas, but one replica misses some of them.
+    /// The result must not depend on which replica responds first.
+    #[test]
+    fn resolve_majority_with_incomplete_replica() {
+        let full = vec![point(1, 0.9), point(2, 0.8), point(3, 0.7)];
+        let missing_best = vec![point(2, 0.8), point(3, 0.7)];
+        let missing_last = vec![point(1, 0.9), point(2, 0.8)];
+        // Differs from `full` only by rounding
+        let rounded = vec![point(1, 0.9), point(2, 0.8), point(3, 0.700_000_05)];
+
+        for replicas in [
+            [missing_best.clone(), full.clone(), full.clone()],
+            [missing_last, full.clone(), full.clone()],
+            [missing_best, full, rounded],
+        ] {
+            for order in replicas.into_iter().permutations(3) {
+                let resolved = resolve_scored_points(order, ResolveCondition::Majority);
+                let ids: Vec<_> = resolved.iter().map(|point| point.id).collect();
                 assert_eq!(ids, [1.into(), 2.into(), 3.into()]);
             }
         }
