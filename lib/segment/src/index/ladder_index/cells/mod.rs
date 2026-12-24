@@ -1,24 +1,29 @@
 //! Cells inside the leaves: groups of about [`CELL_RECORDS`] close records of a leaf that lie next
-//! to each other in the records file. A search without a filter scores the cells of more leaves than
-//! it reads, and reads the best range of cells of a leaf instead of the whole leaf.
+//! to each other in the records file. A search scores the cells of more leaves than it reads, and
+//! reads the best range of cells of a leaf instead of the whole leaf. With a filter whose points are
+//! listed, it reads the records of the points that are likely near the query.
 //!
 //! - [`divide`] splits the records of every leaf into cells at build and orders them by cell.
 //! - [`CellCodes`] holds the coded centers: 2 bits along each of the first principal directions, of
 //!   the center less the decoded code of its leaf.
 //! - [`Cells`] is the table a search keeps in RAM, and its file.
-//! - [`Cells::choose`] picks the records a query reads.
+//! - [`Cells::choose`] picks the cells a query reads, [`Cells::choose_listed`] the records of the
+//!   points of a filter.
 //!
 //! The file is optional. The records of a leaf have no order of their own, so an index with cells
-//! can be searched by whole leaves too, as every filtered search does.
+//! can be searched by whole leaves too.
 
+mod chances;
 mod choose;
 mod codes;
 mod divide;
+mod listed;
 mod table;
 
 pub use self::choose::{Budget, CellQuery};
 pub use self::codes::cell_dirs;
 pub use self::divide::{Divided, divide};
+pub use self::listed::{Listed, ListedBudget};
 pub use self::table::Cells;
 
 /// Records of a cell on average, unless the build is told otherwise.
@@ -164,6 +169,48 @@ mod tests {
             }
             assert!(by_leaves < queries.len() / dim * TOP, "too easy");
             assert!(by_cells > by_leaves, "{by_cells} and {by_leaves}");
+
+            // A tenth of the records, as a filter leaves them
+            let listed_records: Vec<u32> = (0..records.len() as u32).step_by(10).collect();
+            let listed = Listed::new(listed_records.iter().rev().copied().collect(), &cells);
+            let budget = ListedBudget {
+                request: 50.0,
+                cost: 7000.0,
+                pool: 1000,
+                wanted: TOP,
+                coverage: 0.99,
+            };
+            let mut found = 0usize;
+            for query in queries.chunks_exact(dim) {
+                let score = |record: u32| {
+                    let point = records[record as usize] as usize;
+                    dot(query, &rows[point * dim..(point + 1) * dim])
+                };
+                let mut nearest = listed_records.clone();
+                nearest.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+                let dots = coder.dots(query, coder.coded());
+                let leaf_scores = router.scores(&dots, dot(query, &pca.mean));
+                let query = CellQuery {
+                    dots: &dots,
+                    length: dot(query, query).sqrt(),
+                    leaf_scores: &leaf_scores,
+                    tree: coder.tree(),
+                };
+                let ranges = cells.choose_listed(&query, &listed, budget);
+                assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+                // A range starts and ends with a listed record
+                assert!(ranges.iter().all(|(a, b)| a % 10 == 0 && (b - 1) % 10 == 0));
+                let cost: u32 = ranges.iter().map(|(first, end)| end - first + 50).sum();
+                assert!(cost <= 7000, "over the budget: {cost}");
+                found += nearest[..TOP]
+                    .iter()
+                    .filter(|record| ranges.iter().any(|(a, b)| (a..b).contains(record)))
+                    .count();
+            }
+            let recall = found as f64 / (queries.len() / dim * TOP) as f64;
+            // Less than the coverage asked for: the scores in a cell are taken to be normal, and
+            // those of a few blobs of 20 points are not
+            assert!(recall > 0.85, "listed records: recall {recall}");
         }
     }
 
@@ -216,22 +263,41 @@ mod tests {
             let total: usize = records.iter().map(Vec::len).sum();
             let query = &rows[..dim];
             let dots = coder.dots(query, coder.coded());
+            let leaf_scores = router.scores(&dots, dot(query, &pca.mean));
+            let query = CellQuery {
+                dots: &dots,
+                length: dot(query, query).sqrt(),
+                leaf_scores: &leaf_scores,
+                tree: coder.tree(),
+            };
             let ranges = cells.choose(
-                &CellQuery {
-                    dots: &dots,
-                    length: dot(query, query).sqrt(),
-                    leaf_scores: &router.scores(&dots, dot(query, &pca.mean)),
-                    tree: coder.tree(),
-                },
+                &query,
                 Budget {
                     leaves: 2,
                     pool: 6,
                     wanted: 25,
                 },
             );
+            // Something is read for a filter even when the scores say nothing
+            let listed = Listed::new((0..total as u32).step_by(7).collect(), &cells);
+            let of_listed = cells.choose_listed(
+                &query,
+                &listed,
+                ListedBudget {
+                    request: 100.0,
+                    cost: 500.0,
+                    pool: 100,
+                    wanted: 25,
+                    coverage: 0.99,
+                },
+            );
+            assert!(!of_listed.is_empty(), "{name}");
+            let cost: u32 = of_listed.iter().map(|(first, end)| end - first + 100).sum();
+            assert!(cost <= 500, "{name}: {cost}");
             assert!(
                 ranges
                     .iter()
+                    .chain(&of_listed)
                     .all(|&(first, end)| first < end && end as usize <= total),
                 "{name}"
             );

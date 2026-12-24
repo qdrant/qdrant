@@ -37,7 +37,8 @@
 //!   `LADDER_CASES` (`all`, `none`, or `;`-separated parts of case names).
 //! - `LADDER_SWEEP` (`probe:stage2:rescore[:cell_pool],...`, the knobs of
 //!   [`segment::index::ladder_index::env`]) for the ladder, with `LADDER_FILTER_LEAF_MIB`
-//!   (the default and `128`) as the leaf byte budgets of its filtered searches,
+//!   (the default and `128`) as the leaf byte budgets of its filtered searches and
+//!   `LADDER_FILTER_COVERAGE` (a list, the default without it) as their coverages,
 //!   `LADDER_BUDGET_CASES` (`;`-separated parts of names: only these filter cases run with the
 //!   budgets that are not the default; all without it),
 //!   `LADDER_POINT_REQUESTS` (a list) as further point request budgets, with the first knob
@@ -199,6 +200,9 @@ impl Knob {
                         filter.narrow_bytes >> 20,
                         filter.leaf_bytes >> 20
                     );
+                    if filter.coverage != filter_knobs_default().coverage {
+                        label.push_str(&format!(" coverage={}", filter.coverage));
+                    }
                     if filter.point_requests != filter_knobs_default().point_requests {
                         label.push_str(&format!(" point_requests={}", filter.point_requests));
                     }
@@ -229,6 +233,7 @@ impl Knob {
                     narrow_bytes,
                     leaf_bytes,
                     point_requests,
+                    coverage,
                 },
             ) => json!({
                 "probe_leaves": probe_leaves,
@@ -238,6 +243,7 @@ impl Knob {
                 "filter_narrow_bytes": narrow_bytes,
                 "filter_leaf_bytes": leaf_bytes,
                 "filter_point_requests": point_requests,
+                "filter_coverage": coverage,
             }),
             Knob::Hnsw { ef, oversampling } => json!({"hnsw_ef": ef, "oversampling": oversampling}),
         }
@@ -405,21 +411,30 @@ impl Config {
                             narrow_bytes: default_filter.narrow_bytes,
                             leaf_bytes: default_filter.leaf_bytes,
                             point_requests,
+                            coverage: default_filter.coverage,
                         };
                         point_request_knobs.push(Knob::Ladder(sweep[0], filter));
                     }
                 }
+                let coverages: Vec<usize> = match std::env::var("LADDER_FILTER_COVERAGE") {
+                    Ok(_) => env_list("LADDER_FILTER_COVERAGE", ""),
+                    Err(_) => vec![default_filter.coverage],
+                };
+                let coverages = &coverages;
                 let filter_case_knobs = sweep
                     .iter()
                     .take(filter_knob_count)
                     .flat_map(|search| {
-                        leaf_bytes.iter().map(|&leaf_bytes| {
-                            let filter = LadderFilterKnobs {
-                                narrow_bytes: default_filter.narrow_bytes,
-                                leaf_bytes,
-                                point_requests: default_filter.point_requests,
-                            };
-                            Knob::Ladder(*search, filter)
+                        leaf_bytes.iter().flat_map(move |&leaf_bytes| {
+                            coverages.iter().map(move |&coverage| {
+                                let filter = LadderFilterKnobs {
+                                    narrow_bytes: default_filter.narrow_bytes,
+                                    leaf_bytes,
+                                    point_requests: default_filter.point_requests,
+                                    coverage,
+                                };
+                                Knob::Ladder(*search, filter)
+                            })
                         })
                     })
                     .collect();

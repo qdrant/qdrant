@@ -26,9 +26,9 @@ pub struct LadderSearchKnobs {
     pub stage2_factor: usize,
     /// Points scored from their final codes, per requested result.
     pub rescore_factor: usize,
-    /// Leaves whose cells an unfiltered search scores, per leaf of `probe_leaves`. It then reads
-    /// the best cells of them, for the price of `probe_leaves` whole leaves. With `0` it reads
-    /// whole leaves, as an index without cells does.
+    /// Leaves whose cells a search scores, per leaf it would read whole. It then reads the best
+    /// cells of them for the same price. With `0` it reads whole leaves, as an index without cells
+    /// does.
     pub cell_pool: usize,
 }
 
@@ -66,7 +66,7 @@ static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LadderFilterKnobs {
     /// A filter expected to leave at most this many bytes of final records is answered by
-    /// reading the final records of all its points.
+    /// reading the final records of all its points, unless that takes many requests.
     pub narrow_bytes: usize,
     /// Leaf records a filtered search reads at most. The leaves grow in number as the filter
     /// leaves fewer points, up to this.
@@ -74,8 +74,13 @@ pub struct LadderFilterKnobs {
     /// Requests a filtered search spends at most on the stage codes of single points, when the
     /// points of the filter are scattered and the leaves it needs do not fit their budget.
     pub point_requests: usize,
+    /// Thousandths of the points looked for that a search expects in what it reads, when it picks
+    /// the records of the points of a filter by their cells. For the default number of leaves to
+    /// probe: a request for more of them misses fewer points.
+    pub coverage: usize,
 }
 
+const FILTER_COVERAGE_ENV: &str = "QDRANT_LADDER_FILTER_COVERAGE";
 const POINT_REQUESTS_ENV: &str = "QDRANT_LADDER_FILTER_POINT_REQUESTS";
 const NARROW_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_NARROW_BYTES";
 const FILTER_LEAF_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_LEAF_BYTES";
@@ -85,6 +90,7 @@ static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
         narrow_bytes: env_usize(NARROW_BYTES_ENV, 4 << 20),
         leaf_bytes: env_usize(FILTER_LEAF_BYTES_ENV, 32 << 20),
         point_requests: env_usize(POINT_REQUESTS_ENV, 2048),
+        coverage: env_usize(FILTER_COVERAGE_ENV, 990),
     })
 });
 

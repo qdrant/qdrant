@@ -13,8 +13,8 @@ use super::cells::{Divided, divide};
 use super::codes::Coder;
 use super::config::{
     LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
-    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_LEAVES_FILE,
-    LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, RECORD_ID_BYTES, RECORD_STAGES,
+    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig, PointMap, RECORD_ID_BYTES, RECORD_STAGES,
 };
 use super::encode::Encoder;
 use super::env::{FinalNesting, cell_records, final_bits, final_nested};
@@ -111,10 +111,10 @@ where
         centers,
         copies,
     } = lay_out(&points, leaf_count, COPIES_PER_POINT, SEED, stopped)?;
-    let mut leaf_of_slot = vec![u32::MAX; final_slots];
+    let mut own_leaf = vec![0u32; count];
     for (leaf, points) in (0u32..).zip(&own) {
         for &point in points {
-            leaf_of_slot[ids[point as usize] as usize] = leaf;
+            own_leaf[point as usize] = leaf;
         }
     }
     let record_count = count + copies.len();
@@ -184,17 +184,26 @@ where
         write_f32s(writer, &centers)
     })?;
     drop(centers);
-    // The own leaf of every point offset
-    atomic_save(
-        &path.join(LADDER_POINT_LEAVES_FILE),
-        |writer| -> io::Result<()> {
-            for leaf in &leaf_of_slot {
-                writer.write_all(&leaf.to_le_bytes())?;
+    // The own record of every point offset
+    let mut record_of_slot = vec![u32::MAX; final_slots];
+    let mut record = 0u32;
+    for (leaf, points) in (0u32..).zip(&records) {
+        for &point in points {
+            if own_leaf[point as usize] == leaf {
+                record_of_slot[ids[point as usize] as usize] = record;
             }
-            Ok(())
-        },
-    )?;
-    drop(leaf_of_slot);
+            record += 1;
+        }
+    }
+    drop(own_leaf);
+    let point_map = PointMap::Records;
+    atomic_save(&path.join(point_map.file()), |writer| -> io::Result<()> {
+        for record in &record_of_slot {
+            writer.write_all(&record.to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    drop(record_of_slot);
     check_process_stopped(stopped)?;
 
     // Final codes, external id and version of every point offset. A search reads them instead
@@ -267,6 +276,7 @@ where
         final_code_bytes: final_coder.code_bytes(),
         final_slots,
         cell_count: cells.as_ref().map_or(0, |cells| cells.count()),
+        point_map,
     };
     config.save(&LadderConfig::get_config_path(path))?;
     log::info!(

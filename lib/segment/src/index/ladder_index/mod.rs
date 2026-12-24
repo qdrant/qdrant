@@ -10,8 +10,8 @@
 //! from their final codes in a second round. It reads neither the vector storage nor, on a
 //! read-only segment, the id tracker.
 //!
-//! A filtered search reads whole leaves or single points (see [`search`]). Exact searches and
-//! queries other than the nearest points scan the storage as on a segment without an index.
+//! A filtered search reads cells of leaves or the points it lists (see [`search`]). Exact searches
+//! and queries other than the nearest points scan the storage as on a segment without an index.
 
 mod build;
 mod byte_rows;

@@ -22,9 +22,12 @@ pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
 /// Stage codes by point offset: what the leaf records hold, for a filter whose points lie in a
 /// few runs of offsets. Read by point at search.
 pub const LADDER_POINT_CODES_FILE: &str = "ladder_point_codes.bin";
-/// Own leaf of every point offset: what ranks the points of a scattered filter by their leaves.
-/// Read whole by the first search that needs it.
+/// Own leaf of every point offset, in an index with [`PointMap::Leaves`]. Read whole by the first
+/// search that needs it, as the next one.
 pub const LADDER_POINT_LEAVES_FILE: &str = "ladder_point_leaves.bin";
+/// Place of the own record of every point offset, in an index with [`PointMap::Records`]: a search
+/// with a listed filter picks the records it reads by it.
+pub const LADDER_POINT_RECORDS_FILE: &str = "ladder_point_records.bin";
 /// Table of the cells inside the leaves: an unfiltered search picks what it reads by them. Read
 /// whole at open. Absent when the index was built without cells.
 pub const LADDER_CELLS_FILE: &str = "ladder_cells.bin";
@@ -39,6 +42,27 @@ pub const RECORD_STAGES: usize = 2;
 pub const RECORD_ID_BYTES: usize = size_of::<u32>();
 /// Bytes after the codes of a final record: the kind of the external id, the id, the version.
 pub const FINAL_TAIL_BYTES: usize = 1 + size_of::<u128>() + size_of::<u64>();
+
+/// What the index knows of the place of a point among the leaves.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointMap {
+    /// Its own leaf. Indexes built before the records were kept.
+    #[default]
+    Leaves,
+    /// Its own record, which tells the leaf and the cell too.
+    Records,
+}
+
+impl PointMap {
+    /// The file with a `u32` per point offset, `u32::MAX` for an offset without a point.
+    pub fn file(self) -> &'static str {
+        match self {
+            PointMap::Leaves => LADDER_POINT_LEAVES_FILE,
+            PointMap::Records => LADDER_POINT_RECORDS_FILE,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct LadderConfig {
@@ -63,6 +87,8 @@ pub struct LadderConfig {
     /// Cells of all leaves; 0 for an index without them.
     #[serde(default)]
     pub cell_count: usize,
+    #[serde(default)]
+    pub point_map: PointMap,
 }
 
 impl LadderConfig {
@@ -105,7 +131,7 @@ pub fn ladder_files(path: &Path, config: &LadderConfig) -> Vec<PathBuf> {
         path.join(LADDER_CENTROIDS_FILE),
         path.join(LADDER_RECORDS_FILE),
         path.join(LADDER_POINT_CODES_FILE),
-        path.join(LADDER_POINT_LEAVES_FILE),
+        path.join(config.point_map.file()),
         path.join(LADDER_FINAL_FILE),
     ];
     if config.cell_count > 0 {

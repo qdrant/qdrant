@@ -71,6 +71,16 @@ impl Cells {
         self.variances.len()
     }
 
+    pub(super) fn leaves(&self) -> usize {
+        self.first_cell.len() - 1
+    }
+
+    /// Records of leaf `leaf`.
+    pub(super) fn records_of(&self, leaf: usize) -> u32 {
+        let first = |leaf: usize| self.first_record[self.first_cell[leaf] as usize];
+        first(leaf + 1) - first(leaf)
+    }
+
     /// The variance of every step.
     pub(super) fn variance_table(&self) -> [f32; 256] {
         let [low, high] = self.variance_ends;

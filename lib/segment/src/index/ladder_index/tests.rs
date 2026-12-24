@@ -11,7 +11,7 @@ use serde_json::json;
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::config::LadderConfig;
+use super::config::{LadderConfig, PointMap};
 use super::env::{
     LadderFilterKnobs, LadderSearchKnobs, filter_knobs, search_knobs, set_filter_knobs_for_test,
     set_search_knobs_for_test, with_ladder_enabled,
@@ -244,26 +244,47 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             lte: None,
         },
     )));
-    // Every plan of a filter: narrow, then with no narrow budget (the range goes by its stage
-    // codes, the group through the leaves as a list of points), then with no budget at all
-    // (through the leaves, the filter asked as the payload index gives it)
+    // Every plan of a filter: the group by the records of its points, for they are scattered, and
+    // the range narrow, then with no narrow budget (the range goes by its stage codes), then with no budget at all (through the
+    // leaves, the filter asked as the payload index gives it), then the last two without cells
     let default_knobs = filter_knobs();
+    let default_search = search_knobs();
+    let whole_leaves = LadderSearchKnobs {
+        probe_leaves: default_search.probe_leaves,
+        stage2_factor: default_search.stage2_factor,
+        rescore_factor: default_search.rescore_factor,
+        cell_pool: 0,
+    };
+    let no_narrow = LadderFilterKnobs {
+        narrow_bytes: 0,
+        leaf_bytes: default_knobs.leaf_bytes,
+        point_requests: default_knobs.point_requests,
+        coverage: default_knobs.coverage,
+    };
+    let no_budget = LadderFilterKnobs {
+        narrow_bytes: 0,
+        leaf_bytes: 0,
+        point_requests: default_knobs.point_requests,
+        coverage: default_knobs.coverage,
+    };
     let plans = [
-        default_knobs,
-        LadderFilterKnobs {
-            narrow_bytes: 0,
-            leaf_bytes: default_knobs.leaf_bytes,
-            point_requests: default_knobs.point_requests,
-        },
-        LadderFilterKnobs {
-            narrow_bytes: 0,
-            leaf_bytes: 0,
-            point_requests: default_knobs.point_requests,
-        },
+        (default_knobs, default_search),
+        (no_narrow, default_search),
+        (no_budget, default_search),
+        (no_narrow, whole_leaves),
+        (no_budget, whole_leaves),
     ];
+    let queries_by = |kind: FilterPlanKind| {
+        filter_plan_counts()
+            .into_iter()
+            .find(|&(counted, _)| counted == kind)
+            .map_or(0, |(_, count)| count)
+    };
+    let by_records = queries_by(FilterPlanKind::Records);
     let mut filtered_by_plan = Vec::new();
-    for knobs in plans {
+    for (knobs, search_knobs) in plans {
         set_filter_knobs_for_test(knobs);
+        set_search_knobs_for_test(search_knobs);
         let mut filtered = Vec::new();
         for filter in [&group, &rank] {
             let mut hits = 0;
@@ -279,6 +300,11 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
         filtered_by_plan.push(filtered);
     }
+    set_search_knobs_for_test(default_search);
+    assert_eq!(
+        queries_by(FilterPlanKind::Records) - by_records,
+        2 * queries.len() as u64
+    );
 
     // The same answers from a read-only segment read as from an object store: the records of
     // the leaves in one round, the final records of the candidates in another. Ids and
@@ -314,8 +340,9 @@ fn ladder_replaces_hnsw_behind_the_switch() {
     }
 
     // Filtered, every plan again
-    for (knobs, expected) in plans.into_iter().zip(&filtered_by_plan) {
+    for ((knobs, search_knobs), expected) in plans.into_iter().zip(&filtered_by_plan) {
         set_filter_knobs_for_test(knobs);
+        set_search_knobs_for_test(search_knobs);
         let cold = ColdFs::new(&path);
         let read_only =
             ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
@@ -331,27 +358,21 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
     }
 
-    // A scattered filter whose leaves do not fit the budget: the points of the best leaves are
-    // read by offset, half of the points of the filter here
-    let default_search = search_knobs();
+    // Without cells, a scattered filter whose leaves do not fit the budget: the points of the best
+    // leaves are read by offset, half of the points of the filter here
     set_search_knobs_for_test(LadderSearchKnobs {
         probe_leaves: 2,
         stage2_factor: default_search.stage2_factor,
         rescore_factor: default_search.rescore_factor,
-        cell_pool: default_search.cell_pool,
+        cell_pool: 0,
     });
     set_filter_knobs_for_test(LadderFilterKnobs {
         narrow_bytes: 0,
         leaf_bytes: 100_000,
         point_requests: POINTS / 10,
+        coverage: default_knobs.coverage,
     });
-    let ranked_plans = || {
-        filter_plan_counts()
-            .into_iter()
-            .find(|(kind, _)| *kind == FilterPlanKind::RankedPoints)
-            .map_or(0, |(_, count)| count)
-    };
-    let ranked_before = ranked_plans();
+    let ranked_before = queries_by(FilterPlanKind::RankedPoints);
     let cold = ColdFs::new(&path);
     let read_only =
         ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
@@ -367,13 +388,52 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             println!("ranked points: first filtered query {cost}");
         }
     }
-    assert_eq!(ranked_plans() - ranked_before, 2 * queries.len() as u64);
+    assert_eq!(
+        queries_by(FilterPlanKind::RankedPoints) - ranked_before,
+        2 * queries.len() as u64
+    );
     let recall = hits as f64 / (queries.len() * TOP) as f64;
     println!("ranked points: recall {recall}");
     assert!(
         recall >= 0.8,
         "filtered recall {recall} of the ranked points"
     );
+
+    // An index built when the map of points told only their leaves: it is searched as one without
+    // cells, by the same leaves
+    let index_path = path.join("vector_index");
+    let mut config = LadderConfig::load_universal(
+        &common::universal_io::MmapFs,
+        &index_path.join("ladder_config.json"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(config.point_map, PointMap::Records);
+    let u32s = |file: &str| -> Vec<u32> {
+        let bytes = fs_err::read(index_path.join(file)).unwrap();
+        let values = bytes.as_chunks::<4>().0.iter();
+        values.map(|x| u32::from_le_bytes(*x)).collect()
+    };
+    let leaf_offsets = u32s("ladder_leaves.bin");
+    let leaves: Vec<u8> = u32s(PointMap::Records.file())
+        .into_iter()
+        .flat_map(|record| {
+            let leaf = leaf_offsets.partition_point(|&first| first <= record) - 1;
+            (leaf as u32).to_le_bytes()
+        })
+        .collect();
+    fs_err::write(index_path.join(PointMap::Leaves.file()), leaves).unwrap();
+    config.point_map = PointMap::Leaves;
+    config
+        .save(&LadderConfig::get_config_path(&index_path))
+        .unwrap();
     set_search_knobs_for_test(default_search);
+    set_filter_knobs_for_test(no_narrow);
+    let cold = ColdFs::new(&path);
+    let read_only =
+        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+    for (query, expected) in queries.iter().zip(&filtered_by_plan[3]) {
+        assert_eq!(&search(&read_only, query, Some(&group), None), expected);
+    }
     set_filter_knobs_for_test(default_knobs);
 }
