@@ -469,7 +469,7 @@ impl LocalShard {
         let top_fused: Vec<_> = if let Some(score_threshold) = score_threshold {
             fused
                 .into_iter()
-                .take_while(|point| point.score >= score_threshold)
+                .take_while(|point| point.score > score_threshold)
                 .take(limit)
                 .collect()
         } else {
@@ -539,4 +539,64 @@ fn filter_with_sources_ids(sources: impl Iterator<Item = Vec<ScoredPoint>>) -> F
     Filter::new_must(segment::types::Condition::HasId(HasIdCondition::from(
         point_ids,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use segment::types::{PointIdType, ScoredPoint};
+
+    use super::*;
+
+    fn scored_point(id: u64, score: f32) -> ScoredPoint {
+        ScoredPoint {
+            id: PointIdType::NumId(id),
+            version: 0,
+            score,
+            payload: None,
+            vector: None,
+            shard_key: None,
+            order_value: None,
+            location: None,
+            prefetch: None,
+        }
+    }
+
+    #[test]
+    fn fusion_rescore_rrf_score_threshold_is_strict() {
+        // With k=2 (default), rank 0 gets RRF score 1/(0+2) = 0.5 and rank 1 gets 1/(1+2) = 1/3.
+        let sources = vec![vec![scored_point(1, 1.0), scored_point(2, 0.5)]];
+        let fusion = FusionInternal::Rrf {
+            k: 2,
+            weights: None,
+        };
+
+        let all = LocalShard::fusion_rescore(sources.clone(), fusion.clone(), None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].score, 0.5);
+
+        let at_exact_threshold =
+            LocalShard::fusion_rescore(sources.clone(), fusion.clone(), Some(0.5), 10).unwrap();
+        assert!(at_exact_threshold.is_empty());
+
+        let below_threshold = LocalShard::fusion_rescore(sources, fusion, Some(0.49), 10).unwrap();
+        assert_eq!(below_threshold.len(), 1);
+        assert_eq!(below_threshold[0].id, PointIdType::NumId(1));
+    }
+
+    #[test]
+    fn fusion_rescore_dbsf_score_threshold_is_strict() {
+        let sources = vec![vec![scored_point(1, 1.0), scored_point(2, 0.5)]];
+        let fusion = FusionInternal::Dbsf { weights: None };
+
+        let all = LocalShard::fusion_rescore(sources.clone(), fusion.clone(), None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let top_score = all[0].score;
+        let second_score = all[1].score;
+        assert!(top_score > second_score);
+
+        let at_second_score =
+            LocalShard::fusion_rescore(sources, fusion, Some(second_score), 10).unwrap();
+        assert_eq!(at_second_score.len(), 1);
+        assert_eq!(at_second_score[0].id, all[0].id);
+    }
 }
