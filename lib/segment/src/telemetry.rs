@@ -84,7 +84,8 @@ pub struct VectorIndexSearchesTelemetry {
 }
 
 /// How well the cost model that chooses between a full scan and a filtered graph search fits this
-/// machine: it does if actual to estimated time is about the same for all strategies.
+/// machine. The model assumes that all cores are busy: on an idle machine, scans take less of their
+/// estimated time than graph searches do.
 ///
 /// Counts searches of a single query vector that the model estimated, by the strategy they ran.
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Anonymize)]

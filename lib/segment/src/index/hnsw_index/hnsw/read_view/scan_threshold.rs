@@ -44,8 +44,11 @@ const SAFETY_MARGIN: f64 = 1.25;
 
 /// Scoring one point, besides reading its vector.
 const SCORE_COST: f64 = 25.0;
-/// Scoring one point, per byte of its vector.
-const SCORE_BYTE_COST: f64 = 0.057;
+/// Scoring one point, per byte of its vector. The only cost not fitted to a single search, where it
+/// is about 0.06: a scan reads much more memory than a graph search, so it slows down more when
+/// parallel searches compete for memory bandwidth. With all cores busy, the two break even at 0.2
+/// to 0.4, depending on how fast the memory is.
+const SCORE_BYTE_COST: f64 = 0.3;
 /// Checking one point against a filter in a batch, as a scan does.
 const BATCHED_CHECK_COST: f64 = 40.0;
 /// Reading one link in a graph search, and checking its point against the filter.
@@ -329,11 +332,7 @@ mod tests {
             (10_000, BINARY, 256, acorn, true),
             (100_000, ORIGINAL, 256, hnsw, false),
             (100_000, ORIGINAL, 512, hnsw, false),
-            (100_000, ORIGINAL, 128, acorn, true),
-            (100_000, ORIGINAL, 256, acorn, true),
             (33_333, ORIGINAL, 256, hnsw, false),
-            (33_333, ORIGINAL, 64, acorn, true),
-            (33_333, ORIGINAL, 128, acorn, true),
             (33_333, ORIGINAL, 256, acorn, true),
             (10_000, ORIGINAL, 64, acorn, true),
             (10_000, ORIGINAL, 128, acorn, true),
@@ -342,15 +341,12 @@ mod tests {
             (100_000, SCALAR, 128, hnsw, false),
             (100_000, SCALAR, 256, hnsw, false),
             (100_000, SCALAR, 512, hnsw, false),
-            (100_000, SCALAR, 64, acorn, true),
-            (100_000, SCALAR, 128, acorn, true),
             (100_000, SCALAR, 256, acorn, true),
             (33_333, SCALAR, 64, hnsw, false),
             (33_333, SCALAR, 128, hnsw, false),
             (33_333, SCALAR, 64, acorn, true),
             (33_333, SCALAR, 128, acorn, true),
             (33_333, SCALAR, 256, acorn, true),
-            (10_000, SCALAR, 256, hnsw, true),
             (10_000, SCALAR, 512, hnsw, true),
             (10_000, SCALAR, 64, acorn, true),
             (10_000, SCALAR, 128, acorn, true),
@@ -361,9 +357,29 @@ mod tests {
         }
     }
 
+    /// A lone scan was at least twice as fast here, but it may lose its lead when all cores are busy,
+    /// see [`SCORE_BYTE_COST`]. The choice must not depend on the load, so these stay on the graph.
+    #[test]
+    fn test_keeps_graph_where_only_a_lone_scan_wins() {
+        let hnsw = SearchAlgorithm::Hnsw;
+        let acorn = SearchAlgorithm::Acorn;
+        for (matches, scored_bytes, ef, algorithm) in [
+            (100_000, ORIGINAL, 128, acorn),
+            (100_000, ORIGINAL, 256, acorn),
+            (33_333, ORIGINAL, 64, acorn),
+            (33_333, ORIGINAL, 128, acorn),
+            (100_000, SCALAR, 64, acorn),
+            (100_000, SCALAR, 128, acorn),
+            (10_000, SCALAR, 256, hnsw),
+        ] {
+            let search = search(matches, scored_bytes, ef, algorithm);
+            assert!(!prefers_scan(search), "{search:?}");
+        }
+    }
+
     #[test]
     fn test_checked_candidates_make_scan_worse() {
-        let simple = search(10_000, SCALAR, 256, SearchAlgorithm::Hnsw);
+        let simple = search(10_000, BINARY, 256, SearchAlgorithm::Hnsw);
         let conjunction = FilteredSearch {
             candidates: 100_000,
             ..simple
