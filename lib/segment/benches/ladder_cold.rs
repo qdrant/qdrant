@@ -906,7 +906,7 @@ impl GroupBytes {
     }
 }
 
-/// Means over the queries of one pass over a case.
+/// What the queries of one pass over a case took: means, if not said otherwise.
 #[derive(Default)]
 struct PassStats {
     files: GroupBytes,
@@ -918,6 +918,11 @@ struct PassStats {
     bytes: f64,
     /// Bytes by the request counters of the remote.
     bytes_counted: f64,
+    /// Requests and bytes of the heaviest query, and of the one that 95 % are lighter than.
+    requests_max: f64,
+    requests_p95: f64,
+    bytes_max: f64,
+    bytes_p95: f64,
     rounds: f64,
     rounds_max: usize,
     ms_p50: f64,
@@ -1000,6 +1005,8 @@ impl Bench<'_> {
         let mut expected = 0;
         let mut out = PassStats::default();
         let mut millis: Vec<f64> = Vec::with_capacity(limit);
+        let mut requests: Vec<f64> = Vec::with_capacity(limit);
+        let mut bytes: Vec<f64> = Vec::with_capacity(limit);
         let plans_before = plans_now();
         for (position, (query, _)) in case.queries.iter().enumerate().take(limit) {
             let filter = self.filters[case_index][position].as_ref();
@@ -1012,10 +1019,18 @@ impl Bench<'_> {
             let (query_hits, query_expected) = self.hits(case_index, position, top, &found);
             hits += query_hits;
             expected += query_expected;
-            out.requests += cost.requests.total().started as f64;
-            out.bytes_counted += cost.requests.total().bytes as f64;
+            let counted = cost.requests.total();
+            out.requests += counted.started as f64;
+            out.bytes_counted += counted.bytes as f64;
+            requests.push(counted.started as f64);
             let io = take_file_io();
-            out.files.add(&GroupBytes::of(&self.path, &io));
+            let of_files = GroupBytes::of(&self.path, &io);
+            bytes.push(if io.is_empty() {
+                counted.bytes as f64
+            } else {
+                of_files.total()
+            });
+            out.files.add(&of_files);
             for (path, file) in &io {
                 let relative = path.strip_prefix(&self.path).unwrap_or(path).to_owned();
                 let entry = out.per_file.entry(relative).or_default();
@@ -1029,8 +1044,14 @@ impl Bench<'_> {
             }
         }
         let n = millis.len().max(1) as f64;
-        millis.sort_unstable_by(f64::total_cmp);
+        for each in [&mut millis, &mut requests, &mut bytes] {
+            each.sort_unstable_by(f64::total_cmp);
+        }
         out.queries = millis.len();
+        out.requests_p95 = percentile(&requests, 95);
+        out.requests_max = percentile(&requests, 100);
+        out.bytes_p95 = percentile(&bytes, 95);
+        out.bytes_max = percentile(&bytes, 100);
         out.recall = hits as f64 / expected.max(1) as f64;
         out.requests /= n;
         out.files.scale(1.0 / n);
@@ -1166,6 +1187,10 @@ impl Bench<'_> {
                 "requests": pass.requests,
                 "bytes": pass.bytes,
                 "bytes_counted": pass.bytes_counted,
+                "requests_p95": pass.requests_p95,
+                "requests_max": pass.requests_max,
+                "bytes_p95": pass.bytes_p95,
+                "bytes_max": pass.bytes_max,
                 "bytes_by_files": pass.files.json(),
                 "files_mean": pass
                     .per_file
