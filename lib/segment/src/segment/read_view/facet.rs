@@ -8,6 +8,7 @@ use itertools::Itertools;
 use roaring::RoaringBitmap;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::data_types::facet_counter::FacetCounter;
 use crate::data_types::facets::{FacetParams, FacetValue, FacetValueRef};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -310,7 +311,7 @@ where
         cardinality: &CardinalityEstimation,
         is_stopped: &AtomicBool,
     ) -> OperationResult<HashMap<FacetValue, usize>> {
-        let mut hits = HashMap::new();
+        let mut hits = FacetCounter::default();
         let points = self.payload_index.iter_filtered_points(
             filter,
             cardinality,
@@ -319,11 +320,10 @@ where
         )?;
         facet_index.for_points_values(points, |_point_id, iter| {
             iter.for_each(|value| {
-                let value = value.to_owned();
-                *hits.entry(value).or_insert(0) += 1;
+                hits.add(&value);
             });
         })?;
-        Ok(hits)
+        Ok(hits.into_counts())
     }
 
     /// Iterate every value's posting and count the points passing `probe`.
@@ -485,7 +485,6 @@ where
         is_stopped: &AtomicBool,
     ) -> OperationResult<BTreeSet<FacetValue>> {
         let facet_index = self.facet_index_for(key)?;
-        let mut values = BTreeSet::new();
 
         if let Some(filter) = filter {
             let filter_cardinality = self.payload_index.estimate_cardinality(filter)?;
@@ -499,17 +498,21 @@ where
                     DeferredBehavior::VisibleOnly,
                 )?
                 .filter(|&point_id| !self.id_tracker.is_deleted_point(point_id));
+            let mut values = FacetCounter::default();
             facet_index.for_points_values(points, |_point_id, iter| {
-                values.extend(iter.map(|v| v.to_owned()));
+                iter.for_each(|value| {
+                    values.add(&value);
+                });
             })?;
+            Ok(values.into_values().collect())
         } else {
+            let mut values = BTreeSet::new();
             facet_index.for_each_visible_value(self.deferred_internal_id(), |value_ref| {
                 check_process_stopped(is_stopped)?;
                 values.insert(value_ref.to_owned());
                 Ok(())
             })?;
-        };
-
-        Ok(values)
+            Ok(values)
+        }
     }
 }

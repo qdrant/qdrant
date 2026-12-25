@@ -11,6 +11,7 @@ mod aarch64;
 mod blocked;
 mod codes;
 mod combine;
+mod erased;
 mod fallback;
 mod kernel;
 mod operands;
@@ -76,7 +77,7 @@ pub fn top_k_with<F: MatrixOperands>(
     out.reset(rows.len());
     // With `Cols::Rows`, kernels exclude a point's pair with itself by position: the check
     // above guarantees distinct rows.
-    match kernel {
+    erased::with_erased(operands, |operands| match kernel {
         Kernel::Fallback => fallback::top_k(operands, rows, cols, out),
         // SAFETY: the CPU supports the kernel, checked above
         #[cfg(target_arch = "x86_64")]
@@ -90,7 +91,7 @@ pub fn top_k_with<F: MatrixOperands>(
         // SAFETY: as above
         #[cfg(target_arch = "aarch64")]
         Kernel::Neon => unsafe { F::Elem::top_k_neon(operands, rows, cols, out) },
-    }
+    })
 }
 
 fn all_distinct(ids: &[PointOffsetType]) -> bool {

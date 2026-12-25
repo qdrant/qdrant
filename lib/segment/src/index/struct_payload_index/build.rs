@@ -43,7 +43,8 @@ impl StructPayloadIndex {
             self.journaled,
         )?;
 
-        payload_storage.iter(|point_id, point_payload| {
+        // Builders read only paths under the first key of `field`, their `input_path` included
+        payload_storage.iter_field(&field.first_key, |point_id, point_payload| {
             if id_tracker_borrow.is_deleted_point(point_id) {
                 return Ok(true);
             }

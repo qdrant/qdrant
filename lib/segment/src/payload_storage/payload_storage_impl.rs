@@ -199,6 +199,17 @@ where
         )
     }
 
+    fn iter_field<F>(&self, field: &str, callback: F) -> OperationResult<()>
+    where
+        F: FnMut(PointOffsetType, OwnedPayloadRef<'_>) -> OperationResult<bool>,
+    {
+        self.storage.iter_decoded(
+            |bytes| payload_field_from_bytes(Some(bytes), field),
+            callback,
+            HwMetric::PayloadIoRead,
+        )
+    }
+
     fn get_storage_size_bytes(&self) -> OperationResult<usize> {
         Ok(self.storage.get_storage_size_bytes()?)
     }
@@ -216,6 +227,16 @@ where
     fn overwrite(&mut self, point_id: PointOffsetType, payload: &Payload) -> OperationResult<()> {
         self.storage
             .put_value(point_id, payload, HwMetric::PayloadIoWrite)?;
+        Ok(())
+    }
+
+    fn overwrite_raw(
+        &mut self,
+        point_id: PointOffsetType,
+        payload: Vec<u8>,
+    ) -> OperationResult<()> {
+        self.storage
+            .put_value_bytes(point_id, payload, HwMetric::PayloadIoWrite)?;
         Ok(())
     }
 

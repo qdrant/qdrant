@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use ahash::AHashSet;
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UioResult, UniversalRead};
@@ -10,7 +9,9 @@ use super::super::on_disk_geo_index::OnDiskGeoIndex;
 use super::{Counts, DELETED_SENTINEL, ImmutableGeoIndex};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
+use crate::index::field_index::geo_hash::{
+    GeoHash, encode_max_precision, for_each_distinct_prefix,
+};
 use crate::index::field_index::immutable_point_to_values::ImmutablePointToValues;
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 use crate::types::GeoPoint;
@@ -290,31 +291,24 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
     }
 
     pub(super) fn decrement_hash_point_counts(&mut self, geo_hashes: &[GeoHash]) {
-        let mut seen_hashes: AHashSet<GeoHash> = AHashSet::default();
-        for geo_hash in geo_hashes {
-            for i in 0..=geo_hash.len() {
-                let sub_geo_hash = geo_hash.truncate(i);
-                if !seen_hashes.insert(sub_geo_hash) {
-                    continue;
-                }
-                if let Ok(index) = self
-                    .counts_per_hash
-                    .binary_search_by(|x| x.hash.cmp(&sub_geo_hash))
-                {
-                    let points_count = self.counts_per_hash[index].points;
-                    if points_count > 0 {
-                        self.counts_per_hash[index].points = points_count - 1;
-                    } else {
-                        debug_assert!(false, "Hash point count is already empty: {sub_geo_hash}");
-                    }
+        for_each_distinct_prefix(geo_hashes.iter().copied(), |sub_geo_hash| {
+            if let Ok(index) = self
+                .counts_per_hash
+                .binary_search_by(|x| x.hash.cmp(&sub_geo_hash))
+            {
+                let points_count = self.counts_per_hash[index].points;
+                if points_count > 0 {
+                    self.counts_per_hash[index].points = points_count - 1;
                 } else {
-                    debug_assert!(
-                        false,
-                        "Hash point count is not found for hash: {sub_geo_hash}",
-                    );
-                };
-            }
-        }
+                    debug_assert!(false, "Hash point count is already empty: {sub_geo_hash}");
+                }
+            } else {
+                debug_assert!(
+                    false,
+                    "Hash point count is not found for hash: {sub_geo_hash}",
+                );
+            };
+        });
     }
 
     pub fn storage_type(&self) -> StorageType {

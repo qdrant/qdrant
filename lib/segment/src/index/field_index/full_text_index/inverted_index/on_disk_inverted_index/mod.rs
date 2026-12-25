@@ -1,8 +1,8 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use ahash::HashMap;
 use common::ambient::hw::HwMetric;
 use common::bitvec::{BitSlice, BitVec, DeletedBitVec};
 use common::fs::clear_disk_cache;

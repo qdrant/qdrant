@@ -1,13 +1,9 @@
-use std::borrow::Cow;
-
 use common::ambient::hw::HwScale;
 use common::types::{PointOffsetType, ScoreType};
 
 use crate::common::operation_error::OperationResult;
-use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::data_types::vectors::DenseVector;
-use crate::spaces::metric::Metric;
-use crate::types::QuantizationConfig;
+use crate::vector_storage::quantized::query_preprocessor::QueryPreprocessor;
 use crate::vector_storage::query_scorer::QueryScorer;
 
 pub struct QuantizedQueryScorer<'a, TEncodedVectors>
@@ -26,23 +22,12 @@ impl<'a, TEncodedVectors> QuantizedQueryScorer<'a, TEncodedVectors>
 where
     TEncodedVectors: quantization::EncodedVectors,
 {
-    pub fn new<TElement, TMetric>(
+    pub(in crate::vector_storage::quantized) fn new(
         raw_query: DenseVector,
         quantized_data: &'a TEncodedVectors,
-        quantization_config: &QuantizationConfig,
-    ) -> Self
-    where
-        TElement: PrimitiveVectorElement,
-        TMetric: Metric<TElement>,
-    {
-        let raw_preprocessed_query = TMetric::preprocess(raw_query);
-        let original_query = TElement::slice_from_float_cow(Cow::Owned(raw_preprocessed_query));
-        let original_query_prequantized = TElement::quantization_preprocess(
-            quantization_config,
-            TMetric::distance(),
-            original_query,
-        );
-        let query = quantized_data.encode_query(&original_query_prequantized);
+        preprocessor: &QueryPreprocessor<'_>,
+    ) -> Self {
+        let query = quantized_data.encode_query(&preprocessor.dense(raw_query));
 
         Self {
             hw: HwScale {
