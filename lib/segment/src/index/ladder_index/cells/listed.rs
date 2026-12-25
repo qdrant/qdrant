@@ -133,6 +133,7 @@ impl Cells {
         let mut groups = Groups::default();
         let mut records: Vec<u32> = Vec::new();
         let mut cells: Vec<&ListedCell> = Vec::new();
+        let mut scores = Vec::new();
         for leaf in leaves {
             let ListedLeaf {
                 leaf,
@@ -140,9 +141,12 @@ impl Cells {
                 cells: own_cells,
             } = leaf;
             records.extend(&listed.records[own_records.start as usize..own_records.end as usize]);
+            let leaf = *leaf as usize;
+            let all = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
+            scorer.scores(leaf, all.clone(), &mut scores);
             for cell in &listed.cells[own_cells.start as usize..own_cells.end as usize] {
-                let count = cell.count as f32;
-                scorer.push(*leaf as usize, cell.cell as usize, count, &mut groups);
+                let (id, count) = (cell.cell as usize, cell.count as f32);
+                scorer.push(scores[id - all.start], id, count, &mut groups);
                 cells.push(cell);
             }
         }
@@ -200,20 +204,22 @@ impl Cells {
         });
         let mut groups = Groups::default();
         let mut sizes: Vec<f32> = Vec::new();
+        let mut scores = Vec::new();
         for &leaf in &ranked[..nearest] {
             let leaf = leaf as usize;
             let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
             let mut from = listed
                 .records
                 .partition_point(|&record| record < self.first_record[cells.start]);
-            for cell in cells {
+            scorer.scores(leaf, cells.clone(), &mut scores);
+            for (cell, &score) in cells.zip(&scores) {
                 let end = self.first_record[cell + 1];
                 let count = listed.records[from..]
                     .iter()
                     .take_while(|&&record| record < end)
                     .count();
                 from += count;
-                scorer.push(leaf, cell, count as f32, &mut groups);
+                scorer.push(score, cell, count as f32, &mut groups);
                 sizes.push((end - self.first_record[cell]) as f32);
             }
         }

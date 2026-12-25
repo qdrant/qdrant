@@ -19,6 +19,7 @@ mod codes;
 mod divide;
 mod listed;
 mod passing;
+mod scores;
 mod stop;
 mod strays;
 mod table;

@@ -83,27 +83,50 @@ impl Cells {
         let mut next = first_leaves.clamp(1, leaves);
         // All records of every scored cell; `groups` counts those that pass
         let mut sizes: Vec<f32> = Vec::new();
+        let everywhere = passing.map_or(1.0, |passing| passing.everywhere);
+        // Leaves looked at, and the records of those that have no chance
+        let mut looked = 0;
+        let mut far = 0f64;
         let mut held = 0f64;
         let mut care = 1.0;
         let mut floor = Floor::default();
+        let mut scores = Vec::new();
         let chances = loop {
             let before = groups.len();
-            let rest = &mut ranked[scored.len()..];
-            let more = next - scored.len();
+            let rest = &mut ranked[looked..];
+            let more = next - looked;
+            looked = next;
             if more < rest.len() {
                 rest.select_nth_unstable_by(more - 1, best_first);
             }
+            // In the order of the table, all of which a hard query goes through
+            rest[..more].sort_unstable();
             for &leaf in &rest[..more] {
                 let leaf = leaf as usize;
                 let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
                 let from = groups.len();
                 let first = cells.start;
-                for cell in cells {
+                let mut may = false;
+                scorer.scores(leaf, cells.clone(), &mut scores);
+                for (cell, &score) in cells.zip(&scores) {
                     let records = (self.first_record[cell + 1] - self.first_record[cell]) as f32;
-                    let share = passing.map_or(1.0, |passing| passing.share(cell));
-                    scorer.push(leaf, cell, records * share, &mut groups);
+                    // What passes of a cell without a chance does not matter
+                    let mut share = everywhere;
+                    may |= scorer.push_within(score, cell, &floor, &mut groups, || {
+                        share = passing.map_or(1.0, |passing| passing.share(cell));
+                        records * share
+                    });
                     sizes.push(records);
                     held += f64::from(records * share);
+                }
+                if !may {
+                    far += sizes[from..]
+                        .iter()
+                        .map(|&size| f64::from(size))
+                        .sum::<f64>();
+                    groups.truncate(from);
+                    sizes.truncate(from);
+                    continue;
                 }
                 scored.push(Scored {
                     cells: from..groups.len(),
@@ -132,7 +155,7 @@ impl Cells {
             next = (2 * next).min(leaves);
         };
         let counts = &groups.counts;
-        let records: f64 = sizes.iter().map(|&size| f64::from(size)).sum();
+        let records = far + sizes.iter().map(|&size| f64::from(size)).sum::<f64>();
 
         // The leaves read at the levels tried: a leaf that is not worth a request at one is not worth
         // it at a higher one

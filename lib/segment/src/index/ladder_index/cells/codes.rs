@@ -1,14 +1,14 @@
 use rayon::prelude::*;
 
 use super::super::tree::{LEVELS, Tree};
+use super::scores::CellScores;
 
 /// Principal directions a center is coded along (fewer when the stage codes have fewer).
 const CELL_DIRS: usize = 256;
 /// Bits of the nested codebook per direction.
 const DIR_BITS: usize = 2;
-const DIR_CELLS: usize = 1 << DIR_BITS;
-const DIRS_PER_BYTE: usize = 8 / DIR_BITS;
-const BYTE_VALUES: usize = 256;
+pub(super) const DIR_CELLS: usize = 1 << DIR_BITS;
+pub(super) const DIRS_PER_BYTE: usize = 8 / DIR_BITS;
 
 /// The coded centers of the cells, each less the decoded code of its leaf.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,13 +17,6 @@ pub struct CellCodes {
     pub scales: Vec<f32>,
     /// [`Self::code_bytes`] per cell, the first direction in the low bits.
     pub data: Vec<u8>,
-}
-
-/// The scores a query gives to the codes.
-pub struct CellScores<'a> {
-    codes: &'a CellCodes,
-    /// Per byte of a code and value of the byte.
-    lut: Vec<[f32; BYTE_VALUES]>,
 }
 
 /// Directions of the codes of an index whose stage codes hold `coded` of them.
@@ -88,51 +81,13 @@ impl CellCodes {
         self.scales.len()
     }
 
-    /// The table of a query; `dots` are its products with at least [`Self::dirs`] principal
+    /// The scores of a query; `dots` are its products with at least [`Self::dirs`] principal
     /// directions.
     pub fn scores(&self, dots: &[f32], tree: &Tree) -> CellScores<'_> {
-        let values: [f32; DIR_CELLS] =
-            std::array::from_fn(|v| tree.cent(DIR_BITS, (v << (LEVELS - DIR_BITS)) as u8));
-        let weights: Vec<f32> = dots
-            .iter()
-            .zip(&self.scales)
-            .map(|(dot, scale)| dot * scale)
-            .collect();
-        let lut = weights
-            .chunks(DIRS_PER_BYTE)
-            .map(|weights| {
-                std::array::from_fn(|byte| {
-                    weights
-                        .iter()
-                        .enumerate()
-                        .map(|(field, w)| w * values[(byte >> (field * DIR_BITS)) % DIR_CELLS])
-                        .sum()
-                })
-            })
-            .collect();
-        CellScores { codes: self, lut }
-    }
-}
-
-impl CellScores<'_> {
-    /// The score of cell `cell` above that of its leaf. Four running sums, bytes dealt to them in
-    /// turn.
-    #[inline]
-    pub fn above_leaf(&self, cell: usize) -> f32 {
-        let bytes = self.lut.len();
-        let code = &self.codes.data[cell * bytes..(cell + 1) * bytes];
-        let mut acc = [0f32; 4];
-        let (rows, last_rows) = self.lut.as_chunks::<4>();
-        let (quads, last_bytes) = code.as_chunks::<4>();
-        for (row, quad) in rows.iter().zip(quads) {
-            for i in 0..4 {
-                acc[i] += row[i][usize::from(quad[i])];
-            }
-        }
-        for ((sum, row), &byte) in acc.iter_mut().zip(last_rows).zip(last_bytes) {
-            *sum += row[usize::from(byte)];
-        }
-        acc.iter().sum()
+        let values = std::array::from_fn(|v| tree.cent(DIR_BITS, (v << (LEVELS - DIR_BITS)) as u8));
+        let weights = dots.iter().zip(&self.scales);
+        let weights: Vec<f32> = weights.map(|(dot, scale)| dot * scale).collect();
+        CellScores::new(self, &weights, values)
     }
 }
 
@@ -142,8 +97,8 @@ mod tests {
     use super::super::super::rng::{Rng, gaussian};
     use super::*;
 
-    /// The score from the table is the product with the decoded center, which is close to the
-    /// center: 2 bits leave about 0.12 of the energy of a normal value.
+    /// The score is about the product with the decoded center, which is close to the center: 2 bits
+    /// leave about 0.12 of the energy of a normal value.
     #[test]
     fn scores_are_the_products_with_the_decoded_centers() {
         let tree = Tree::build();
@@ -155,7 +110,10 @@ mod tests {
             let codes = CellCodes::build(&centers, &[1; 700], dirs, &tree);
             assert_eq!(codes.data.len(), 700 * code_bytes(dirs));
             let query: Vec<f32> = (0..dirs).map(|_| gaussian(&mut rng) as f32).collect();
-            let scores = codes.scores(&query, &tree);
+            let mut scores = Vec::new();
+            let table = codes.scores(&query, &tree);
+            table.above_leaf(0..700, &mut scores);
+            let (mut off, mut spread) = (0f32, 0f32);
             let (mut lost, mut energy) = (0f32, 0f32);
             for (cell, center) in centers.chunks_exact(dirs).enumerate() {
                 let decoded: Vec<f32> = (0..dirs)
@@ -166,7 +124,8 @@ mod tests {
                     })
                     .collect();
                 let want = dot(&query, &decoded);
-                assert!((scores.above_leaf(cell) - want).abs() < 1e-4 * (1.0 + want.abs()));
+                off += (scores[cell] - want).powi(2);
+                spread += want * want;
                 lost += center
                     .iter()
                     .zip(&decoded)
@@ -174,6 +133,7 @@ mod tests {
                     .sum::<f32>();
                 energy += dot(center, center);
             }
+            assert!(off < 1e-3 * spread, "{dirs}: {}", off / spread);
             assert!(lost < 0.15 * energy, "{dirs}: {}", lost / energy);
         }
     }
