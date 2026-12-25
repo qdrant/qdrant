@@ -60,6 +60,7 @@ fs-err = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 colored = "3"
+notify = "9.0.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
