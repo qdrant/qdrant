@@ -107,6 +107,36 @@ pub enum QuantizedVectorStorage {
 }
 
 impl QuantizedVectorStorage {
+    /// Bytes of the quantized vectors of one point: the mean over points for multivectors.
+    pub fn point_size_bytes(&self) -> usize {
+        match self {
+            QuantizedVectorStorage::ScalarRam(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::ScalarMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::ScalarChunkedMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::PQRam(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::PQMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::PQChunkedMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::BinaryRam(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::BinaryMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::BinaryChunkedMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::TQRam(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::TQMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::TQChunkedMmap(q) => q.quantized_vector_size(),
+            QuantizedVectorStorage::ScalarRamMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::ScalarMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::ScalarChunkedMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::PQRamMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::PQMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::PQChunkedMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::BinaryRamMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::BinaryMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::BinaryChunkedMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::TQRamMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::TQMmapMulti(q) => q.mean_point_size_bytes(),
+            QuantizedVectorStorage::TQChunkedMmapMulti(q) => q.mean_point_size_bytes(),
+        }
+    }
+
     pub fn is_cold(&self) -> bool {
         match self {
             QuantizedVectorStorage::ScalarRam(q) => q.is_cold(),
