@@ -1580,6 +1580,33 @@ mod tests {
         assert!(hashes2.is_err());
     }
 
+    /// An infinite radius is valid: both the index and the plain check match every point.
+    #[test]
+    fn infinite_geo_radius_covers_globe() {
+        let points = [
+            (0.0, 0.0),
+            (13.4, 52.5),
+            (-179.9, -89.9),
+            (179.9, 89.9),
+            (-74.0, 40.7),
+        ];
+        for (center_lon, center_lat) in [(13.4, 52.5), (0.0, 0.0), (45.0, 90.0), (180.0, -90.0)] {
+            let circle = GeoRadius {
+                center: GeoPoint::new_unchecked(center_lon, center_lat),
+                radius: OrderedFloat(f64::INFINITY),
+            };
+            for max_regions in [1, 12, 100] {
+                let hashes = circle_hashes(&circle, max_regions).unwrap();
+                for (lon, lat) in points {
+                    let point = GeoPoint::new_unchecked(lon, lat);
+                    assert!(circle.check_point(&point));
+                    let point_hash = encode_max_precision(lon, lat).unwrap();
+                    assert!(hashes.iter().any(|hash| point_hash.starts_with(*hash)));
+                }
+            }
+        }
+    }
+
     /// Out-of-range coordinates in a query condition must give an error, not a panic, and
     /// the error must not quote the coordinates: it is returned to the client and logged.
     #[test]

@@ -4284,22 +4284,20 @@ pub fn validate_field_condition(field_condition: &FieldCondition) -> Result<(), 
         ));
     }
     if let Some(geo_radius) = &field_condition.geo_radius {
-        validate_geo_radius(geo_radius)?;
+        validate_geo_radius_meters(geo_radius.radius.0)?;
     }
     Ok(())
 }
 
-/// A geo radius is a distance in meters. Negative or non-finite values make
-/// the unindexed check match nothing, while the geo index fails while building
-/// covering hashes.
-fn validate_geo_radius(geo_radius: &GeoRadius) -> Result<(), ValidationError> {
-    let radius = geo_radius.radius.0;
-    if radius.is_finite() && radius >= 0.0 {
+/// Reject a NaN or negative geo radius. Without a geo index it matches nothing, but with one
+/// the query may fail. Infinity is valid, it matches every point.
+pub fn validate_geo_radius_meters(radius: FloatPayloadType) -> Result<(), ValidationError> {
+    if radius >= 0.0 {
         Ok(())
     } else {
         Err(
             ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
-                "geo radius must be a finite, non-negative number of meters, got {radius}"
+                "geo radius must be a non-negative number of meters, got {radius}"
             ))),
         )
     }
@@ -6553,10 +6551,7 @@ mod tests {
 
     #[test]
     fn test_geo_radius_rejects_invalid_radius() {
-        // A geo radius is a distance in meters, so it must be finite and not
-        // negative. REST JSON cannot carry NaN or infinity, but gRPC and the
-        // internal `Filter` type can. Without this check a negative radius
-        // matches nothing on the unindexed path and errors in the geo index.
+        // REST JSON cannot carry NaN or infinity, but gRPC and the internal `Filter` type can.
         let filter_with_radius = |radius: f64| {
             Filter::new_must(Condition::Field(FieldCondition::new_geo_radius(
                 JsonPath::new("geo_field"),
@@ -6571,7 +6566,7 @@ mod tests {
         assert!(filter_with_radius(0.0).validate().is_ok());
         assert!(filter_with_radius(-1.0).validate().is_err());
         assert!(filter_with_radius(f64::NAN).validate().is_err());
-        assert!(filter_with_radius(f64::INFINITY).validate().is_err());
+        assert!(filter_with_radius(f64::INFINITY).validate().is_ok());
         assert!(filter_with_radius(f64::NEG_INFINITY).validate().is_err());
 
         // REST can send a negative radius in JSON; it must fail validation

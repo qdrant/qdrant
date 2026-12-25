@@ -328,7 +328,7 @@ impl Validate for grpc::FieldCondition {
 
         errors.merge_self("range", range.validate());
         errors.merge_self("geo_bounding_box", geo_bounding_box.validate());
-        errors.merge_self("geo_radius", validate_geo_radius(geo_radius));
+        errors.merge_self("geo_radius", geo_radius.validate());
         errors.merge_self("geo_polygon", geo_polygon.validate());
 
         if errors.is_empty() {
@@ -742,30 +742,9 @@ impl Validate for grpc::points_update_operation::Operation {
     }
 }
 
-/// Nested `GeoRadius` validation already stores center errors under `geo_radius`.
-/// Collect the radius check in that same child result so both failures can be
-/// reported together. Adding a field error onto an existing nested entry panics.
-fn validate_geo_radius(geo_radius: &Option<grpc::GeoRadius>) -> Result<(), ValidationErrors> {
-    let Some(geo_radius) = geo_radius else {
-        return Ok(());
-    };
-
-    let mut errors = geo_radius.validate().err().unwrap_or_default();
-    if !geo_radius.radius.is_finite() || geo_radius.radius < 0.0 {
-        errors.add(
-            "radius",
-            ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
-                "geo radius must be a finite, non-negative number of meters, got {}",
-                geo_radius.radius
-            ))),
-        );
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+/// Reject a NaN or negative geo radius. Infinity is valid, it matches every point.
+pub fn validate_geo_radius_meters(radius: f32) -> Result<(), ValidationError> {
+    segment::types::validate_geo_radius_meters(f64::from(radius))
 }
 
 /// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
@@ -969,38 +948,29 @@ mod tests {
 
     #[test]
     fn test_geo_radius_rejects_invalid_radius() {
-        let condition = |radius: f32| FieldCondition {
+        let condition = |lat: f64, radius: f32| FieldCondition {
             geo_radius: Some(GeoRadius {
-                center: Some(GeoPoint {
-                    lat: 52.5,
-                    lon: 13.4,
-                }),
+                center: Some(GeoPoint { lat, lon: 13.4 }),
                 radius,
             }),
             ..Default::default()
         };
 
-        assert!(condition(1000.0).validate().is_ok());
-        assert!(condition(0.0).validate().is_ok());
-        assert!(condition(-1.0).validate().is_err());
-        assert!(condition(f32::NAN).validate().is_err());
-        assert!(condition(f32::INFINITY).validate().is_err());
-        assert!(condition(f32::NEG_INFINITY).validate().is_err());
+        for radius in [0.0, 1000.0, f32::INFINITY] {
+            assert!(condition(52.5, radius).validate().is_ok(), "{radius}");
+        }
+        for radius in [-1.0, f32::NAN, f32::NEG_INFINITY] {
+            let err = condition(52.5, radius).validate().unwrap_err().to_string();
+            assert!(err.contains("geo_radius.radius"), "{err}");
+            assert!(err.contains("must be a non-negative number"), "{err}");
+        }
 
-        // An invalid center already occupies the nested `geo_radius` error
-        // entry. Combining it with a negative radius must still return a
-        // validation error, not panic while aggregating both failures.
-        let bad_center_and_radius = FieldCondition {
-            geo_radius: Some(GeoRadius {
-                center: Some(GeoPoint {
-                    lat: 200.0,
-                    lon: 13.4,
-                }),
-                radius: -1.0,
-            }),
-            ..Default::default()
-        };
-        assert!(bad_center_and_radius.validate().is_err());
+        // An invalid center and an invalid radius are reported together, without a panic
+        for radius in [-1.0, f32::NAN] {
+            let err = condition(200.0, radius).validate().unwrap_err().to_string();
+            assert!(err.contains("geo_radius.center"), "{err}");
+            assert!(err.contains("geo_radius.radius"), "{err}");
+        }
     }
 
     #[test]
