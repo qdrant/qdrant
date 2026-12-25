@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::data_types::index::TextIndexParams;
 use crate::index::field_index::full_text_index::tokenizers::{Tokenizer, TokenizerTextKind};
+use crate::index::field_index::value_to_integer;
 use crate::types::{
     AnyVariants, CheckGeoPoint, DateTimePayloadType, FieldCondition, FloatPayloadType,
     GeoBoundingBox, GeoPoint, GeoPolygon, GeoRadius, Match, MatchAny, MatchExcept, MatchPhrase,
@@ -221,14 +222,54 @@ impl ValueChecker for FieldCondition {
     }
 }
 
+/// Single-value check for [`Match::Except`].
+///
+/// A value matches if it has the type of the `except` list and is not in it,
+/// the same answer the payload indexes give: an integer index holds only
+/// integers and a keyword/uuid index only strings, so a value of another type
+/// is never returned for an `except` served by them. See #11750.
+///
+/// An empty list matches any non-null value, whatever its type: the REST API
+/// can't tell `"except": []` of strings from one of integers (it parses as
+/// [`AnyVariants::Strings`]), and the indexes defer such a condition to this
+/// check. See #9050.
+fn check_except(payload: &Value, except: &AnyVariants) -> bool {
+    if except.is_empty() {
+        return !payload.is_null();
+    }
+    match (payload, except) {
+        (Value::String(stored), AnyVariants::Strings(list)) => {
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                !list.iter().any(|i| i.as_str() == stored.as_str())
+            } else {
+                !list.contains(stored.as_str())
+            }
+        }
+        (Value::Number(_), AnyVariants::Integers(list)) => {
+            value_to_integer(payload).is_some_and(|num| {
+                if list.len() < INDEXSET_ITER_THRESHOLD {
+                    !list.iter().any(|i| *i == num)
+                } else {
+                    !list.contains(&num)
+                }
+            })
+        }
+        (Value::String(_), AnyVariants::Integers(_))
+        | (Value::Number(_), AnyVariants::Strings(_))
+        | (Value::Null | Value::Bool(_) | Value::Object(_), _)
+        // Array inside array is not flattened
+        | (Value::Array(_), _) => false,
+    }
+}
+
 impl ValueChecker for Match {
     fn check_match(&self, payload: &Value) -> bool {
         match self {
             Match::Value(MatchValue { value }) => match (payload, value) {
                 (Value::Bool(stored), ValueVariants::Bool(val)) => stored == val,
                 (Value::String(stored), ValueVariants::String(val)) => stored == val,
-                (Value::Number(stored), ValueVariants::Integer(val)) => {
-                    stored.as_i64().is_some_and(|num| num == *val)
+                (Value::Number(_), ValueVariants::Integer(val)) => {
+                    value_to_integer(payload).is_some_and(|num| num == *val)
                 }
                 _ => false,
             },
@@ -280,43 +321,17 @@ impl ValueChecker for Match {
                         list.contains(stored.as_str())
                     }
                 }
-                (Value::Number(stored), AnyVariants::Integers(list)) => stored
-                    .as_i64()
-                    .map(|num| {
+                (Value::Number(_), AnyVariants::Integers(list)) => value_to_integer(payload)
+                    .is_some_and(|num| {
                         if list.len() < INDEXSET_ITER_THRESHOLD {
                             list.iter().any(|i| *i == num)
                         } else {
                             list.contains(&num)
                         }
-                    })
-                    .unwrap_or(false),
+                    }),
                 _ => false,
             },
-            Match::Except(MatchExcept { except }) => match (payload, except) {
-                (Value::String(stored), AnyVariants::Strings(list)) => {
-                    if list.len() < INDEXSET_ITER_THRESHOLD {
-                        !list.iter().any(|i| i.as_str() == stored.as_str())
-                    } else {
-                        !list.contains(stored.as_str())
-                    }
-                }
-                (Value::Number(stored), AnyVariants::Integers(list)) => stored
-                    .as_i64()
-                    .map(|num| {
-                        if list.len() < INDEXSET_ITER_THRESHOLD {
-                            !list.iter().any(|i| *i == num)
-                        } else {
-                            !list.contains(&num)
-                        }
-                    })
-                    .unwrap_or(true),
-                (Value::Null, _) => false,
-                (Value::Bool(_), _) => true,
-                (Value::Array(_), _) => true, // Array inside array is not flattened
-                (Value::Object(_), _) => true,
-                (Value::Number(_), _) => true,
-                (Value::String(_), _) => true,
-            },
+            Match::Except(MatchExcept { except }) => check_except(payload, except),
         }
     }
 }
