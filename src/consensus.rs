@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use tonic::transport::{ClientTlsConfig, Uri};
 
+use crate::common::auth::api_keys::ApiKeyStore;
 use crate::common::helpers;
 use crate::common::telemetry::TelemetryCollector;
 use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
@@ -89,6 +90,7 @@ impl Consensus {
         bootstrap_peer: Option<Uri>,
         uri: Option<String>,
         settings: Settings,
+        api_keys: Option<ApiKeyStore>,
         channel_service: ChannelService,
         propose_receiver: mpsc::Receiver<ConsensusOperations>,
         telemetry_collector: Arc<TelemetryCollector>,
@@ -273,6 +275,7 @@ impl Consensus {
                     telemetry_collector,
                     tonic_telemetry_collector,
                     settings,
+                    api_keys,
                     p2p_host,
                     p2p_port,
                     server_tls,
