@@ -13506,6 +13506,9 @@
           },
           "unfiltered_exact": {
             "$ref": "#/components/schemas/OperationDurationStatistics"
+          },
+          "scan_estimates": {
+            "$ref": "#/components/schemas/ScanEstimatesTelemetry"
           }
         }
       },
@@ -13555,6 +13558,48 @@
             "type": "string",
             "format": "date-time",
             "nullable": true
+          }
+        }
+      },
+      "ScanEstimatesTelemetry": {
+        "description": "How well the cost model that chooses between a full scan and a filtered graph search fits this machine. The model assumes that all cores are busy: on an idle machine, scans take less of their estimated time than graph searches do.\n\nCounts searches of a single query vector that the model estimated, by the strategy they ran.",
+        "type": "object",
+        "properties": {
+          "scan": {
+            "$ref": "#/components/schemas/SearchCostTelemetry"
+          },
+          "hnsw": {
+            "$ref": "#/components/schemas/SearchCostTelemetry"
+          },
+          "acorn": {
+            "$ref": "#/components/schemas/SearchCostTelemetry"
+          }
+        }
+      },
+      "SearchCostTelemetry": {
+        "type": "object",
+        "required": [
+          "actual_micros",
+          "count",
+          "estimated_micros"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "estimated_micros": {
+            "description": "Total time the cost model estimated for these searches.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "actual_micros": {
+            "description": "Total time these searches took.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           }
         }
       },

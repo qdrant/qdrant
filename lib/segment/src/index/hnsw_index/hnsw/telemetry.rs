@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use super::scan_estimates::ScanEstimates;
 use crate::common::operation_time_statistics::OperationDurationsAggregator;
 
 #[derive(Debug)]
@@ -15,6 +16,7 @@ pub(crate) struct HNSWSearchesTelemetry {
     pub(super) acorn: Arc<Mutex<OperationDurationsAggregator>>,
     pub(super) exact_filtered: Arc<Mutex<OperationDurationsAggregator>>,
     pub(super) exact_unfiltered: Arc<Mutex<OperationDurationsAggregator>>,
+    pub(super) scan_estimates: ScanEstimates,
 }
 
 impl HNSWSearchesTelemetry {
@@ -28,6 +30,7 @@ impl HNSWSearchesTelemetry {
             acorn: OperationDurationsAggregator::new(),
             exact_filtered: OperationDurationsAggregator::new(),
             exact_unfiltered: OperationDurationsAggregator::new(),
+            scan_estimates: ScanEstimates::default(),
         }
     }
 }

@@ -399,6 +399,14 @@ impl<S: UniversalRead> HnswGraph<S> {
         }
     }
 
+    /// Mean number of links of a point, without reading the links. `None` if the graph can't tell.
+    pub fn mean_links(&self) -> Option<f32> {
+        match self {
+            HnswGraph::Direct(graph) => Some(graph.links.mean_links()),
+            HnswGraph::Batched(_) => None,
+        }
+    }
+
     pub fn num_points(&self) -> usize {
         match self {
             HnswGraph::Direct(graph) => graph.links.num_points(),
