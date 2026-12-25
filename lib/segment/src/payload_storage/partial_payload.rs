@@ -15,27 +15,35 @@ pub fn payload_field_from_bytes(
     field: &str,
 ) -> OperationResult<OwnedPayloadRef<'static>> {
     let fields = match bytes {
-        Some(bytes) => parse_payload_field(bytes, field).map_err(|err| {
-            OperationError::service_error(format!("Failed to deserialize payload: {err}"))
-        })?,
+        Some(bytes) => payload_fields_from_bytes(bytes, &[field])?,
         None => Map::new(),
     };
     Ok(OwnedPayloadRef::from(fields))
 }
 
-/// Parse only the top-level `field` of a JSON object payload.
+/// Only the top-level `fields` of a stored payload, given in its JSON encoding.
+pub fn payload_fields_from_bytes(
+    bytes: &[u8],
+    fields: &[&str],
+) -> OperationResult<Map<String, Value>> {
+    parse_payload_fields(bytes, fields).map_err(|err| {
+        OperationError::service_error(format!("Failed to deserialize payload: {err}"))
+    })
+}
+
+/// Parse only the top-level `fields` of a JSON object payload.
 ///
 /// The other values are scanned but not materialized, which skips their allocations.
-fn parse_payload_field(bytes: &[u8], field: &str) -> serde_json::Result<Map<String, Value>> {
+fn parse_payload_fields(bytes: &[u8], fields: &[&str]) -> serde_json::Result<Map<String, Value>> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let map = FieldSeed(field).deserialize(&mut deserializer)?;
+    let map = FieldsSeed(fields).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(map)
 }
 
-struct FieldSeed<'f>(&'f str);
+struct FieldsSeed<'f>(&'f [&'f str]);
 
-impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
+impl<'de> DeserializeSeed<'de> for FieldsSeed<'_> {
     type Value = Map<String, Value>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -43,7 +51,7 @@ impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for FieldSeed<'_> {
+impl<'de> Visitor<'de> for FieldsSeed<'_> {
     type Value = Map<String, Value>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -52,10 +60,10 @@ impl<'de> Visitor<'de> for FieldSeed<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut fields = Map::new();
-        while let Some(Key(key)) = map.next_key()? {
-            if key == self.0 {
+        while let Some(key) = map.next_key::<Key>()? {
+            if self.0.contains(&&*key.0) {
                 // Same as a full parse: the last duplicate wins
-                fields.insert(key.into_owned(), map.next_value()?);
+                fields.insert(key.0.into_owned(), map.next_value()?);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -99,6 +107,18 @@ impl<'de> Visitor<'de> for KeyVisitor {
 mod tests {
     use super::*;
     use crate::json_path::JsonPath;
+
+    fn parse_payload_field(bytes: &[u8], field: &str) -> serde_json::Result<Map<String, Value>> {
+        parse_payload_fields(bytes, &[field])
+    }
+
+    #[test]
+    fn keeps_several_fields() {
+        let json = br#"{"a": 1, "b": {"x": 2}, "c": [3], "b": 4}"#;
+        let partial = parse_payload_fields(json, &["b", "c", "missing"]).unwrap();
+        assert_eq!(Value::from(partial), serde_json::json!({"b": 4, "c": [3]}));
+        assert!(parse_payload_fields(json, &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn keeps_only_the_field() {

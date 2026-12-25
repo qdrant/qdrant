@@ -1031,10 +1031,12 @@ fn test_building_new_segment_leaves_no_tracker_journal() {
     );
 }
 
-/// Indexing several fields at once must give the same segment as one at a time.
+/// Fields indexed together in one pass over the payloads must answer like the indexes of the
+/// source segment, whatever the number of threads.
 #[test]
-fn test_building_field_indexes_in_parallel() {
-    const POINTS: u64 = 500;
+fn test_building_field_indexes_in_bulk() {
+    // Several windows of payloads, even with the most threads used below
+    const POINTS: u64 = 3000;
 
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
@@ -1046,6 +1048,10 @@ fn test_building_field_indexes_in_parallel() {
         segment
             .upsert_point(1, i.into(), only_default_vector(&[1.0, 0.0, 1.0, 1.0]))
             .unwrap();
+        // Points without a payload are not stored, and must still count as empty
+        if i % 10 == 9 {
+            continue;
+        }
         let payload = serde_json::from_value(serde_json::json!({
             "keyword": format!("value {}", i % 7),
             "integer": i % 11,
@@ -1053,9 +1059,18 @@ fn test_building_field_indexes_in_parallel() {
             "bool": i % 3 == 0,
             "text": format!("some words number{} number{}", i % 5, i % 17),
             "geo": { "lon": (i % 90) as f64, "lat": (i % 45) as f64 },
+            "deep": { "value": i % 19 },
+            "offers": [
+                { "price": i % 6, "size": i % 4 },
+                { "price": i % 9, "size": i % 5 },
+            ],
+            "unindexed": format!("filler {i}"),
         }))
         .unwrap();
         segment.set_full_payload(1, i.into(), &payload).unwrap();
+    }
+    for i in (0..POINTS).step_by(23) {
+        segment.delete_point(2, i.into()).unwrap();
     }
     let fields = [
         ("keyword", PayloadSchemaType::Keyword),
@@ -1064,11 +1079,20 @@ fn test_building_field_indexes_in_parallel() {
         ("bool", PayloadSchemaType::Bool),
         ("text", PayloadSchemaType::Text),
         ("geo", PayloadSchemaType::Geo),
+        ("deep.value", PayloadSchemaType::Integer),
     ];
-    for (field, schema) in fields {
-        let schema = PayloadFieldSchema::FieldType(schema);
+    let nested = ["offers[].price", "offers[].size"].map(|field| {
+        let schema = serde_json::json!({ "type": "integer", "nested": "offers[]" });
+        (field, serde_json::from_value(schema).unwrap())
+    });
+    let fields = fields
+        .map(|(field, schema)| (field, PayloadFieldSchema::FieldType(schema)))
+        .into_iter()
+        .chain(nested)
+        .collect_vec();
+    for (field, schema) in &fields {
         segment
-            .create_field_index(1, &JsonPath::new(field), Some(&schema))
+            .create_field_index(3, &field.parse().unwrap(), Some(schema))
             .unwrap();
     }
 
@@ -1081,7 +1105,8 @@ fn test_building_field_indexes_in_parallel() {
         )
         .unwrap();
         builder.update(&[&segment], &stopped).unwrap();
-        builder
+        let (progress_view, progress) = new_progress_tracker();
+        let built = builder
             .build(
                 dir.path(),
                 Uuid::new_v4(),
@@ -1090,9 +1115,22 @@ fn test_building_field_indexes_in_parallel() {
                 ResourcePermit::dummy(cpus),
                 &stopped,
                 &mut StdRng::seed_from_u64(INDEX_BUILD_SEED),
-                ProgressTracker::new_for_test(),
+                progress,
             )
-            .unwrap()
+            .unwrap();
+
+        let progress = progress_view.snapshot("segment");
+        let payload_index = find_progress(&progress, "payload_index").unwrap();
+        assert_eq!(payload_index.children.len(), fields.len());
+        for field in &payload_index.children {
+            assert!(
+                field.finished_at.is_some(),
+                "{} is not finished",
+                field.name
+            );
+            assert!(field.finished_at <= payload_index.finished_at);
+        }
+        built
     };
     let sequential = build(1);
     let parallel = build(4);
@@ -1125,6 +1163,18 @@ fn test_building_field_indexes_in_parallel() {
                 "bottom_right": { "lon": 30.0, "lat": 5.0 },
             },
         }),
+        serde_json::json!({ "key": "deep.value", "match": { "value": 5 } }),
+        serde_json::json!({ "is_empty": { "key": "keyword" } }),
+        // Both conditions on the same element
+        serde_json::json!({
+            "nested": {
+                "key": "offers",
+                "filter": { "must": [
+                    { "key": "price", "match": { "value": 2 } },
+                    { "key": "size", "match": { "value": 1 } },
+                ] },
+            },
+        }),
     ];
     for filter in filters {
         let filter: Filter =
@@ -1145,5 +1195,5 @@ fn test_building_field_indexes_in_parallel() {
         assert_eq!(read(&sequential), expected, "{filter:?}");
         assert_eq!(read(&parallel), expected, "{filter:?}");
     }
-    assert_eq!(parallel.get_indexed_fields(), segment.get_indexed_fields(),);
+    assert_eq!(parallel.get_indexed_fields(), segment.get_indexed_fields());
 }

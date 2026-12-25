@@ -1,146 +1,19 @@
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
-use common::ambient;
 use common::bitvec::BitSlice;
-#[cfg(target_os = "linux")]
-use common::cpu::linux_low_thread_priority;
-use common::progress_tracker::ProgressTracker;
 use common::types::PointOffsetType;
-use itertools::Itertools as _;
-use parking_lot::Mutex;
 
 use super::{StorageType, StructPayloadIndex};
-use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::common::operation_error::OperationResult;
 use crate::id_tracker::IdTrackerRead;
+use crate::index::BuildIndexResult;
 use crate::index::field_index::index_selector::{IndexSelector, wipe_field_dirs};
 use crate::index::field_index::{FieldIndex, FieldIndexBuilder, FieldIndexBuilderTrait as _};
 use crate::index::payload_config::FullPayloadIndexType;
-use crate::index::{BuildIndexResult, PayloadIndex as _};
 use crate::payload_storage::PayloadStorageRead;
-use crate::types::{
-    Payload, PayloadContainer, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
-};
-
-/// A field to index, with its schema and the progress of its build.
-pub type FieldToIndex = (PayloadKeyType, PayloadFieldSchema, ProgressTracker);
-
-type BuiltField = (PayloadKeyType, PayloadFieldSchema, BuildIndexResult);
+use crate::types::{Payload, PayloadContainer, PayloadFieldSchema, PayloadKeyTypeRef};
 
 impl StructPayloadIndex {
-    /// Index several fields, building up to `threads` of them at the same time.
-    ///
-    /// Builds of different fields only read the payload storage and the id tracker, and each
-    /// one writes to directories of its own.
-    pub fn set_indexed_parallel(
-        &mut self,
-        fields: Vec<FieldToIndex>,
-        threads: usize,
-        stopped: &AtomicBool,
-    ) -> OperationResult<()> {
-        let threads = threads.min(fields.len());
-        if threads <= 1 {
-            for (field, payload_schema, progress) in fields {
-                progress.start();
-                self.set_indexed(&field, payload_schema)?;
-                check_process_stopped(stopped)?;
-            }
-            return Ok(());
-        }
-
-        for (field, payload_schema, _) in &fields {
-            self.drop_index_if_incompatible(field, payload_schema)?;
-        }
-
-        for (field, payload_schema, result) in self.build_parallel(fields, threads, stopped)? {
-            match result {
-                BuildIndexResult::Built(indexes) => {
-                    self.apply_index(field, payload_schema, indexes)?;
-                }
-                BuildIndexResult::AlreadyBuilt => {}
-                BuildIndexResult::IncompatibleSchema => {
-                    return Err(OperationError::service_error(format!(
-                        "Incompatible schema for field `{field}`. Please drop the index first."
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Build the indexes of `fields` on `threads` threads, without applying them. No other
-    /// build starts after one failed.
-    fn build_parallel(
-        &self,
-        fields: Vec<FieldToIndex>,
-        threads: usize,
-        stopped: &AtomicBool,
-    ) -> OperationResult<Vec<BuiltField>> {
-        let handoff = ambient::current();
-        let queue = Mutex::new(fields.into_iter());
-
-        let results = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|i| {
-                    let handoff = handoff.clone();
-                    let queue = &queue;
-                    std::thread::Builder::new()
-                        .name(format!("build-field-{i}"))
-                        .spawn_scoped(scope, move || {
-                            let _scope = handoff.into_scope();
-                            self.build_queued(queue, stopped)
-                        })
-                })
-                .collect::<Result<_, _>>()?;
-
-            let mut results = Vec::with_capacity(threads);
-            for worker in workers {
-                match worker.join() {
-                    Ok(built) => results.push(built),
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-            Ok::<_, std::io::Error>(results)
-        })?;
-        check_process_stopped(stopped)?;
-
-        let built: Vec<_> = results.into_iter().try_collect()?;
-        Ok(built.into_iter().flatten().collect())
-    }
-
-    /// Worker of [`Self::build_parallel`]: build fields until the queue is empty, and empty it
-    /// on failure.
-    fn build_queued(
-        &self,
-        queue: &Mutex<std::vec::IntoIter<FieldToIndex>>,
-        stopped: &AtomicBool,
-    ) -> OperationResult<Vec<BuiltField>> {
-        // Like the HNSW build, interfere less with serving traffic
-        #[cfg(target_os = "linux")]
-        if let Err(err) = linux_low_thread_priority() {
-            log::debug!("Failed to set low thread priority for field indexing, ignoring: {err}");
-        }
-
-        let mut built = Vec::new();
-        loop {
-            let next = queue.lock().next();
-            let Some((field, payload_schema, progress)) = next else {
-                return Ok(built);
-            };
-            progress.start();
-            let result = check_process_stopped(stopped)
-                .map_err(OperationError::from)
-                .and_then(|()| self.build_index(&field, &payload_schema));
-            match result {
-                Ok(result) => built.push((field, payload_schema, result)),
-                Err(err) => {
-                    *queue.lock() = Vec::new().into_iter();
-                    return Err(err);
-                }
-            }
-        }
-    }
-
     pub fn build_field_indexes(
         &self,
         field: PayloadKeyTypeRef,
@@ -246,7 +119,7 @@ impl StructPayloadIndex {
     }
 }
 
-fn field_builders(
+pub(super) fn field_builders(
     selector: &IndexSelector,
     field: PayloadKeyTypeRef,
     payload_schema: &PayloadFieldSchema,

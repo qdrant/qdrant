@@ -740,11 +740,7 @@ impl SegmentBuilder {
             // Like the storages, the field indices of a segment being built need no journal
             payload_index.disable_journal();
             // The CPUs of the permit are idle until the vector indexes are built
-            payload_index.set_indexed_parallel(
-                indexed_fields,
-                permit.num_cpus as usize,
-                stopped,
-            )?;
+            payload_index.set_indexed_bulk(indexed_fields, permit.num_cpus as usize, stopped)?;
             drop(progress_payload_index);
 
             payload_index.flusher()()?;
