@@ -76,6 +76,14 @@ pub(crate) static ABORT_TRANSFERS_OF_DROPPED_SHARDS_FROM_VERSION: LazyLock<semve
 pub(crate) static RESUME_REPLICA_REMOVAL_OF_DROPPED_SHARD_FROM_VERSION: LazyLock<semver::Version> =
     LazyLock::new(|| semver::Version::parse("1.20.5-dev").unwrap());
 
+/// First version that aborts a transfer when consensus sets its destination replica to a state
+/// outside the transfer, such as `Active` after a shard snapshot recovery.
+///
+/// Older peers keep the transfer registered, so consensus may only abort it once every peer runs
+/// this version. Otherwise upgraded and old peers would apply the same entry differently.
+pub(crate) static ABORT_TRANSFERS_INTO_ACTIVATED_REPLICA_FROM_VERSION: LazyLock<semver::Version> =
+    LazyLock::new(|| semver::Version::parse("1.21.1-dev").unwrap());
+
 // *Operation wrapper structure is only required for better OpenAPI generation
 
 /// Create alternative name for a collection.
