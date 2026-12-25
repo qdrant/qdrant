@@ -12,9 +12,9 @@ use super::{DiskCache, SharedFetch};
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::cached_fs::FileInfo;
+use crate::universal_io::simple_disk_cache::DiskCacheRemote;
 use crate::universal_io::simple_disk_cache::fs::DiskCacheFs;
 use crate::universal_io::simple_disk_cache::pipeline::DiskCachePipeline;
-use crate::universal_io::simple_disk_cache::{BLOCK_SIZE, DiskCacheRemote, to_block_range};
 use crate::universal_io::{
     Item, ReadPipeline, ReadRange, UioResult, UniversalKind, UniversalRead, UserData,
 };
@@ -43,7 +43,7 @@ where
         }
 
         let one_byte_per_block = (byte_start..len)
-            .step_by(BLOCK_SIZE)
+            .step_by(self.block_size.bytes() as usize)
             .map(|byte_offset| ((), ReadRange::one(byte_offset)));
 
         // Read one byte per block purely to fault each block into the local
@@ -146,9 +146,11 @@ where
         // on read anyway.
         if let Some(ready) = self.maybe_ready() {
             let local = ready.local;
-            local.mmap().will_need(
-                byte_ranges.filter(|range| local.contains(to_block_range(range.clone()))),
-            );
+            local
+                .mmap()
+                .will_need(byte_ranges.filter(|range| {
+                    local.contains(local.block_size.to_block_range(range.clone()))
+                }));
         }
     }
 

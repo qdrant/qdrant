@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::fs::{is_random_suffix, random_suffix};
 use crate::universal_io::UioResult;
 
-const META_VERSION: u32 = 1;
+const META_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct MirrorMetaFile {
@@ -29,6 +29,8 @@ struct MirrorMetaFile {
     mirror: String,
     etag: String,
     len: u64,
+    /// Size of the blocks `fetched` counts.
+    block_size: u64,
     /// Serialized [`RoaringBitmap`] of the populated blocks.
     fetched: Vec<u8>,
 }
@@ -39,6 +41,7 @@ pub(super) struct MirrorMeta {
     pub mirror: PathBuf,
     pub etag: String,
     pub len: u64,
+    pub block_size: u64,
     pub fetched: RoaringBitmap,
 }
 
@@ -79,6 +82,7 @@ fn decode(base: &Path, bytes: &[u8]) -> Option<MirrorMeta> {
         mirror,
         etag,
         len,
+        block_size,
         fetched,
     } = bincode::deserialize(bytes).ok()?;
     if version != META_VERSION {
@@ -90,6 +94,7 @@ fn decode(base: &Path, bytes: &[u8]) -> Option<MirrorMeta> {
         mirror,
         etag,
         len,
+        block_size,
         fetched,
     })
 }
@@ -111,6 +116,7 @@ pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<()> {
         mirror,
         etag,
         len,
+        block_size,
         fetched,
     } = meta;
     let Some(mirror) = mirror.file_name().and_then(OsStr::to_str) else {
@@ -124,6 +130,7 @@ pub(super) fn store(base: &Path, meta: &MirrorMeta) -> UioResult<()> {
         mirror: mirror.to_string(),
         etag: etag.clone(),
         len: *len,
+        block_size: *block_size,
         fetched: serialized_fetched,
     })?;
 
@@ -149,6 +156,7 @@ fn link_over(base: &Path, tmp: &Path, path: &Path) -> UioResult<()> {
                     mirror,
                     etag: _,
                     len: _,
+                    block_size: _,
                     fetched: _,
                 }) = take(base)?
                 {

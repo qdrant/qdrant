@@ -50,7 +50,7 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         let file = fs.open(
             &links_path,
             GraphLinks::open_options(residency),
-            Default::default(),
+            GraphLinksFile::<S>::open_extra(format),
         )?;
         let upper_reindex_file = fs
             .open(

@@ -168,7 +168,8 @@ impl<S: UniversalRead> HnswGraph<S> {
             UpperReindexSource::LinksFile
         };
         let options = GraphLinksFile::<S>::preopen_options(residency);
-        fs.schedule_open_with(&path, Some(options), None, move |file| {
+        let extra = GraphLinksFile::<S>::open_extra(format);
+        fs.schedule_open_with(&path, Some(options), Some(extra), move |file| {
             GraphLinksFile::preload_offsets(file, format, upper_reindex_source)
         });
         Ok(())
