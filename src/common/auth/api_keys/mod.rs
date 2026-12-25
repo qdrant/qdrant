@@ -18,10 +18,12 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use api::grpc::internal_api_key::InternalApiKey;
 use arc_swap::{ArcSwap, Guard};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 
 use self::key_dirs::{KeyDirs, PRIMARY_KEY_NAME};
-pub use self::key_set::ApiKeySet;
 use self::key_set::JwtRbac;
+pub use self::key_set::{ApiKeySet, NamedKey};
 use self::watcher::{KeyWatcher, PrimaryKey};
 use crate::settings::Settings;
 
@@ -34,6 +36,18 @@ pub struct ApiKeyStore {
 
     /// The keys this node uses towards its peers.
     internal_api_key: InternalApiKey,
+
+    /// The last time the key directories were read. `None` for static keys.
+    last_reload: Option<Arc<Mutex<KeyReload>>>,
+}
+
+/// An attempt to read the key directories.
+#[derive(Clone, Debug)]
+pub struct KeyReload {
+    pub time: DateTime<Utc>,
+
+    /// Why reading failed. The keys read before are still used then.
+    pub error: Option<String>,
 }
 
 impl ApiKeyStore {
@@ -68,6 +82,7 @@ impl ApiKeyStore {
         Ok(Some(Self {
             keys: Arc::new(ArcSwap::from_pointee(keys)),
             internal_api_key,
+            last_reload: None,
         }))
     }
 
@@ -105,6 +120,10 @@ impl ApiKeyStore {
         let store = Self {
             keys: Arc::new(ArcSwap::from_pointee(keys)),
             internal_api_key,
+            last_reload: Some(Arc::new(Mutex::new(KeyReload {
+                time: Utc::now(),
+                error: None,
+            }))),
         };
         let watcher = KeyWatcher {
             dirs,
@@ -121,6 +140,22 @@ impl ApiKeyStore {
     /// The keys this node uses towards its peers.
     pub fn internal_api_key(&self) -> &InternalApiKey {
         &self.internal_api_key
+    }
+
+    /// The last time the key directories were read. `None` for static keys.
+    pub fn last_reload(&self) -> Option<KeyReload> {
+        self.last_reload
+            .as_ref()
+            .map(|last_reload| last_reload.lock().clone())
+    }
+
+    fn record_reload(&self, error: Option<String>) {
+        if let Some(last_reload) = &self.last_reload {
+            *last_reload.lock() = KeyReload {
+                time: Utc::now(),
+                error,
+            };
+        }
     }
 
     /// The keys accepted right now. Keep the guard short-lived, never across an `.await`.
