@@ -12,6 +12,7 @@ use rstest::rstest;
 use segment::types::{Distance, WithPayloadInterface, WithVector};
 use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
 use shard::generations::{Generation, ShardGenerations, ShardHistory, SyncKind};
+use shard::segment_holder::SegmentHolder;
 use shard::snapshots::snapshot_manifest::max_version;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
@@ -847,6 +848,68 @@ async fn test_partial_snapshot_from_diverged_source() {
     reader.stop_gracefully().await;
 }
 
+/// While a writer optimizes a segment, deletes of its points are only in the pending changes log of
+/// the proxy around it. A reader that recovers a partial snapshot taken meanwhile must not show
+/// the deleted points, also when the log grows between two snapshots.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_snapshot_applies_deletes_of_proxy_segments() {
+    let _scope = ambient::async_test_guard();
+
+    let writer_dir = Builder::new().prefix("deletes-writer").tempdir().unwrap();
+    let writer = new_shard_replica_set(&writer_dir, TEST_SOURCE_SHARD_ID).await;
+    for id in 0..10 {
+        upsert_vector(&writer, id, 1.0).await;
+    }
+
+    let reader_dir = Builder::new().prefix("deletes-reader").tempdir().unwrap();
+    let reader = new_shard_replica_set(&reader_dir, TEST_TARGET_SHARD_ID).await;
+    let (_dir, path) = take_snapshot(&writer, None).await;
+    recover(&reader, &reader_dir, &path, RecoveryType::Full).await;
+
+    // Proxy every segment, as an optimization does, with a new segment for the writes
+    let segments = match writer.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => {
+            let segments = local.segments().clone();
+            let segment_config = local
+                .collection_config
+                .read()
+                .await
+                .to_base_segment_config();
+            let (_proxies, _tmp_segment, lock) = SegmentHolder::proxy_all_segments(
+                segments.upgradable_read(),
+                &LocalShard::segments_path(&local.path),
+                Some(segment_config),
+                local.payload_index_schema.clone(),
+                None,
+            )
+            .unwrap();
+            drop(lock);
+            segments
+        }
+        _ => panic!("expected a local shard"),
+    };
+
+    for deleted in [vec![1, 2], vec![3], vec![4, 5]] {
+        delete_points(&writer, &deleted).await;
+        upsert_vector(&writer, 100 + deleted[0], 1.0).await;
+
+        let manifest = local_manifest(&reader).await;
+        let (_dir, path) = take_snapshot(&writer, Some(manifest)).await;
+        recover(&reader, &reader_dir, &path, RecoveryType::Partial).await;
+
+        assert_eq!(points(&reader).await, points(&writer).await);
+    }
+    assert!(
+        segments
+            .read()
+            .iter()
+            .any(|(_, segment)| !segment.is_original())
+    );
+
+    writer.stop_gracefully().await;
+    reader.stop_gracefully().await;
+}
+
 /// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and
 /// unpacks it.
 ///
@@ -1019,6 +1082,21 @@ async fn upsert(replica_set: &ShardReplicaSet, id: u64, value: f32, wait: WaitUn
         .measured(AmbientContext::new())
         .await
         .expect("failed to upsert point")
+        .expect("local shard must be present");
+}
+
+async fn delete_points(replica_set: &ShardReplicaSet, ids: &[u64]) {
+    let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
+        PointOperations::DeletePoints {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+        },
+    ));
+
+    replica_set
+        .update_local(operation, WaitUntil::Visible, None, false)
+        .measured(AmbientContext::new())
+        .await
+        .expect("failed to delete points")
         .expect("local shard must be present");
 }
 

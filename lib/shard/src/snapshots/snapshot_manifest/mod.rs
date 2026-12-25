@@ -255,12 +255,12 @@ impl RecoveryType {
     /// Whether persisted pending proxy changes are replayed when the recovered segments load.
     ///
     /// Partial snapshots are recovered by read replicas in a read/write segregation setup. A read
-    /// replica must not mutate its segments, so it cannot replay the persisted proxy segment
-    /// changes and ignores them instead.
+    /// replica must not mutate its segment files, so it cannot replay the persisted proxy segment
+    /// changes. It applies their point deletes in memory only, so deleted points stay deleted.
     pub fn persisted_proxy_changes(self) -> PersistedProxyChanges {
         match self {
             Self::Full => PersistedProxyChanges::Replay,
-            Self::Partial => PersistedProxyChanges::Ignore,
+            Self::Partial => PersistedProxyChanges::DeletesInMemory,
         }
     }
 }

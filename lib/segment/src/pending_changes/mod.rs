@@ -50,7 +50,9 @@ pub use self::vector_name_changes::{IntendedVector, ProxyVectorNameChanges};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::vector_name_config::VectorNameConfig;
-use crate::entry::entry_point::{NonAppendableSegmentEntry, StorageSegmentEntry as _};
+use crate::entry::entry_point::{
+    NonAppendableSegmentEntry, ReadSegmentEntry as _, StorageSegmentEntry as _,
+};
 use crate::segment::Segment;
 use crate::types::{PayloadKeyType, PointIdType, SegmentConfig, SeqNumberType, VectorNameBuf};
 
@@ -417,9 +419,25 @@ pub enum PersistedProxyChanges {
     /// [`RecoveredPendingChanges`].
     #[default]
     Replay,
-    /// Do not replay persisted pending proxy changes, leave the segment and the log files
-    /// untouched.
-    Ignore,
+    /// Only hide the points the logs delete, in memory. Leave the segment and log files untouched.
+    ///
+    /// For a mirror of another writer's segment files, such as a recovered partial snapshot. A
+    /// point update made through a proxy writes the new version into another segment, which the
+    /// mirror has too, but a delete leaves no trace outside the logs. Skipping them would keep
+    /// deleted points visible until the mirror gets the writer's segment without the proxy: the
+    /// optimized segment, or the original one with the changes applied.
+    ///
+    /// A replay would raise the segment version and get flushed, so the files and their versions
+    /// would diverge from the writer's. Here each point is deleted at the version it already has,
+    /// like deduplication on load does: the segment version stays the same, and the regular flush
+    /// has nothing to write.
+    ///
+    /// Payload index and vector name changes are skipped, because applying them changes the
+    /// segment files and a plain segment has no in-memory way to hide them. Until the mirror gets
+    /// the writer's segment without the proxy, reads see the state from before these changes,
+    /// unlike reads through the writer's proxy: a deleted or re-created vector name returns its
+    /// old vectors, and full-text search on a re-created payload index uses the old index.
+    DeletesInMemory,
 }
 
 /// What [`recover_pending_changes`] leaves to clean up.
@@ -459,8 +477,8 @@ pub struct RecoveredPendingChanges {
 /// registering it as a post-flush action on the segment's `SegmentHolder` once the segment has
 /// joined one.
 ///
-/// With [`PersistedProxyChanges::Ignore`] nothing is replayed and the log files are left as they
-/// are; see there for when that is appropriate.
+/// With [`PersistedProxyChanges::DeletesInMemory`] only point deletes are applied, and the log files
+/// must stay, so none are returned; see there for when that is appropriate.
 #[must_use = "should clean up log files after segment flush"]
 pub fn recover_pending_changes(
     segment: &mut Segment,
@@ -471,19 +489,14 @@ pub fn recover_pending_changes(
         return Ok(RecoveredPendingChanges::default());
     }
 
-    // The logs are part of the segment state until removed, also when ignored: then they mirror
-    // the files of another writer's segment
+    // The logs are part of the segment state until removed, also when not fully replayed: then
+    // they mirror the files of another writer's segment
     segment.pending_changes_logs = log_files.clone();
 
     match persisted_proxy_changes {
         PersistedProxyChanges::Replay => {}
-        PersistedProxyChanges::Ignore => {
-            log::debug!(
-                "Ignoring {} persisted pending proxy changes log(s) of segment {}, not replaying them",
-                log_files.len(),
-                segment.segment_path.display(),
-            );
-            return Ok(RecoveredPendingChanges::default());
+        PersistedProxyChanges::DeletesInMemory => {
+            return hide_deleted_points(segment, &log_files);
         }
     }
 
@@ -536,5 +549,44 @@ pub fn recover_pending_changes(
         replayed,
         ready_at: segment.version(),
         log_files,
+    })
+}
+
+/// Delete the points that `log_files` delete, without changing the version of the segment.
+///
+/// See [`PersistedProxyChanges::DeletesInMemory`].
+fn hide_deleted_points(
+    segment: &mut Segment,
+    log_files: &[PathBuf],
+) -> OperationResult<RecoveredPendingChanges> {
+    let _scope = ambient::unmeasured_guard(reason("Internal operation"));
+
+    let mut replayed = 0;
+    for path in log_files {
+        for change in log_file::load_changes(path)?.changes {
+            let PendingChange::DeletePoint { point_id, versions } = change else {
+                continue;
+            };
+
+            // Same version gate as a replay: a point newer than its delete stays
+            if let Some(point_version) = segment.point_version(point_id)
+                && point_version <= versions.operation_version
+                && segment.delete_point(point_version, point_id)?
+            {
+                replayed += 1;
+            }
+        }
+    }
+
+    log::debug!(
+        "Deleted {replayed} points from {} persisted pending proxy changes log(s) in memory for segment {}",
+        log_files.len(),
+        segment.segment_path.display(),
+    );
+
+    Ok(RecoveredPendingChanges {
+        replayed,
+        log_files: Vec::new(),
+        ready_at: segment.version(),
     })
 }
