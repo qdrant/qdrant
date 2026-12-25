@@ -9,7 +9,7 @@ use crate::index::{PayloadIndexRead, VectorIndexRead};
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
-use crate::telemetry::SegmentTelemetry;
+use crate::telemetry::{SegmentTelemetry, VectorIndexSearchesTelemetry};
 use crate::types::{PayloadIndexInfo, SegmentConfig, SegmentInfo, SegmentType, VectorDataInfo};
 use crate::vector_storage::VectorStorageRead;
 
@@ -116,6 +116,21 @@ where
         Ok(info)
     }
 
+    /// Search counters of each vector index.
+    pub fn vector_index_searches(
+        &self,
+        detail: TelemetryDetail,
+    ) -> Vec<VectorIndexSearchesTelemetry> {
+        self.vector_data
+            .iter()
+            .map(|(name, vector_data)| {
+                let mut telemetry = vector_data.vector_index().get_telemetry_data(detail);
+                telemetry.index_name = Some(name.clone());
+                telemetry
+            })
+            .collect()
+    }
+
     /// Build the segment-level telemetry payload.
     pub fn build_telemetry(
         &self,
@@ -125,20 +140,10 @@ where
         config: &SegmentConfig,
         detail: TelemetryDetail,
     ) -> OperationResult<SegmentTelemetry> {
-        let vector_index_searches = self
-            .vector_data
-            .iter()
-            .map(|(name, vector_data)| {
-                let mut telemetry = vector_data.vector_index().get_telemetry_data(detail);
-                telemetry.index_name = Some(name.clone());
-                telemetry
-            })
-            .collect();
-
         Ok(SegmentTelemetry {
             info: self.build_info(uuid, segment_type, is_appendable)?,
             config: config.clone(),
-            vector_index_searches,
+            vector_index_searches: self.vector_index_searches(detail),
             payload_field_indices: self.payload_index.get_telemetry_data()?,
         })
     }

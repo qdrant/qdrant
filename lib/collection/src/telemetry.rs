@@ -18,6 +18,7 @@ use crate::shards::shard::ShardId;
 use crate::shards::telemetry::{
     LocalShardTelemetry, PartialSnapshotTelemetry, ReplicaSetTelemetry,
 };
+use crate::workload_telemetry::CollectionWorkloadTelemetry;
 
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize)]
 pub struct CollectionTelemetry {
@@ -46,6 +47,12 @@ pub struct CollectionTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(false)]
     pub shard_clean_tasks: Option<HashMap<ShardId, ShardCleanStatusTelemetry>>,
+
+    /// Compact workload summary, only set for the anonymous usage report.
+    // Not in the OpenAPI schema: no API returns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub workload: Option<CollectionWorkloadTelemetry>,
 }
 
 // Keep the applied stage in telemetry without changing collection cluster responses.
@@ -264,6 +271,7 @@ mod tests {
                 transfers: None,
                 resharding: Some(vec![info]),
                 shard_clean_tasks: None,
+                workload: None,
             };
 
             let mut expected = json!({
@@ -576,6 +584,7 @@ mod internal_conversions {
                 transfers,
                 resharding,
                 shard_clean_tasks,
+                workload: None, // Not provided in internal service
             })
         }
     }
@@ -590,6 +599,7 @@ mod internal_conversions {
                 transfers,
                 resharding,
                 shard_clean_tasks,
+                workload: _,
             } = value;
 
             grpc::CollectionTelemetry {

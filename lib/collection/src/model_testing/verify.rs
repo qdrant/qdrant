@@ -184,6 +184,7 @@ pub(super) async fn run_summary(collection: &Collection) -> (usize, usize) {
         level: DetailsLevel::Level4,
         histograms: false,
         per_collection: false,
+        workload: false,
     };
     let telemetry = collection
         .get_telemetry_data(detail, Duration::from_secs(5))
@@ -247,6 +248,7 @@ pub(super) async fn optimizer_ran(collection: &Collection) -> bool {
         level: DetailsLevel::Level3,
         histograms: false,
         per_collection: false,
+        workload: false,
     };
     let telemetry = collection
         .get_telemetry_data(detail, Duration::from_secs(5))

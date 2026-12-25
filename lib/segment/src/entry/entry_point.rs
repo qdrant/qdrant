@@ -22,7 +22,7 @@ use crate::entry::snapshot_entry::SnapshotEntry;
 use crate::index::field_index::full_text_index::Bm25Params;
 use crate::index::field_index::{CardinalityEstimation, FieldIndex};
 use crate::json_path::JsonPath;
-use crate::telemetry::SegmentTelemetry;
+use crate::telemetry::{SegmentTelemetry, VectorIndexSearchesTelemetry};
 use crate::types::{
     ExtendedPointId, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
     PointAtOffset, PointIdType, ScoredPoint, SearchParams, SegmentConfig, SegmentInfo, SegmentType,
@@ -321,6 +321,11 @@ pub trait ReadSegmentEntry {
 
     // Get collected telemetry data of segment
     fn get_telemetry_data(&self, detail: TelemetryDetail) -> OperationResult<SegmentTelemetry>;
+
+    /// Search counters of each vector index, a cheap subset of [`Self::get_telemetry_data`].
+    ///
+    /// Only reads counters: doesn't touch payload indices, which may be lazily built.
+    fn vector_index_searches(&self, detail: TelemetryDetail) -> Vec<VectorIndexSearchesTelemetry>;
 
     fn fill_query_context(&self, query_context: &mut QueryContext) -> OperationResult<()>;
 

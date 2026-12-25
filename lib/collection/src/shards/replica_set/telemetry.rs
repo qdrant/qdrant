@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use common::types::TelemetryDetail;
 use segment::types::SizeStats;
+use shard::segment_holder::locked::LockedSegmentHolder;
 
-use crate::operations::types::{CollectionResult, OptimizersStatus};
+use crate::operations::types::{CollectionError, CollectionResult, OptimizersStatus};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::telemetry::{PartialSnapshotTelemetry, ReplicaSetTelemetry};
 
@@ -57,6 +58,22 @@ impl ShardReplicaSet {
         };
 
         Some(local.get_optimization_status(timeout).await)
+    }
+
+    /// Segments of the local shard, `None` if there is no local shard.
+    ///
+    /// Never waits: fails if the local shard is being replaced, or if it didn't load.
+    pub(crate) fn try_local_segments(&self) -> CollectionResult<Option<LockedSegmentHolder>> {
+        let Ok(local) = self.local.try_read() else {
+            return Err(CollectionError::service_error("local shard is locked"));
+        };
+        let Some(shard) = local.as_ref() else {
+            return Ok(None);
+        };
+        match shard.local_shard() {
+            Some(local_shard) => Ok(Some(local_shard.segments.clone())),
+            None => Err(CollectionError::service_error("local shard is not loaded")),
+        }
     }
 
     pub(crate) async fn get_size_stats(&self, timeout: Duration) -> CollectionResult<SizeStats> {

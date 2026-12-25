@@ -1,10 +1,12 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::types::{DetailsLevel, TelemetryDetail};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::collection::Collection;
 use crate::operations::types::CollectionResult;
 use crate::telemetry::{CollectionConfigTelemetry, CollectionTelemetry};
+use crate::workload_telemetry::CollectionWorkloadTelemetry;
 
 impl Collection {
     pub async fn get_telemetry_data(
@@ -45,6 +47,36 @@ impl Collection {
             transfers,
             resharding,
             shard_clean_tasks: (!shard_clean_tasks.is_empty()).then_some(shard_clean_tasks),
+            workload: None,
         })
+    }
+
+    /// Summarize the data this node holds for the collection, and the searches it ran.
+    ///
+    /// Returns `None` if the collection has no shards on this node. Fails rather than return a
+    /// partial summary if a shard is unavailable, or if a lock can't be taken before `deadline`.
+    pub async fn get_workload_telemetry(
+        &self,
+        deadline: Instant,
+    ) -> CollectionResult<Option<CollectionWorkloadTelemetry>> {
+        // Only keep the shard holder locked to clone the handles. Waiting for segments with it
+        // locked could stall requests behind a pending writer.
+        let shards = self
+            .shards_holder
+            .read()
+            .await
+            .all_shards()
+            .filter_map(|shard| shard.try_local_segments().transpose())
+            .collect::<CollectionResult<Vec<_>>>()?;
+
+        if shards.is_empty() {
+            return Ok(None);
+        }
+
+        // Blocking because it takes sync locks
+        let handle = tokio::task::spawn_blocking(move || {
+            CollectionWorkloadTelemetry::collect(&shards, deadline)
+        });
+        Ok(Some(AbortOnDropHandle::new(handle).await??))
     }
 }

@@ -35,6 +35,9 @@ pub struct TelemetryDetail {
     pub level: DetailsLevel,
     pub histograms: bool,
     pub per_collection: bool,
+    /// Add a compact workload summary to each collection. Only the anonymous usage report asks for
+    /// it, so the telemetry and metrics APIs neither expose it nor pay for it.
+    pub workload: bool,
 }
 
 impl TelemetryDetail {
@@ -43,6 +46,7 @@ impl TelemetryDetail {
             level,
             histograms,
             per_collection: false,
+            workload: false,
         }
     }
 }
@@ -82,6 +86,7 @@ impl Default for TelemetryDetail {
             level: DetailsLevel::Level0,
             histograms: false,
             per_collection: false,
+            workload: false,
         }
     }
 }
