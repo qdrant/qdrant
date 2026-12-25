@@ -223,7 +223,17 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             assert!(index.config().record_count > POINTS, "no copies");
             assert!(index.config().cell_count > index.config().leaf_count);
         }
-        other => panic!("expected a ladder index, got {other:?}"),
+        other @ (VectorIndexEnum::Plain(_)
+        | VectorIndexEnum::Hnsw(_)
+        | VectorIndexEnum::SparseRam(_)
+        | VectorIndexEnum::SparseCompressedImmutableRamF32(_)
+        | VectorIndexEnum::SparseCompressedImmutableRamF16(_)
+        | VectorIndexEnum::SparseCompressedImmutableRamU8(_)
+        | VectorIndexEnum::SparseCompressedMmapF32(_)
+        | VectorIndexEnum::SparseCompressedMmapF16(_)
+        | VectorIndexEnum::SparseCompressedMmapU8(_)) => {
+            panic!("expected a ladder index, got {other:?}")
+        }
     }
 
     // Close to the exact search, which goes through the plain scan

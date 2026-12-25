@@ -110,6 +110,8 @@ fn cover(layout: &Layout, level: usize, run: Range<usize>, lists: &mut Vec<Range
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
 
     /// 5,000 blocks, with lists of a size per block that falls with the level.
@@ -142,15 +144,16 @@ mod tests {
         for bytes_of_block in [10, 2_000, 20_000] {
             let layout = layout(bytes_of_block);
             for runs in [
-                vec![0..0],
-                vec![0..1],
-                vec![4_999..5_000],
-                vec![0..5_000],
-                vec![3..4_097],
-                vec![15..17, 40..300, 301..302, 2_000..4_999],
+                &[(0, 0)][..],
+                &[(0, 1)],
+                &[(4_999, 5_000)],
+                &[(0, 5_000)],
+                &[(3, 4_097)],
+                &[(15, 17), (40, 300), (301, 302), (2_000, 4_999)],
             ] {
+                let runs = runs.iter().map(|&(start, end)| start..end);
                 let reads = plan(&layout, runs.clone());
-                let expected: Vec<usize> = runs.into_iter().flatten().collect();
+                let expected: Vec<usize> = runs.flatten().collect();
                 assert_eq!(blocks_of(&layout, &reads), expected);
                 let ends = |read: &ListsRead| layout.bytes_of(read.lists());
                 assert!(
@@ -165,9 +168,9 @@ mod tests {
     #[test]
     fn long_runs_take_long_lists() {
         // A request costs more than all short lists together
-        assert_eq!(plan(&layout(1), [1..4_999]).len(), 1);
+        assert_eq!(plan(&layout(1), iter::once(1..4_999)).len(), 1);
         let layout = layout(2_000);
-        let long = plan(&layout, [1..4_999]);
+        let long = plan(&layout, iter::once(1..4_999));
         assert!((3..8).contains(&long.len()), "{long:?}");
         let bytes: u64 = long.iter().map(|read| size(&layout, read.lists())).sum();
         assert!(bytes < 5_000 * 2_000 / 3, "{bytes}");

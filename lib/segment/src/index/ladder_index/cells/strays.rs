@@ -57,7 +57,7 @@ mod tests {
         const DIM: usize = 48;
         let mut rng = Rng::new(9);
         let mut leaf = vec![0f32; 120 * DIM];
-        for (row, vector) in leaf.chunks_exact_mut(DIM).enumerate() {
+        for (row, vector) in leaf.as_chunks_mut::<DIM>().0.iter_mut().enumerate() {
             let far = row % 50 == 7;
             for (i, x) in vector.iter_mut().enumerate() {
                 let center = f32::from(u8::from((i % 2 == 0) != far));

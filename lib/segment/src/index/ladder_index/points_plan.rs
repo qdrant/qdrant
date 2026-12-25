@@ -501,7 +501,7 @@ mod tests {
         let points = [3, 4, 7, 20, 23, 40];
         assert_eq!(spans(&points, 0), [0..2, 2..3, 3..4, 4..5, 5..6]);
         assert_eq!(spans(&points, 2), [0..3, 3..5, 5..6]);
-        assert_eq!(spans(&points, 16), [0..6]);
+        assert_eq!(spans(&points, 16), std::array::from_ref(&(0..6)));
         assert!(spans(&[], 16).is_empty());
         assert_eq!(offsets(&points), 3..41);
         assert_eq!(offsets(&points[5..]), 40..41);
