@@ -230,8 +230,11 @@ where
                     .put_value(point_id, &point_payload, HwMetric::PayloadIoWrite)?;
             }
             None => {
+                // Merge rather than store as is: a null removes its key.
+                let mut dest_payload = Payload::default();
+                dest_payload.merge(payload);
                 self.storage
-                    .put_value(point_id, payload, HwMetric::PayloadIoWrite)?;
+                    .put_value(point_id, &dest_payload, HwMetric::PayloadIoWrite)?;
             }
         }
         Ok(())
