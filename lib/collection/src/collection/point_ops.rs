@@ -448,6 +448,26 @@ impl Collection {
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        self.retrieve_with_payload_from_index(
+            request,
+            read_consistency,
+            routing_token,
+            shard_selection,
+            timeout,
+            false,
+        )
+        .await
+    }
+
+    pub async fn retrieve_with_payload_from_index(
+        &self,
+        request: PointRequestInternal,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        shard_selection: &ShardSelectorInternal,
+        timeout: Option<Duration>,
+        payload_from_index: bool,
+    ) -> CollectionResult<Vec<RecordInternal>> {
         if request.ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -455,7 +475,8 @@ impl Collection {
             .with_payload
             .as_ref()
             .unwrap_or(&WithPayloadInterface::Bool(false));
-        let with_payload = WithPayload::from(with_payload_interface);
+        let mut with_payload = WithPayload::from(with_payload_interface);
+        with_payload.from_index = payload_from_index;
         let ids_len = request.ids.len();
         let request = Arc::new(request);
 

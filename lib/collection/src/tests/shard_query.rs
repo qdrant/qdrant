@@ -77,6 +77,7 @@ async fn test_shard_query_rrf_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -118,6 +119,7 @@ async fn test_shard_query_rrf_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -170,6 +172,7 @@ async fn test_shard_query_rrf_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -219,6 +222,7 @@ async fn test_shard_query_rrf_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -305,6 +309,7 @@ async fn test_shard_query_vector_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -334,6 +339,7 @@ async fn test_shard_query_vector_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -366,6 +372,7 @@ async fn test_shard_query_vector_rescoring() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -441,6 +448,7 @@ async fn test_shard_query_payload_vector() {
         with_vector: WithVector::Bool(true), // requesting vector
         with_payload: WithPayloadInterface::Bool(true), // requesting payload,
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let ctx = AmbientContext::new();
@@ -560,6 +568,7 @@ async fn test_repeated_points_all_get_payload_and_vector() {
         params: None,
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
+        payload_from_index: false,
         with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     let sources = shard

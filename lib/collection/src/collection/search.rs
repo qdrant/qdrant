@@ -123,6 +123,7 @@ impl Collection {
                         without_payload_result,
                         req.with_payload.clone(),
                         req.with_vector.unwrap_or_default(),
+                        false,
                         read_consistency,
                         routing_token,
                         &shard_selection,
@@ -208,6 +209,7 @@ impl Collection {
         search_result: Vec<ScoredPoint>,
         with_payload: Option<WithPayloadInterface>,
         with_vector: WithVector,
+        payload_from_index: bool,
         read_consistency: Option<ReadConsistency>,
         routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
@@ -233,12 +235,13 @@ impl Collection {
             with_vector,
         };
         let retrieved_records = self
-            .retrieve(
+            .retrieve_with_payload_from_index(
                 retrieve_request,
                 read_consistency,
                 routing_token,
                 shard_selection,
                 timeout,
+                payload_from_index,
             )
             .await?;
 

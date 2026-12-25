@@ -41,6 +41,7 @@ pub struct RootPlan {
     pub with_payload: WithPayloadInterface,
     /// Attach the results of each prefetch to the returned points
     pub with_prefetch_scores: WithPrefetchScores,
+    pub payload_from_index: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -158,6 +159,7 @@ impl PlannedQuery {
             with_payload,
             params,
             with_prefetch_scores,
+            payload_from_index,
         } = request;
 
         // Adjust limit so that we have enough results when we cut off the offset at a higher level.
@@ -186,6 +188,7 @@ impl PlannedQuery {
                 score_threshold.map(OrderedFloat::into_inner),
                 with_vector,
                 with_payload,
+                payload_from_index,
                 params,
                 limit,
             )?
@@ -197,6 +200,7 @@ impl PlannedQuery {
                 score_threshold.map(OrderedFloat::into_inner),
                 with_vector,
                 with_payload,
+                payload_from_index,
                 params,
                 limit,
             )?
@@ -222,6 +226,7 @@ impl PlannedQuery {
         score_threshold: Option<f32>,
         with_vector: WithVector,
         with_payload: WithPayloadInterface,
+        payload_from_index: bool,
         params: Option<SearchParams>,
         limit: usize,
     ) -> OperationResult<RootPlan> {
@@ -254,9 +259,16 @@ impl PlannedQuery {
             | Some(ScoringQuery::Mmr(_))
             | Some(ScoringQuery::Text(_)) => false,
         };
-        let requested = (with_vector, with_payload);
-        let nothing = (WithVector::from(false), WithPayloadInterface::from(false));
-        let ((leaf_with_vector, leaf_with_payload), (with_vector, with_payload)) = if leaf_fetches {
+        let requested = (with_vector, with_payload, payload_from_index);
+        let nothing = (
+            WithVector::from(false),
+            WithPayloadInterface::from(false),
+            false,
+        );
+        let (
+            (leaf_with_vector, leaf_with_payload, leaf_payload_from_index),
+            (with_vector, with_payload, payload_from_index),
+        ) = if leaf_fetches {
             (requested, nothing)
         } else {
             (nothing, requested)
@@ -274,6 +286,7 @@ impl PlannedQuery {
             filter,
             leaf_with_vector,
             leaf_with_payload,
+            leaf_payload_from_index,
         )?];
 
         // Root-level query without prefetches means we won't do any extra rescoring
@@ -283,6 +296,7 @@ impl PlannedQuery {
             with_vector,
             with_payload,
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index,
         })
     }
 
@@ -295,6 +309,7 @@ impl PlannedQuery {
         score_threshold: Option<f32>,
         with_vector: WithVector,
         with_payload: WithPayloadInterface,
+        payload_from_index: bool,
         params: Option<SearchParams>,
         limit: usize,
     ) -> OperationResult<RootPlan> {
@@ -370,6 +385,7 @@ impl PlannedQuery {
             with_vector,
             with_payload,
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index,
         })
     }
 
@@ -414,6 +430,7 @@ fn recurse_prefetches(
                 filter,
                 WithVector::from(false),
                 WithPayloadInterface::from(false),
+                false,
             )?
         } else {
             // This has nested prefetches. Recurse into them
@@ -462,6 +479,7 @@ fn leaf_source_from_scoring_query(
     filter: Option<Filter>,
     with_vector: WithVector,
     with_payload: WithPayloadInterface,
+    payload_from_index: bool,
 ) -> OperationResult<Source> {
     let source = match query {
         Some(ScoringQuery::Vector(query_enum)) => {
@@ -493,6 +511,7 @@ fn leaf_source_from_scoring_query(
                 with_vector,
                 with_payload,
                 limit,
+                payload_from_index,
             };
 
             let idx = scrolls.len();
@@ -512,6 +531,7 @@ fn leaf_source_from_scoring_query(
                 with_vector,
                 with_payload,
                 limit,
+                payload_from_index,
             };
 
             let idx = scrolls.len();
@@ -569,6 +589,7 @@ fn leaf_source_from_scoring_query(
                 with_vector,
                 with_payload,
                 limit,
+                payload_from_index,
             };
 
             let idx = scrolls.len();

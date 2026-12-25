@@ -935,6 +935,7 @@ impl PointsInternal for PointsInternalService {
         let GetPointsInternal {
             get_points,
             shard_id,
+            payload_from_index,
         } = request.into_inner();
 
         let mut get_points =
@@ -946,7 +947,7 @@ impl PointsInternal for PointsInternalService {
             get_points.collection_name.clone(),
         );
 
-        get(
+        get_with_payload_from_index(
             UncheckedTocProvider::new_unchecked(&self.toc),
             get_points,
             shard_id,
@@ -954,6 +955,7 @@ impl PointsInternal for PointsInternalService {
             // Internal node-to-node call: routing is resolved by the coordinator.
             None,
             hw_data,
+            payload_from_index.unwrap_or(false),
         )
         .await
     }

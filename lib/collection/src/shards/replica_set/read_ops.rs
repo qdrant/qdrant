@@ -146,13 +146,13 @@ impl ShardReplicaSet {
         timeout: Option<Duration>,
         local_only: bool,
     ) -> CollectionResult<Vec<RecordInternal>> {
-        let with_payload = Arc::new(with_payload.clone());
+        let with_payload_arc = Arc::new(with_payload.clone());
         let with_vector = Arc::new(with_vector.clone());
 
-        self.execute_and_resolve_read_operation(
+        self.execute_and_resolve_read_operation_with(
             |shard| {
                 let request = request.clone();
-                let with_payload = with_payload.clone();
+                let with_payload = with_payload_arc.clone();
                 let with_vector = with_vector.clone();
                 let search_runtime = self.search_runtime.clone();
 
@@ -173,6 +173,9 @@ impl ShardReplicaSet {
             read_consistency,
             routing_token,
             local_only,
+            |responses, condition| {
+                crate::shards::resolve::resolve_records(responses, condition, with_payload)
+            },
         )
         .await
     }
@@ -216,7 +219,7 @@ impl ShardReplicaSet {
         local_only: bool,
         timeout: Option<Duration>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
-        self.execute_and_resolve_read_operation(
+        self.execute_and_resolve_read_operation_with(
             |shard| {
                 let requests = Arc::clone(&requests);
                 let search_runtime = self.search_runtime.clone();
@@ -225,6 +228,9 @@ impl ShardReplicaSet {
             read_consistency,
             routing_token,
             local_only,
+            |responses, condition| {
+                crate::shards::resolve::resolve_query_batches(responses, condition, &requests)
+            },
         )
         .await
     }

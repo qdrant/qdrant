@@ -197,6 +197,17 @@ impl PayloadIndexRead for PlainPayloadIndex {
         None::<FacetIndexEnum<'_>>
     }
 
+    fn read_facet_values(
+        &self,
+        _key: &JsonPath,
+        _points: &[PointOffsetType],
+        _is_stopped: &AtomicBool,
+    ) -> OperationResult<
+        Option<AHashMap<PointOffsetType, Vec<crate::data_types::facets::FacetValue>>>,
+    > {
+        Ok(None)
+    }
+
     fn fill_text_statistics(
         &self,
         _field: PayloadKeyTypeRef,

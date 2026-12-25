@@ -161,6 +161,70 @@ where
             .and_then(|index| index.iter().find_map(|index| index.as_facet_index()))
     }
 
+    fn read_facet_values(
+        &self,
+        key: &JsonPath,
+        points: &[PointOffsetType],
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<
+        Option<AHashMap<PointOffsetType, Vec<crate::data_types::facets::FacetValue>>>,
+    > {
+        let Some(indexes) = self.field_indexes.get(key) else {
+            return Ok(None);
+        };
+        let mut supported_indexes = Vec::new();
+        let mut unsupported_indexes = Vec::new();
+        for index in indexes {
+            let Some(facet_index) = index.as_facet_index() else {
+                continue;
+            };
+            if facet_index.supports_group_keys() {
+                supported_indexes.push(facet_index);
+            } else {
+                unsupported_indexes.push(facet_index);
+            }
+        }
+        if supported_indexes.is_empty() {
+            return Ok(None);
+        }
+
+        let mut values_by_point: AHashMap<
+            PointOffsetType,
+            Vec<crate::data_types::facets::FacetValue>,
+        > = AHashMap::with_capacity(points.len());
+        for facet_index in supported_indexes {
+            facet_index.for_points_values(
+                points.iter().copied().stop_if(is_stopped),
+                |point_id, values| {
+                    let entry = values_by_point.entry(point_id).or_default();
+                    for value in values {
+                        entry.push(value.to_owned());
+                    }
+                },
+            )?;
+        }
+        for facet_index in unsupported_indexes {
+            facet_index.for_points_values(
+                points.iter().copied().stop_if(is_stopped),
+                |point_id, values| {
+                    if values.next().is_some() {
+                        values_by_point.remove(&point_id);
+                    }
+                },
+            )?;
+        }
+        // Points with an explicit `null` in a mixed array (e.g. `["alpha", null]`) must fall
+        // back to storage so grouping skips them just like unindexed collections.
+        for index in indexes {
+            for point_id in points.iter().copied().stop_if(is_stopped) {
+                if values_by_point.contains_key(&point_id) && index.values_is_null(point_id)? {
+                    values_by_point.remove(&point_id);
+                }
+            }
+        }
+        Ok(Some(values_by_point))
+    }
+
     fn formula_scorer<'q>(
         &'q self,
         parsed_formula: &'q ParsedFormula,

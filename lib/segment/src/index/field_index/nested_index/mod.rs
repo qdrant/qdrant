@@ -582,6 +582,15 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         Ok(!self.has_values(elements)?)
     }
 
+    fn values_is_null(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        for element in self.element_map.point_elements(point_id) {
+            if self.inner.values_is_null(element)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn value_retriever<'a, 'q>(
         &'a self,
         queried_points: &AHashSet<PointOffsetType>,
