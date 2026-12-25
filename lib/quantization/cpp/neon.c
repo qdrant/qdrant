@@ -433,8 +433,7 @@ EXPORT float impl_score_l1_neon(
     const uint8_t* q_ptr = (const uint8_t*)query_ptr;
 
     uint32_t m = dim - (dim % 16);
-    uint16x8_t sum16_low = vdupq_n_u16(0);
-    uint16x8_t sum16_high = vdupq_n_u16(0);
+    uint32x4_t sum32 = vdupq_n_u32(0);
 
     // the vector sizes are assumed to be multiples of 16, no remaining part here
     for (uint32_t i = 0; i < m; i += 16) {
@@ -442,24 +441,11 @@ EXPORT float impl_score_l1_neon(
         uint8x16_t vec2 = vld1q_u8(q_ptr);
 
         uint8x16_t abs_diff = vabdq_u8(vec1, vec2);
-        uint16x8_t abs_diff16_low = vmovl_u8(vget_low_u8(abs_diff));
-        uint16x8_t abs_diff16_high = vmovl_u8(vget_high_u8(abs_diff));
-
-        sum16_low = vaddq_u16(sum16_low, abs_diff16_low);
-        sum16_high = vaddq_u16(sum16_high, abs_diff16_high);
+        sum32 = vpadalq_u16(sum32, vpaddlq_u8(abs_diff));
 
         v_ptr += 16;
         q_ptr += 16;
     }
 
-    // Horizontal sum of 16-bit integers
-    uint32x4_t sum32_low = vpaddlq_u16(sum16_low);
-    uint32x4_t sum32_high = vpaddlq_u16(sum16_high);
-    uint32x4_t sum32 = vaddq_u32(sum32_low, sum32_high);
-
-    uint32x2_t sum64_low = vadd_u32(vget_low_u32(sum32), vget_high_u32(sum32));
-    uint32x2_t sum64_high = vpadd_u32(sum64_low, sum64_low);
-    uint32_t sum = vget_lane_u32(sum64_high, 0);
-
-    return (float) sum;
+    return (float) vaddvq_u32(sum32);
 }

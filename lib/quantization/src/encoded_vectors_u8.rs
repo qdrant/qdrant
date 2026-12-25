@@ -1281,3 +1281,55 @@ mod vnni_tests {
         check(impl_score_dot_avx_vnni);
     }
 }
+
+#[cfg(test)]
+mod l1_simd_tests {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+
+    const DIMS: &[usize] = &[16, 48, 512, 528, 1536, 4096, 8256, 8288, 16384, 32768];
+
+    #[allow(dead_code)]
+    fn check_l1_kernel(kernel: unsafe extern "C" fn(*const u8, *const u8, u32) -> f32) {
+        let mut rng = StdRng::seed_from_u64(42);
+        for &dim in DIMS {
+            let zeros = vec![0u8; dim];
+            let max_codes = vec![127u8; dim];
+            let want = impl_score_l1(zeros.as_ptr(), max_codes.as_ptr(), dim) as f32;
+            let got = unsafe { kernel(zeros.as_ptr(), max_codes.as_ptr(), dim as u32) };
+            assert_eq!(got, want, "dim={dim}, max diff 0 vs 127");
+
+            let q: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let v: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let want = impl_score_l1(q.as_ptr(), v.as_ptr(), dim) as f32;
+            let got = unsafe { kernel(q.as_ptr(), v.as_ptr(), dim as u32) };
+            assert_eq!(got, want, "dim={dim}, random");
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn test_neon_l1_large_vectors_no_overflow() {
+        check_l1_kernel(impl_score_l1_neon);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_sse_l1_large_vectors_no_overflow() {
+        if !is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        check_l1_kernel(impl_score_l1_sse);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_avx_l1_large_vectors_no_overflow() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        check_l1_kernel(impl_score_l1_avx);
+    }
+}
