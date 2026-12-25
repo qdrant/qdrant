@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::AtomicUsize;
 
+use common::flags::FeatureFlags;
 use common::tar_unpack::tar_unpack_file;
 use common::{ambient, tar_ext};
 use rand::RngExt;
@@ -14,11 +15,12 @@ use segment::payload_json;
 use segment::pending_changes::{
     PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
 };
+use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::segment_constructor::{get_vector_storage_path, load_segment, normalize_segment_dir};
 use segment::types::{
-    Distance, Indexes, PayloadContainer, SnapshotFormat, VectorDataConfig, VectorStorageDatatype,
-    VectorStorageType,
+    Distance, HnswGlobalConfig, Indexes, PayloadContainer, SnapshotFormat, VectorDataConfig,
+    VectorStorageDatatype, VectorStorageType,
 };
 use serde_json::Value;
 use tempfile::Builder;
@@ -1122,7 +1124,7 @@ fn points_after_deduplication(
         .collect()
 }
 
-/// Copies of the same version must stay together in the largest segment.
+/// Copies of the same version must stay together in the largest of equally new segments.
 ///
 /// See: <https://github.com/qdrant/qdrant/issues/12386>
 #[test]
@@ -1147,6 +1149,56 @@ fn test_points_deduplication_prefers_largest_segment() {
             [vec![], all_points.clone(), vec![]],
             "load order {load_order:?}",
         );
+    }
+}
+
+/// Copies of the same version must stay in the segment rebuilt from another one, not in its source.
+///
+/// Both have the same number of points after the rebuild. Points deleted from the rebuilt segment
+/// later make it smaller than its source.
+#[test]
+fn test_points_deduplication_prefers_rebuilt_segment() {
+    let _scope = ambient::test_guard();
+
+    for deleted_after_rebuild in [0, 1] {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
+
+        // Mostly deleted segment, as picked up by the vacuum optimizer
+        let mut source = empty_segment(dir.path());
+        for id in 0..10 {
+            source
+                .upsert_point(1, id.into(), only_default_vector(&[1.0; 4]))
+                .unwrap();
+        }
+        for id in 0..7 {
+            source.delete_point(2, id.into()).unwrap();
+        }
+
+        let mut builder = SegmentBuilder::new(
+            temp_dir.path(),
+            &source.segment_config,
+            &HnswGlobalConfig::default(),
+            FeatureFlags::default(),
+        )
+        .unwrap();
+        builder.update(&[&source], &AtomicBool::new(false)).unwrap();
+        let mut rebuilt = builder.build_for_test(dir.path());
+        for id in 7..7 + deleted_after_rebuild {
+            rebuilt.delete_point(3, id.into()).unwrap();
+        }
+        let rebuilt_points: Vec<PointIdType> = rebuilt.iter_points().collect();
+        assert_eq!(rebuilt_points.len() as u64, 3 - deleted_after_rebuild);
+
+        let segments = [LockedSegment::from(source), LockedSegment::from(rebuilt)];
+        for load_order in [[0, 1], [1, 0]] {
+            let points = points_after_deduplication(&segments, &load_order);
+            assert_eq!(points[1], rebuilt_points, "load order {load_order:?}");
+            assert!(
+                points[0].iter().all(|id| !rebuilt_points.contains(id)),
+                "load order {load_order:?}",
+            );
+        }
     }
 }
 

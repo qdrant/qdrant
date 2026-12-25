@@ -1604,8 +1604,8 @@ impl SegmentHolder {
     ///
     /// Checks all segments and removes duplicated and outdated points.
     /// If two points have the same id, the point with the highest version is kept.
-    /// If two points have the same id and version, the copy in the segment with the most points is
-    /// kept.
+    /// If two points have the same id and version, the copy in the most recently built segment is
+    /// kept, or in the one with the most points if that doesn't tell them apart.
     pub fn deduplicate_points_tasks(&self) -> Vec<impl Fn() -> OperationResult<usize> + 'static> {
         let points_to_remove = self.find_duplicated_points();
 
@@ -1666,14 +1666,23 @@ impl SegmentHolder {
             .map(|(segment_id, segment)| (*segment_id, segment.read()))
             .collect::<BTreeMap<_, _>>();
 
-        // Prefer to keep copies in larger segments. Spreading them over many segments leaves each
-        // HNSW graph with mostly deleted points, which hurts search recall.
+        // Copies of the same version are usually left by an interrupted optimization: one is in a
+        // source segment, the other in the segment built from it. Prefer the newest segment, so the
+        // result of the optimization is kept. An optimized segment has the highest version of its
+        // sources as initial version, plain appendable segments have none and come last.
+        // Size can't tell them apart: rebuilding a single segment keeps its point count, and later
+        // deletes make the new segment smaller than its source.
+        //
+        // If segments are equally new, prefer the larger one. Spreading copies over many segments
+        // leaves each HNSW graph with mostly deleted points, which hurts search recall.
+        //
         // Segment IDs depend on the order in which segments finished loading, so break ties by
         // UUID to keep the same copies on each load.
         let ranked_segments = locked_segments
             .iter()
             .sorted_by_key(|(_, segment)| {
                 (
+                    Reverse(segment.initial_version),
                     Reverse(segment.available_point_count()),
                     segment.segment_uuid(),
                 )
