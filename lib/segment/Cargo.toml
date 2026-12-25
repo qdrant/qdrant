@@ -42,6 +42,7 @@ io_bridge_object_store = { path = "../common/io_bridge_object_store" }
 bytes = { workspace = true }
 tokio = { workspace = true }
 tap = { workspace = true }
+regex = "1.13.2"
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
 pprof = { workspace = true }

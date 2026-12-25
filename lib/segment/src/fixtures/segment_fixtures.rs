@@ -50,19 +50,22 @@ pub fn random_segment(path: &Path, num_points: usize) -> Segment {
     segment
 }
 
-/// Immutable segment of `points`, each an id and a payload. Point `i` gets the vector `[1, i]`.
-pub fn build_immutable_segment(
+/// Immutable segment of `points`, each an id, a vector of `dim` elements and a payload.
+/// Temporary files go to `segments_path`: the build ends with a rename.
+pub fn build_immutable_segment<'a>(
     segments_path: &Path,
     index: Indexes,
-    points: impl IntoIterator<Item = (PointIdType, serde_json::Value)>,
+    dim: usize,
+    distance: Distance,
+    points: impl IntoIterator<Item = (PointIdType, &'a [f32], serde_json::Value)>,
     schemas: impl IntoIterator<Item = (&'static str, PayloadSchemaParams)>,
 ) -> Segment {
     let segment_config = |storage_type, index| SegmentConfig {
         vector_data: HashMap::from([(
             DEFAULT_VECTOR_NAME.to_owned(),
             VectorDataConfig {
-                size: 2,
-                distance: Distance::Dot,
+                size: dim,
+                distance,
                 storage_type,
                 index,
                 quantization_config: None,
@@ -75,7 +78,10 @@ pub fn build_immutable_segment(
         id_tracker_memory: None,
     };
 
-    let source_dir = Builder::new().prefix("source").tempdir().unwrap();
+    let source_dir = Builder::new()
+        .prefix("source")
+        .tempdir_in(segments_path)
+        .unwrap();
     let (mut source, _) = build_segment(
         source_dir.path(),
         &segment_config(VectorStorageType::default(), Indexes::Plain {}),
@@ -83,16 +89,18 @@ pub fn build_immutable_segment(
         true,
     )
     .unwrap();
-    for (i, (point_id, payload)) in points.into_iter().enumerate() {
+    for (i, (point_id, vector, payload)) in points.into_iter().enumerate() {
         let op_num = i as u64 + 1;
-        let vector = [1.0, i as f32];
-        let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vector.as_slice().into());
+        let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vector.into());
         source.upsert_point(op_num, point_id, vectors).unwrap();
         let payload = serde_json::from_value(payload).unwrap();
         source.set_full_payload(op_num, point_id, &payload).unwrap();
     }
 
-    let temp_dir = Builder::new().prefix("builder").tempdir().unwrap();
+    let temp_dir = Builder::new()
+        .prefix("builder")
+        .tempdir_in(segments_path)
+        .unwrap();
     let mut builder = SegmentBuilder::new(
         temp_dir.path(),
         &segment_config(VectorStorageType::Mmap, index),
