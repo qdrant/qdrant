@@ -77,6 +77,10 @@ async fn test_shard_cleanup_does_not_wait_for_deferred_points() {
         .unwrap_or(0);
     assert!(deferred > 0, "setup must leave deferred points behind");
 
+    // Writing points outside a shard's hash ring marked it, a marked shard is only cleaned once
+    // this peer caught up with consensus
+    collection.enable_marker_cleanup();
+
     for shard_id in [0, 1] {
         let status = tokio::time::timeout(
             Duration::from_secs(30),

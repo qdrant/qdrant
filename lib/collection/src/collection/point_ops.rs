@@ -14,6 +14,7 @@ use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
 
 use super::Collection;
+use super::scale_down_cleaner::RoutedBy;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::routing::RoutingToken;
@@ -132,20 +133,24 @@ impl Collection {
         check_quota(&operation.operation)?;
 
         let shards_holder = self.shards_holder.clone();
-        let shard = self
-            .shards_holder
-            .clone()
-            .read_owned()
-            .await
-            .get_shard(shard_selection)
-            .cloned();
+        let (shard, stray_point_check) = {
+            let shard_holder = self.shards_holder.read().await;
+            let shard = shard_holder.get_shard(shard_selection).cloned();
+            let stray_point_check = self.stray_point_check(
+                &shard_holder,
+                shard_selection,
+                &operation.operation,
+                RoutedBy::OtherPeer,
+            );
+            (shard, stray_point_check)
+        };
 
         let result = self.update_runtime.spawn(async move {
             let Some(shard) = shard else {
                 return Ok(None);
             };
 
-            match ordering {
+            let result = match ordering {
                 WriteOrdering::Weak => shard.update_local(operation, wait, timeout, false).await,
                 WriteOrdering::Medium | WriteOrdering::Strong => {
                     if let Some(clock_tag) = operation.clock_tag {
@@ -166,7 +171,14 @@ impl Collection {
                         .await
                         .map(Some)
                 }
+            };
+
+            // Also after a failure, the local shard may have applied it
+            if let Some(check) = stray_point_check {
+                check.spawn();
             }
+
+            result
         }.in_current_ambient())
         .await??;
 
@@ -203,12 +215,25 @@ impl Collection {
             let operations = shard_holder.split_by_shard(operation, &shard_keys_selection)?;
 
             for (shard, operation) in operations {
+                let stray_point_check = self.stray_point_check(
+                    &shard_holder,
+                    shard.shard_id,
+                    &operation,
+                    RoutedBy::ThisPeer,
+                );
                 let operation = shard_holder.split_by_mode(shard.shard_id, operation);
 
                 let shard = shard.clone();
 
                 updates.push(async move {
-                    update_by_mode(&shard, operation, wait, timeout, ordering).await
+                    let result = update_by_mode(&shard, operation, wait, timeout, ordering).await;
+
+                    // Also after a failure, the local shard may have applied it
+                    if let Some(check) = stray_point_check {
+                        check.spawn();
+                    }
+
+                    result
                 });
             }
         }
