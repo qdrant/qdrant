@@ -409,25 +409,85 @@ pub fn will_need(region: &[u8]) {
 /// the file is already cached.
 ///
 /// `None` means unknown/not supported/first call.
+///
+/// Inside [`with_single_fault_check`], only the first call checks; the rest
+/// repeat its answer.
 pub fn thread_faulted() -> Option<bool> {
     cfg_select! {
-        target_os = "linux" => {
-            use std::cell::Cell;
-
-            use nix::libc;
-            use nix::sys::resource::{UsageWho, getrusage};
-
-            thread_local! {
-                static FAULTS: Cell<Option<libc::c_long>> = const { Cell::new(None) };
+        target_os = "linux" => match FAULT_CHECK_SCOPE.get() {
+            FaultCheckScope::Unscoped => thread_faulted_impl(),
+            FaultCheckScope::Pending => {
+                let faulted = thread_faulted_impl();
+                FAULT_CHECK_SCOPE.set(FaultCheckScope::Checked(faulted));
+                faulted
             }
-            let usage = getrusage(UsageWho::RUSAGE_THREAD).ok()?; // `None` on error
-            // Minor faults count: reading a page brought in by `will_need` is one.
-            let faults = usage.major_page_faults() + usage.minor_page_faults();
-            let previous = FAULTS.replace(Some(faults))?; // `None` on the first call
-            Some(previous != faults)
-        }
+            FaultCheckScope::Checked(faulted) => faulted,
+        },
         _ => None,
     }
+}
+
+/// State of [`with_single_fault_check`] on this thread.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum FaultCheckScope {
+    /// Not inside [`with_single_fault_check`]
+    Unscoped,
+    /// Inside, nothing checked yet
+    Pending,
+    /// Inside, with the answer of the first check
+    Checked(Option<bool>),
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static FAULT_CHECK_SCOPE: std::cell::Cell<FaultCheckScope> =
+        const { std::cell::Cell::new(FaultCheckScope::Unscoped) };
+}
+
+/// Run `f` with [`thread_faulted`] checking at most once.
+///
+/// [`thread_faulted`] answers "faults since the previous call", so a second
+/// call right after the first says "no" and turns the hint off. One batch that
+/// hints several files (e.g. the chunks of a chunked storage) wraps its hints
+/// in this, so every file gets the answer of the first check.
+pub fn with_single_fault_check<R>(f: impl FnOnce() -> R) -> R {
+    cfg_select! {
+        target_os = "linux" => {
+            /// Restores the outer state, also on panic.
+            struct Restore(FaultCheckScope);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    FAULT_CHECK_SCOPE.set(self.0);
+                }
+            }
+
+            let outer = FAULT_CHECK_SCOPE.get();
+            let _restore = Restore(outer);
+            if let FaultCheckScope::Unscoped = outer {
+                FAULT_CHECK_SCOPE.set(FaultCheckScope::Pending);
+            }
+            f()
+        }
+        _ => f(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_faulted_impl() -> Option<bool> {
+    use std::cell::Cell;
+
+    use nix::libc;
+    use nix::sys::resource::{UsageWho, getrusage};
+
+    thread_local! {
+        static FAULTS: Cell<Option<libc::c_long>> = const { Cell::new(None) };
+    }
+    let usage = getrusage(UsageWho::RUSAGE_THREAD).ok()?; // `None` on error
+    // Minor faults count: reading a page brought in by `will_need` is one.
+    let faults = usage.major_page_faults() + usage.minor_page_faults();
+    let previous = FAULTS.replace(Some(faults))?; // `None` on the first call
+    Some(previous != faults)
 }
 
 /// Returns the system page size in bytes, or `None` if it could not be determined.
@@ -454,4 +514,56 @@ fn get_page_size() -> Result<usize, String> {
         return Err(format!("Page size {page_size} is not a power of two"));
     }
     Ok(page_size)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Fault on a fresh anonymous page, so the thread's fault count moves.
+    fn fault() {
+        let mut page = memmap2::MmapMut::map_anon(page_size().unwrap()).unwrap();
+        page[0] = 1;
+        black_box(&page);
+    }
+
+    #[test]
+    fn single_fault_check_repeats_first_answer() {
+        thread_faulted(); // Prime: the first call ever is `None`
+
+        with_single_fault_check(|| {
+            let first = thread_faulted();
+            assert!(first.is_some());
+            // Unscoped, the call after a fault would say "faulted"; scoped, it
+            // repeats the first answer whatever it was
+            fault();
+            assert_eq!(thread_faulted(), first);
+            // Nested scopes share the outer answer
+            with_single_fault_check(|| {
+                fault();
+                assert_eq!(thread_faulted(), first);
+            });
+            fault();
+            assert_eq!(thread_faulted(), first);
+        });
+
+        // After the scope, every call checks again: the fault is seen
+        fault();
+        assert_eq!(thread_faulted(), Some(true));
+        // ...and a fresh scope checks once more too
+        fault();
+        with_single_fault_check(|| assert_eq!(thread_faulted(), Some(true)));
+    }
+
+    #[test]
+    fn single_fault_check_restores_on_panic() {
+        let result = std::panic::catch_unwind(|| {
+            with_single_fault_check(|| {
+                thread_faulted();
+                panic!("inside the scope");
+            })
+        });
+        assert!(result.is_err());
+        assert!(matches!(FAULT_CHECK_SCOPE.get(), FaultCheckScope::Unscoped));
+    }
 }
