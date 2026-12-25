@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use tokio::task::yield_now;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::locally_disabled_peers::Deactivation;
 use super::{RemoteShard, ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
@@ -362,6 +363,38 @@ impl ShardReplicaSet {
             (updatable, remotes.len())
         };
 
+        // Replicas this update skips because an earlier one failed on them, while consensus didn't
+        // confirm their deactivation yet. The update must not be acknowledged before it does.
+        let mut peers_to_deactivate = if wait.needs_callback() {
+            self.peers_with_unconfirmed_deactivation()
+        } else {
+            Vec::new()
+        };
+
+        // If an earlier update already waited in vain for one of them, consensus is unlikely to
+        // confirm it now: this peer is probably cut off from the majority. Fail right away, instead
+        // of applying the update locally and waiting for the whole timeout again. Once consensus
+        // changes the state of that replica, it's no longer locally disabled, and updates go on.
+        let timed_out_peers: Vec<_> = {
+            let locally_disabled_peers = self.locally_disabled_peers.read();
+            peers_to_deactivate
+                .iter()
+                .copied()
+                .filter(|&peer_id| {
+                    locally_disabled_peers.deactivation(peer_id) == Some(Deactivation::TimedOut)
+                })
+                .collect()
+        };
+
+        if !timed_out_peers.is_empty() {
+            return Err(CollectionError::service_error(format!(
+                "Replicas {timed_out_peers:?} of shard {} failed to apply an earlier operation, \
+                 and consensus did not confirm their deactivation. \
+                 This peer may be cut off from the majority of the cluster. Please retry.",
+                self.shard_id,
+            )));
+        }
+
         let local = self.local.read().await;
         let replica_count = usize::from(local.is_some()) + total_remotes;
 
@@ -622,46 +655,9 @@ impl ShardReplicaSet {
                     update_only_existing,
                 );
 
-                // Wait for replica failures to be accepted, otherwise return consistency error
                 if wait.needs_callback() && wait_for_deactivation {
-                    // ToDo: allow timeout configuration in API
-                    let timeout = DEFAULT_SHARD_DEACTIVATION_TIMEOUT;
-
-                    let replica_state = self.replica_state.clone();
-                    let peer_ids: Vec<_> = failures_to_handle
-                        .iter()
-                        .map(|(peer_id, _)| *peer_id)
-                        .collect();
-
-                    let shards_disabled =
-                        AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-                            replica_state.wait_for(
-                                |state| {
-                                    peer_ids.iter().all(|peer_id| {
-                                        // Not found means that peer is dead
-
-                                        // Wait for replica deactivation.
-                                        let is_active = state
-                                            .peers()
-                                            .get(peer_id)
-                                            .map(|state| state.can_be_source_of_truth())
-                                            .unwrap_or(false);
-
-                                        !is_active
-                                    })
-                                },
-                                timeout,
-                            )
-                        }))
-                        .await?;
-
-                    if !shards_disabled {
-                        return Err(CollectionError::service_error(format!(
-                            "Some replica of shard {} failed to apply operation and deactivation \
-                            timed out after {timeout:?}. Consistency of this update is not guaranteed. Please retry. {failure_error}",
-                            self.shard_id,
-                        )));
-                    }
+                    peers_to_deactivate
+                        .extend(failures_to_handle.iter().map(|(peer_id, _)| *peer_id));
                 }
 
                 if let Some((_peer_id, err)) = refusals.into_iter().next() {
@@ -681,6 +677,47 @@ impl ShardReplicaSet {
 
                 let (_peer_id, err) = refusals.into_iter().chain(failures).next().unwrap();
                 return Err(err);
+            }
+        }
+
+        // Wait for replica failures to be accepted, otherwise return consistency error
+        if !peers_to_deactivate.is_empty() {
+            // ToDo: allow timeout configuration in API
+            let timeout = DEFAULT_SHARD_DEACTIVATION_TIMEOUT;
+
+            let replica_state = self.replica_state.clone();
+            let peer_ids = peers_to_deactivate.clone();
+
+            let shards_disabled = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                replica_state.wait_for(
+                    |state| {
+                        peer_ids.iter().all(|peer_id| {
+                            // Not found means that peer is dead
+
+                            // Wait for replica deactivation.
+                            let is_active = state
+                                .peers()
+                                .get(peer_id)
+                                .map(|state| state.can_be_source_of_truth())
+                                .unwrap_or(false);
+
+                            !is_active
+                        })
+                    },
+                    timeout,
+                )
+            }))
+            .await?;
+
+            if !shards_disabled {
+                self.mark_deactivation_timed_out(&peers_to_deactivate);
+
+                return Err(CollectionError::service_error(format!(
+                    "Replicas {peers_to_deactivate:?} of shard {} failed to apply this or an earlier \
+                     operation, and their deactivation timed out after {timeout:?}. \
+                     Consistency of this update is not guaranteed. Please retry. {failure_error}",
+                    self.shard_id,
+                )));
             }
         }
 
@@ -757,6 +794,56 @@ impl ShardReplicaSet {
         };
 
         state.is_updatable() && !self.is_locally_disabled(peer_id)
+    }
+
+    /// Replicas that are locally disabled, but that consensus still counts as a source of truth.
+    ///
+    /// This peer stopped sending them updates after a failure and proposed to deactivate them. As
+    /// long as consensus doesn't confirm that, this peer may be cut off from the majority, which may
+    /// have deactivated the local replica instead. The local replica then recovers from one of
+    /// these replicas once the peers reconnect, and loses the updates that only it applied.
+    ///
+    /// Replicas that are not a source of truth (e.g. `Partial`) are left out: nothing recovers from
+    /// them, and waiting for their deactivation would return right away anyway.
+    ///
+    /// Empty with two peers or less: there is no majority without this peer, so nobody can
+    /// deactivate its replicas. Otherwise it could not take updates while the other peer is down.
+    ///
+    /// The number of known peer addresses stands in for the number of voters here. It also counts
+    /// a peer that is being removed, which only makes this check stricter.
+    fn peers_with_unconfirmed_deactivation(&self) -> Vec<PeerId> {
+        if self.channel_service.id_to_address.read().len() <= 2 {
+            return Vec::new();
+        }
+
+        self.replica_state
+            .read()
+            .peers()
+            .iter()
+            .filter(|(peer_id, state)| {
+                state.can_be_source_of_truth() && self.is_locally_disabled(**peer_id)
+            })
+            .map(|(peer_id, _)| *peer_id)
+            .collect()
+    }
+
+    /// Record that an update timed out waiting for consensus to deactivate these replicas.
+    ///
+    /// Only for the ones that consensus still counts as a source of truth: the others were
+    /// deactivated after all, right after the timeout.
+    fn mark_deactivation_timed_out(&self, peer_ids: &[PeerId]) {
+        let state = self.replica_state.read();
+        let mut locally_disabled_peers = self.locally_disabled_peers.write();
+
+        for &peer_id in peer_ids {
+            let is_unconfirmed = state
+                .get_peer_state(peer_id)
+                .is_some_and(|state| state.can_be_source_of_truth());
+
+            if is_unconfirmed {
+                locally_disabled_peers.mark_deactivation_timed_out(peer_id);
+            }
+        }
     }
 
     fn peer_is_resharding(&self, peer_id: PeerId) -> bool {

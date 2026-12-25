@@ -13,7 +13,33 @@ pub struct Registry {
     /// along with the consensus proposal and prevents accidentally killing replicas if the current
     /// peer is slow to catch up with consensus.
     /// See: <https://github.com/qdrant/qdrant/pull/5343>
-    locally_disabled_peers: HashMap<PeerId, (Backoff, Option<ReplicaState>)>,
+    locally_disabled_peers: HashMap<PeerId, DisabledPeer>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DisabledPeer {
+    backoff: Backoff,
+    from_state: Option<ReplicaState>,
+    deactivation: Deactivation,
+}
+
+impl DisabledPeer {
+    fn new(from_state: Option<ReplicaState>) -> Self {
+        Self {
+            backoff: Backoff::default(),
+            from_state,
+            deactivation: Deactivation::Pending,
+        }
+    }
+}
+
+/// Whether an update already waited in vain for consensus to deactivate a disabled peer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Deactivation {
+    /// Proposed to consensus, no update waited for it in vain yet.
+    Pending,
+    /// An update waited for consensus to confirm it, and timed out.
+    TimedOut,
 }
 
 impl Registry {
@@ -28,7 +54,25 @@ impl Registry {
     }
 
     pub fn disable_peer(&mut self, peer_id: PeerId) {
-        self.locally_disabled_peers.entry(peer_id).or_default();
+        self.locally_disabled_peers
+            .entry(peer_id)
+            .or_insert_with(|| DisabledPeer::new(None));
+    }
+
+    /// The deactivation state of a disabled peer, or `None` if the peer is not disabled.
+    pub fn deactivation(&self, peer_id: PeerId) -> Option<Deactivation> {
+        self.locally_disabled_peers
+            .get(&peer_id)
+            .map(|peer| peer.deactivation)
+    }
+
+    /// Record that an update timed out waiting for consensus to deactivate this peer.
+    ///
+    /// Does nothing if the peer is not disabled (anymore).
+    pub fn mark_deactivation_timed_out(&mut self, peer_id: PeerId) {
+        if let Some(peer) = self.locally_disabled_peers.get_mut(&peer_id) {
+            peer.deactivation = Deactivation::TimedOut;
+        }
     }
 
     pub fn disable_peer_and_notify_if_elapsed(
@@ -36,15 +80,15 @@ impl Registry {
         peer_id: PeerId,
         from_state: Option<ReplicaState>,
     ) -> bool {
-        let (backoff, _from_state) = self
+        let peer = self
             .locally_disabled_peers
             .entry(peer_id)
             // Update from state if changed on already disabled peers
-            .and_modify(|(_backoff, value_from_state)| {
-                *value_from_state = from_state;
+            .and_modify(|peer| {
+                peer.from_state = from_state;
             })
-            .or_insert_with(|| (Backoff::default(), from_state));
-        backoff.retry_if_elapsed()
+            .or_insert_with(|| DisabledPeer::new(from_state));
+        peer.backoff.retry_if_elapsed()
     }
 
     pub fn enable_peer(&mut self, peer_id: PeerId) {
@@ -58,8 +102,10 @@ impl Registry {
     pub fn notify_elapsed(&mut self) -> impl Iterator<Item = (PeerId, Option<ReplicaState>)> + '_ {
         self.locally_disabled_peers
             .iter_mut()
-            .filter_map(|(&peer_id, (backoff, from_state))| {
-                backoff.retry_if_elapsed().then_some((peer_id, *from_state))
+            .filter_map(|(&peer_id, peer)| {
+                peer.backoff
+                    .retry_if_elapsed()
+                    .then_some((peer_id, peer.from_state))
             })
     }
 }
