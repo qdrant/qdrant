@@ -33,11 +33,17 @@ impl CollectionWorkloadTelemetry {
     }
 
     fn add(&mut self, segment: &SegmentTelemetry) {
-        for vector in segment.info.vector_data.values() {
-            self.num_vectors += vector.num_vectors;
-            // Indices also count vectors that were deleted since they were built
-            self.num_indexed_vectors += vector.num_indexed_vectors.min(vector.num_vectors);
-        }
+        let info = &segment.info;
+        // Indices also count vectors that were deleted since they were built
+        let num_indexed_vectors: usize = info
+            .vector_data
+            .values()
+            .map(|vector| vector.num_indexed_vectors.min(vector.num_vectors))
+            .sum();
+        // Proxy segments subtract their pending deletes from the total only, not per vector name
+        self.num_vectors += info.num_vectors;
+        self.num_indexed_vectors += num_indexed_vectors.min(info.num_vectors);
+
         for searches in &segment.vector_index_searches {
             self.searches = add_searches(self.searches.clone(), searches.clone());
         }

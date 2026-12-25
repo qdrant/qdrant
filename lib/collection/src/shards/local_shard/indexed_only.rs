@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use segment::common::BYTES_IN_KB;
 use segment::types::VectorNameBuf;
@@ -6,15 +7,20 @@ use shard::locked_segment::LockedSegment;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
 
 use crate::config::CollectionConfigInternal;
+use crate::operations::types::{CollectionError, CollectionResult};
 
 /// Returns the number of vectors which will be excluded from requests with `indexed_only` enabled.
 /// Note: For vectors names without any excluded vectors, we return `0` instead of skipping them in the output.
 ///
 /// This effectively counts vectors in large unindexed segments.
+///
+/// Fails if the segments can't be locked within `timeout`.
 pub fn get_index_only_excluded_vectors(
     segment_holder: &[LockedSegment],
     collection_config: &CollectionConfigInternal,
-) -> HashMap<VectorNameBuf, usize> {
+    timeout: Duration,
+) -> CollectionResult<HashMap<VectorNameBuf, usize>> {
+    let start = Instant::now();
     let indexing_threshold = collection_config
         .optimizer_config
         .indexing_threshold
@@ -27,49 +33,37 @@ pub fn get_index_only_excluded_vectors(
 
     let mut index_only_excluded: HashMap<VectorNameBuf, usize> = HashMap::with_capacity(1);
 
-    segment_holder
-        .iter()
-        .flat_map(|segment| {
-            let segment_guard = segment.get().read();
+    for segment in segment_holder {
+        let segment_guard = segment
+            .get()
+            .try_read_for(timeout.saturating_sub(start.elapsed()))
+            .ok_or_else(|| CollectionError::timeout(timeout, "indexed-only excluded vectors"))?;
 
-            // Get a map of vector-name=>vector-storage-size for unindexed vectors in this segment.
-            segment_guard
-                .vector_names()
-                .into_iter()
-                .filter_map(move |vector_name| {
-                    let segment_config = segment_guard.config().vector_data.get(&vector_name)?;
-
-                    let points = segment_guard.available_point_count_without_deferred();
-
-                    // Skip segments that have an index.
-                    if segment_config.index.is_indexed() {
-                        return Some((vector_name, None, points));
-                    }
-
-                    let vector_storage_size =
-                        segment_guard.available_vectors_size_in_bytes(&vector_name);
-
-                    if let Err(err) = vector_storage_size {
-                        log::error!("Failed to get vector size from segment: {err}");
-                        return Some((vector_name, None, points));
-                    }
-
-                    Some((vector_name, Some(vector_storage_size.unwrap()), points))
-                })
-        })
-        .for_each(|(name, vector_size_bytes, point_count)| {
-            let entry = index_only_excluded.entry(name).or_insert(0);
+        for vector_name in segment_guard.vector_names() {
+            let Some(segment_config) = segment_guard.config().vector_data.get(&vector_name) else {
+                continue;
+            };
 
             // Filter out only large segments that do not support full-scan, as smaller segments can
             // be searched quickly without using an index and are included in index-only searches.
-            let is_excluded = vector_size_bytes.is_some_and(|vector_size_bytes| {
-                vector_size_bytes > search_optimized_threshold_bytes
-            });
+            let is_excluded = if segment_config.index.is_indexed() {
+                false
+            } else {
+                match segment_guard.available_vectors_size_in_bytes(&vector_name) {
+                    Ok(size_bytes) => size_bytes > search_optimized_threshold_bytes,
+                    Err(err) => {
+                        log::error!("Failed to get vector size from segment: {err}");
+                        false
+                    }
+                }
+            };
 
+            let entry = index_only_excluded.entry(vector_name).or_insert(0);
             if is_excluded {
-                *entry += point_count;
+                *entry += segment_guard.available_point_count_without_deferred();
             }
-        });
+        }
+    }
 
-    index_only_excluded
+    Ok(index_only_excluded)
 }

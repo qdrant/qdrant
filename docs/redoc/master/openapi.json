@@ -13472,17 +13472,6 @@
       },
       "VectorIndexSearchesTelemetry": {
         "type": "object",
-        "required": [
-          "filtered_exact",
-          "filtered_large_cardinality",
-          "filtered_plain",
-          "filtered_small_cardinality",
-          "filtered_sparse",
-          "unfiltered_exact",
-          "unfiltered_hnsw",
-          "unfiltered_plain",
-          "unfiltered_sparse"
-        ],
         "properties": {
           "index_name": {
             "type": "string",
