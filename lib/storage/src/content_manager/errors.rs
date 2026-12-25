@@ -1,4 +1,5 @@
 use std::backtrace::Backtrace;
+use std::fmt;
 use std::io::Error as IoError;
 use std::time::Duration;
 
@@ -68,6 +69,33 @@ impl StorageError {
         Self::ServiceError {
             description: description.into(),
             backtrace: Some(Backtrace::force_capture().to_string()),
+        }
+    }
+
+    /// Convert into a service error, keeping a service error as it is
+    pub fn into_service_error(self) -> Self {
+        if let Self::ServiceError { .. } = self {
+            self
+        } else {
+            Self::service_error(self.to_string())
+        }
+    }
+
+    /// Convert into a service error, and prefix its description with `context`.
+    ///
+    /// A service error keeps its backtrace.
+    pub fn into_service_error_with_context(self, context: impl fmt::Display) -> Self {
+        if let Self::ServiceError {
+            description,
+            backtrace,
+        } = self
+        {
+            Self::ServiceError {
+                description: format!("{context}: {description}"),
+                backtrace,
+            }
+        } else {
+            Self::service_error(format!("{context}: {self}"))
         }
     }
 

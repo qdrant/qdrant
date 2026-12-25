@@ -37,13 +37,7 @@ impl TableOfContent {
 
         self.general_runtime
             .block_on(self.apply_action(&action))
-            .map_err(|error| {
-                if let StorageError::ServiceError { .. } = error {
-                    error
-                } else {
-                    StorageError::service_error(error.to_string())
-                }
-            })
+            .map_err(StorageError::into_service_error)
     }
 
     async fn apply_action(&self, action: &Action) -> StorageResult<()> {
