@@ -48,10 +48,9 @@ pub struct CollectionTelemetry {
     #[anonymize(false)]
     pub shard_clean_tasks: Option<HashMap<ShardId, ShardCleanStatusTelemetry>>,
 
-    /// Compact workload summary, only set for the anonymous usage report.
-    // Not in the OpenAPI schema: no API returns it.
+    /// Compact workload summary. Absent if this node has no shards of the collection, or if they
+    /// were too busy to collect it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
     pub workload: Option<CollectionWorkloadTelemetry>,
 }
 

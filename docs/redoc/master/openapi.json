@@ -12673,6 +12673,17 @@
               "$ref": "#/components/schemas/ShardCleanStatusTelemetry"
             },
             "nullable": true
+          },
+          "workload": {
+            "description": "Compact workload summary. Absent if this node has no shards of the collection, or if they were too busy to collect it.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CollectionWorkloadTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -13960,6 +13971,106 @@
         "properties": {
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "CollectionWorkloadTelemetry": {
+        "description": "What a collection holds on this node, and which searches it ran here.",
+        "type": "object",
+        "required": [
+          "num_indexed_vectors",
+          "num_points",
+          "num_vectors",
+          "payloads_size_bytes",
+          "searches",
+          "vectors_size_bytes"
+        ],
+        "properties": {
+          "num_points": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "num_vectors": {
+            "description": "Vectors under all vector names, dense and sparse.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "num_indexed_vectors": {
+            "description": "The part of `num_vectors` that is in an HNSW or a sparse index.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "vectors_size_bytes": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "payloads_size_bytes": {
+            "description": "Allocated payload storage, so small payloads are overestimated.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "searches": {
+            "$ref": "#/components/schemas/SearchesWorkloadTelemetry"
+          }
+        }
+      },
+      "SearchesWorkloadTelemetry": {
+        "description": "Searches by how they were executed. Kinds that never ran are absent.\n\nThese count searches of a single segment, so one request usually counts multiple times. The counters live in the segments: they restart with the node, and are lost when a segment is optimized. So they can go down over time.",
+        "type": "object",
+        "properties": {
+          "unfiltered_plain": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "unfiltered_exact": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "unfiltered_hnsw": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "unfiltered_sparse": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_plain": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_exact": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_small_cardinality": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_large_cardinality": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_acorn": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          },
+          "filtered_sparse": {
+            "$ref": "#/components/schemas/SearchKindTelemetry"
+          }
+        }
+      },
+      "SearchKindTelemetry": {
+        "type": "object",
+        "required": [
+          "count",
+          "total_duration_micros"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "total_duration_micros": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           }
         }
       },

@@ -8,7 +8,6 @@ use collection::operations::point_ops::{
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use common::ambient::{AmbientContext, AmbientFutureExt};
-use common::types::{DetailsLevel, TelemetryDetail};
 use segment::types::{Condition, ExtendedPointId, Filter, HasIdCondition};
 use tempfile::Builder;
 
@@ -71,13 +70,4 @@ async fn test_workload_telemetry_covers_all_shards() {
     assert_eq!(workload.num_vectors, 200);
     assert!(workload.searches.unfiltered_plain.count >= N_SHARDS as usize);
     assert!(workload.searches.filtered_plain.count >= 1);
-
-    // Other telemetry consumers don't get it
-    let detail = TelemetryDetail::new(DetailsLevel::Level4, false);
-    let telemetry = collection
-        .get_telemetry_data(detail, Duration::from_secs(10))
-        .await
-        .unwrap();
-    let json = serde_json::to_value(&telemetry).unwrap();
-    assert!(json.get("workload").is_none());
 }

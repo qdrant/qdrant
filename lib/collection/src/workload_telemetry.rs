@@ -1,10 +1,11 @@
-//! Compact workload summary of a collection, for the anonymous usage report.
+//! Compact workload summary of a collection, for telemetry and the anonymous usage report.
 //!
 //! Its size is fixed: it doesn't depend on the number of points, shards, segments or named vectors.
 
 use std::time::Instant;
 
 use common::types::{DetailsLevel, TelemetryDetail};
+use schemars::JsonSchema;
 use segment::common::anonymize::Anonymize;
 use segment::common::operation_time_statistics::OperationDurationStatistics;
 use segment::telemetry::VectorIndexSearchesTelemetry;
@@ -16,7 +17,7 @@ use shard::segment_holder::locked::LockedSegmentHolder;
 use crate::operations::types::{CollectionError, CollectionResult};
 
 /// What a collection holds on this node, and which searches it ran here.
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Anonymize)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, JsonSchema, Anonymize)]
 pub struct CollectionWorkloadTelemetry {
     #[anonymize(with = round_size)]
     pub num_points: usize,
@@ -34,43 +35,45 @@ pub struct CollectionWorkloadTelemetry {
     pub searches: SearchesWorkloadTelemetry,
 }
 
-/// Searches by how they were executed, with the same kinds as [`VectorIndexSearchesTelemetry`].
+/// Searches by how they were executed. Kinds that never ran are absent.
 ///
 /// These count searches of a single segment, so one request usually counts multiple times. The
 /// counters live in the segments: they restart with the node, and are lost when a segment is
-/// optimized. So they can go down between reports.
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Anonymize)]
+/// optimized. So they can go down over time.
+// The kinds are the ones of `VectorIndexSearchesTelemetry`. `default` keeps them out of the
+// schema's `required` list.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, JsonSchema, Anonymize)]
 pub struct SearchesWorkloadTelemetry {
     /// Full scan, because there is no index or it wasn't worth using.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub unfiltered_plain: SearchKindTelemetry,
     /// Full scan, because the request asked for an exact search.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub unfiltered_exact: SearchKindTelemetry,
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub unfiltered_hnsw: SearchKindTelemetry,
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub unfiltered_sparse: SearchKindTelemetry,
     /// Scan of the points that match the filter, because there is no vector index.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_plain: SearchKindTelemetry,
     /// Scan of the points that match the filter, because the request asked for an exact search.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_exact: SearchKindTelemetry,
     /// Scan of the points that match the filter, because they are too few to use the vector index.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_small_cardinality: SearchKindTelemetry,
     /// Filtered HNSW search, without ACORN.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_large_cardinality: SearchKindTelemetry,
     /// Filtered HNSW search, with ACORN.
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_acorn: SearchKindTelemetry,
-    #[serde(skip_serializing_if = "SearchKindTelemetry::is_empty")]
+    #[serde(default, skip_serializing_if = "SearchKindTelemetry::is_empty")]
     pub filtered_sparse: SearchKindTelemetry,
 }
 
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Anonymize)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, JsonSchema, Anonymize)]
 pub struct SearchKindTelemetry {
     pub count: usize,
     #[anonymize(false)]

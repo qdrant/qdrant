@@ -10,7 +10,7 @@ use collection::telemetry::{
 };
 use collection::workload_telemetry::CollectionWorkloadTelemetry;
 use common::scope_tracker::{ScopeTracker, ScopeTrackerGuard};
-use common::types::TelemetryDetail;
+use common::types::{DetailsLevel, TelemetryDetail};
 use dashmap::DashMap;
 
 use crate::content_manager::toc::TableOfContent;
@@ -108,7 +108,7 @@ impl TableOfContent {
             }
             if let Ok(collection) = self.get_collection(collection_pass).await {
                 let mut telemetry = collection.get_telemetry_data(detail, timeout).await?;
-                if detail.workload {
+                if detail.workload && detail.level >= DetailsLevel::Level2 {
                     telemetry.workload = collect_workload(&collection, workload_deadline).await;
                 }
                 collection_telemetry.push(telemetry);

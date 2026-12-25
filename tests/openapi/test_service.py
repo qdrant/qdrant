@@ -149,9 +149,9 @@ def test_telemetry_detail(level: int):
     if level == 1:
         assert set(collection.keys()) == {'vectors', 'optimizers_status', 'params'}
     elif level == 2:
-        assert set(collection.keys()) == {'id', 'init_time_ms', 'config'}
+        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'workload'}
     elif level >= 3:
-        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'shards', 'transfers', 'resharding'}
+        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'shards', 'transfers', 'resharding', 'workload'}
 
         shard = collection['shards'][0]
         assert set(shard.keys()) == {'id', 'key', 'local', 'remote', 'replicate_states', 'partial_snapshot'}

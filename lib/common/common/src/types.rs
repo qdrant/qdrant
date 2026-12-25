@@ -35,8 +35,8 @@ pub struct TelemetryDetail {
     pub level: DetailsLevel,
     pub histograms: bool,
     pub per_collection: bool,
-    /// Add a compact workload summary to each collection. Only the anonymous usage report asks for
-    /// it, so the telemetry and metrics APIs neither expose it nor pay for it.
+    /// Add a compact workload summary to each collection, from [`DetailsLevel::Level2`] on.
+    /// Off for consumers that would drop it: metrics and the internal telemetry service.
     pub workload: bool,
 }
 
@@ -71,6 +71,7 @@ pub enum DetailsLevel {
     /// Collections:
     ///  - detailed config
     ///  - Shards - basic config
+    ///  - workload summary
     Level2,
     /// Shards:
     ///  - detailed config
