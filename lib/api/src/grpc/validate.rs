@@ -329,6 +329,17 @@ impl Validate for grpc::FieldCondition {
         errors.merge_self("range", range.validate());
         errors.merge_self("geo_bounding_box", geo_bounding_box.validate());
         errors.merge_self("geo_radius", geo_radius.validate());
+        if let Some(geo_radius) = geo_radius
+            && (!geo_radius.radius.is_finite() || geo_radius.radius < 0.0)
+        {
+            errors.add(
+                "geo_radius",
+                ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
+                    "geo radius must be a finite, non-negative number of meters, got {}",
+                    geo_radius.radius
+                ))),
+            );
+        }
         errors.merge_self("geo_polygon", geo_polygon.validate());
 
         if errors.is_empty() {
@@ -939,6 +950,27 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_polygon.validate().is_err());
+    }
+
+    #[test]
+    fn test_geo_radius_rejects_invalid_radius() {
+        let condition = |radius: f32| FieldCondition {
+            geo_radius: Some(GeoRadius {
+                center: Some(GeoPoint {
+                    lat: 52.5,
+                    lon: 13.4,
+                }),
+                radius,
+            }),
+            ..Default::default()
+        };
+
+        assert!(condition(1000.0).validate().is_ok());
+        assert!(condition(0.0).validate().is_ok());
+        assert!(condition(-1.0).validate().is_err());
+        assert!(condition(f32::NAN).validate().is_err());
+        assert!(condition(f32::INFINITY).validate().is_err());
+        assert!(condition(f32::NEG_INFINITY).validate().is_err());
     }
 
     #[test]
