@@ -500,19 +500,27 @@ fn test_formula_reports_unreadable_numeric_values(#[case] default: Option<f64>) 
     .unwrap();
 
     let path = JsonPath::new("value");
-    let defaults = default
+    let defaults: HashMap<_, _> = default
         .map(|default| (VariableId::Payload(path.clone()), Value::from(default)))
         .into_iter()
         .collect();
     let prefetches_scores = [AHashMap::from([(3, 0.0)])];
-    let scorer = FormulaScorer::new(
-        ParsedExpression::new_payload_id(path.clone()),
-        &prefetches_scores,
-        defaults,
-        |_| Ok((HashMap::from([(path, index.value_retriever())]), Vec::new())),
-    )
-    .unwrap();
-    let score = || scorer.scores().exactly_one().ok().unwrap().1;
+    let score = || {
+        FormulaScorer::new(
+            ParsedExpression::new_payload_id(path.clone()),
+            &prefetches_scores,
+            defaults.clone(),
+            |points| {
+                let retriever = index.value_retriever(points)?;
+                Ok((HashMap::from([(path.clone(), retriever)]), Vec::new()))
+            },
+        )?
+        .scores()
+        .exactly_one()
+        .ok()
+        .unwrap()
+        .1
+    };
 
     assert_eq!(score().unwrap(), 3.0);
 

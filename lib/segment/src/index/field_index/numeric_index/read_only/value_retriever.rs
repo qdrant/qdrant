@@ -1,22 +1,17 @@
 //! JSON value retrieval for [`ReadOnlyNumericIndex`].
 //!
-//! Every numeric variant builds the same retriever closure — iterate a
-//! point's stored values and convert each to JSON. Only the per-value
-//! `T -> Value` conversion is `(T, P)`-specific; it lives in the
-//! [`NumericValueToJson`] trait, and the single generic `value_retriever`
-//! below plugs it in. Mirror of the writable side in
-//! `numeric_index/value_indexer.rs`.
+//! The `(T, P)`-specific `T -> Value` conversion lives in the [`NumericValueToJson`] trait.
 
+use ahash::AHashSet;
 use blobstore::Blob;
 use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 use serde_json::{Number, Value};
 
 use super::super::Encodable;
-use super::super::numeric_index_read::NumericIndexRead;
+use super::super::value_indexer::value_retriever;
 use super::ReadOnlyNumericIndex;
 use crate::common::operation_error::OperationResult;
-use crate::common::utils::MultiValue;
 use crate::index::field_index::numeric_point::Numericable;
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
@@ -77,18 +72,11 @@ where
 {
     /// Build a closure mapping a point id to its indexed values as JSON.
     ///
-    /// Used by rescore-formula value lookup; mirrors
-    /// `NumericIndex::value_retriever` on the writable side.
-    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
-        Box::new(
-            move |point_id: PointOffsetType| -> OperationResult<MultiValue<Value>> {
-                Ok(self
-                    .get_values(point_id)?
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Self::value_to_json)
-                    .collect())
-            },
-        )
+    /// Used by rescore-formula value lookup.
+    pub fn value_retriever<'a>(
+        &'a self,
+        queried_points: &AHashSet<PointOffsetType>,
+    ) -> OperationResult<VariableRetrieverFn<'a>> {
+        value_retriever(self, self.is_cold(), queried_points, Self::value_to_json)
     }
 }

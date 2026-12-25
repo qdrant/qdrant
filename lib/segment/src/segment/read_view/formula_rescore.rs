@@ -224,21 +224,33 @@ mod tests {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let _scope = ambient::test_guard();
 
-        let points = (1..=100u64).map(|id| (PointIdType::NumId(id), json!({"n": id * 10})));
-        let schema = json!({"type": "integer", "lookup": true, "range": false, "memory": "cold"});
-        let schemas = [("n", serde_json::from_value(schema).unwrap())];
+        let points = (1..=100u64).map(|id| {
+            (
+                PointIdType::NumId(id),
+                json!({"n": id * 10, "r": id * 1000}),
+            )
+        });
+        let schema = |lookup: bool| {
+            let schema =
+                json!({"type": "integer", "lookup": lookup, "range": !lookup, "memory": "cold"});
+            serde_json::from_value(schema).unwrap()
+        };
+        let schemas = [("n", schema(true)), ("r", schema(false))];
         let segment = build_immutable_segment(dir.path(), Indexes::Plain {}, points, schemas);
         let n = JsonPath::new("n");
-        assert!(segment.payload_index.borrow().field_indexes[&n][0].is_cold());
+        let r = JsonPath::new("r");
+        let field_indexes = &segment.payload_index.borrow().field_indexes;
+        assert!(field_indexes[&n][0].is_cold() && field_indexes[&r][0].is_cold());
 
         let thirty = json!({"must": [{"key": "n", "match": {"value": 30}}]});
         let ctx = FormulaContext {
             formula: ParsedFormula {
-                payload_vars: HashSet::from([n.clone()]),
+                payload_vars: HashSet::from([n.clone(), r.clone()]),
                 conditions: vec![Condition::Filter(serde_json::from_value(thirty).unwrap())],
                 defaults: HashMap::new(),
                 formula: ParsedExpression::Sum(vec![
                     ParsedExpression::new_payload_id(n.clone()),
+                    ParsedExpression::new_payload_id(r.clone()),
                     ParsedExpression::new_condition_id(0),
                 ]),
             },
@@ -255,17 +267,18 @@ mod tests {
             let PointIdType::NumId(id) = point.id else {
                 panic!("unexpected id {:?}", point.id);
             };
-            let expected = id * 10 + u64::from(id == 3);
+            let expected = id * 10 + id * 1000 + u64::from(id == 3);
             assert_eq!(point.score, expected as f32, "point {id}");
         }
 
         // A point outside `queried_points` is read on its own
-        let payload_index = segment.payload_index.borrow();
-        let retriever = payload_index.field_indexes[&n][0]
-            .value_retriever(&AHashSet::new())
-            .unwrap()
-            .unwrap();
         let point = segment.get_internal_id(PointIdType::NumId(3)).unwrap();
-        assert_eq!(retriever(point).unwrap().into_vec(), vec![json!(30)]);
+        for (key, value) in [(&n, 30), (&r, 3000)] {
+            let retriever = field_indexes[key][0]
+                .value_retriever(&AHashSet::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(retriever(point).unwrap().into_vec(), vec![json!(value)]);
+        }
     }
 }
