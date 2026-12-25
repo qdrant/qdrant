@@ -260,7 +260,7 @@ paths:
     get:
       tags:
         - Snapshots
-      summary: Download shard snapshot
+      summary: Stream current shard state as a snapshot
       description: Stream the current state of a shard as a snapshot file
       operationId: stream_shard_snapshot
       parameters:
