@@ -1,3 +1,4 @@
+use common::bitmap_scan::BatchedBitmapScan;
 use common::condition_checker::ConditionChecker;
 use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
@@ -70,8 +71,7 @@ where
                 // to do a plain search instead.
                 let plain_search = exact
                     || is_hnsw_disabled
-                    || self.vector_storage.available_vector_count()
-                        < self.config.full_scan_threshold;
+                    || self.should_use_plain_unfiltered_search(query_context);
 
                 // Do plain or graph search
                 if plain_search {
@@ -329,5 +329,45 @@ where
         } else {
             SearchAlgorithm::Hnsw
         }
+    }
+
+    fn should_use_plain_unfiltered_search(&self, query_context: &VectorQueryContext) -> bool {
+        let threshold = self.config.full_scan_threshold;
+        if threshold == 0 {
+            return false;
+        }
+
+        // ID-tracker deletions can leave vector storage slots intact.
+        if self.vector_storage.available_vector_count() < threshold
+            || self.id_tracker.available_point_count() < threshold
+        {
+            return true;
+        }
+
+        // A proxy may hide additional points. Use the same deletion-mask
+        // semantics as search_plain_unfiltered_batched and stop at the threshold.
+        let Some(deleted_points) = query_context.deleted_points() else {
+            return false;
+        };
+        let (total_points, mapping_deleted) =
+            self.id_tracker.point_mappings().internal_scan_masks();
+        let mut scan = BatchedBitmapScan::new(
+            (total_points as usize).min(deleted_points.len()),
+            [
+                deleted_points,
+                self.vector_storage.deleted_vector_bitslice(),
+                mapping_deleted,
+            ],
+        );
+        let mut ids = [0; 64];
+        let mut remaining = threshold;
+        while remaining > 0 {
+            let count = scan.next_chunk(&mut ids);
+            if count == 0 {
+                return true;
+            }
+            remaining = remaining.saturating_sub(count);
+        }
+        false
     }
 }

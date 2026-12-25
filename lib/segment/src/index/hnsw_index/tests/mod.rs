@@ -5,6 +5,7 @@ mod test_main_graph_over_budget;
 mod test_pipnn_build;
 mod test_pipnn_duplicates;
 mod test_search_coherence;
+mod test_unfiltered_plain_fallback;
 
 use common::ambient;
 use common::types::PointOffsetType;
