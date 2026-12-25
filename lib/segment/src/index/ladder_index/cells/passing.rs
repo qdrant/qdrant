@@ -3,11 +3,6 @@ use common::types::PointOffsetType;
 use super::super::alive::Alive;
 use super::table::Cells;
 
-/// Records a leaf counts for in the share of a cell of it, and all points in that of a leaf: what
-/// a cell or a leaf with few points of its own goes by.
-const LEAF_WEIGHT: f32 = 2.0;
-const ALL_WEIGHT: f32 = 1.0;
-
 /// The points by the cells their own records are in.
 #[derive(Debug)]
 pub struct CellPoints {
@@ -75,29 +70,42 @@ impl Passes<'_> {
 }
 
 impl Passing<'_> {
-    /// The share of the records that pass in every one of the cells `cells` of a leaf. Exact for
-    /// the own records of the points; their copies are taken to pass as often.
-    pub(super) fn shares(&self, cells: std::ops::Range<usize>, shares: &mut Vec<f32>) {
+    /// The share of the records of cell `cell` that pass. Exact for the own records of the points;
+    /// their copies are taken to pass as often.
+    ///
+    /// A cell none of whose points passes gets zero, and not a little for what its neighbors hold.
+    /// When a filter keeps out the points around a query, there are thousands of such cells near it.
+    /// The little of each adds up to more than the query looks for, and it stops before it gets to
+    /// the points that pass.
+    pub(super) fn share(&self, cell: usize) -> f32 {
         let Self {
             points,
             passes,
-            everywhere,
+            everywhere: _,
         } = self;
-        let share = |passed: f32, all: f32, weight: f32, prior: f32| {
-            (passed + weight * prior) / (all + weight)
+        let own = points.of(cell);
+        passes.count(own) as f32 / own.len().max(1) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_without_a_point_that_passes_gets_nothing() {
+        // The third cell holds copies alone
+        let points = CellPoints {
+            points: vec![7, 2, 9, 4, 0, 3, 8],
+            first: vec![0, 2, 4, 4, 7],
         };
-        shares.clear();
-        let (mut passed_in_leaf, mut in_leaf) = (0f32, 0f32);
-        for cell in cells.clone() {
-            let own = points.of(cell);
-            let passed = passes.count(own) as f32;
-            passed_in_leaf += passed;
-            in_leaf += own.len() as f32;
-            shares.push(passed);
-        }
-        let of_leaf = share(passed_in_leaf, in_leaf, ALL_WEIGHT, *everywhere);
-        for (cell, passed) in cells.zip(shares.iter_mut()) {
-            *passed = share(*passed, points.of(cell).len() as f32, LEAF_WEIGHT, of_leaf);
-        }
+        let passes = |id: PointOffsetType| [2, 3, 8].contains(&id);
+        let passing = Passing {
+            points: &points,
+            passes: Passes::Check(&passes),
+            everywhere: 0.9,
+        };
+        let shares = [0, 1, 2, 3].map(|cell| passing.share(cell));
+        assert_eq!(shares, [0.5, 0.0, 0.0, 2.0 / 3.0]);
     }
 }

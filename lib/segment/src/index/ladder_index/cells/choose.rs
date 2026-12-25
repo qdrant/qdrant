@@ -83,7 +83,6 @@ impl Cells {
         let mut next = first_leaves.clamp(1, leaves);
         // All records of every scored cell; `groups` counts those that pass
         let mut sizes: Vec<f32> = Vec::new();
-        let mut shares: Vec<f32> = Vec::new();
         let mut held = 0f64;
         let mut care = 1.0;
         let mut floor = Floor::default();
@@ -99,12 +98,9 @@ impl Cells {
                 let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
                 let from = groups.len();
                 let first = cells.start;
-                if let Some(passing) = passing {
-                    passing.shares(cells.clone(), &mut shares);
-                }
                 for cell in cells {
                     let records = (self.first_record[cell + 1] - self.first_record[cell]) as f32;
-                    let share = passing.map_or(1.0, |_| shares[cell - first]);
+                    let share = passing.map_or(1.0, |passing| passing.share(cell));
                     scorer.push(leaf, cell, records * share, &mut groups);
                     sizes.push(records);
                     held += f64::from(records * share);

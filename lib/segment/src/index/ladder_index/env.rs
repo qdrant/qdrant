@@ -24,9 +24,9 @@ pub struct LadderSearchKnobs {
     /// Leaves a search reads whole in an index without cells. With cells, the width that `coverage`
     /// is meant for: a request for more leaves misses fewer points.
     pub probe_leaves: usize,
-    /// Points estimated at the second stage, per requested result.
+    /// Points estimated at the second stage, per requested result, see [`Self::second_count`].
     pub stage2_factor: usize,
-    /// Points scored from their final codes, per requested result.
+    /// Points scored from their final codes, per requested result, see [`Self::final_count`].
     pub rescore_factor: usize,
     /// Leaves whose cells a search scores at first, per leaf of `probe_leaves`. With `0` it reads
     /// whole leaves, as an index without cells does.
@@ -35,6 +35,30 @@ pub struct LadderSearchKnobs {
     /// the best ones until they add up to this. A point has several records, so more of the points
     /// are found. For up to 10 results: a search for more misses up to twice as many.
     pub coverage: usize,
+}
+
+/// A search for fewer results takes as many candidates as one for this many.
+///
+/// The first stage has one bit along a direction. The more points there are, the more of them look as
+/// good to it as the nearest ones, and with a few candidates per result these are lost. At 40M points
+/// of 512 dimensions 320 candidates and 40 final codes found 90.4 % of the 10 nearest points, 1,280
+/// and 80 found 95.6 %. What is read of the records is the same.
+const FEW_RESULTS: usize = 20;
+
+impl LadderSearchKnobs {
+    /// Points estimated at the second stage of a search for `top` results.
+    pub(super) fn second_count(&self, top: usize) -> usize {
+        candidates(self.stage2_factor, top)
+    }
+
+    /// Points scored from their final codes in a search for `top` results.
+    pub(super) fn final_count(&self, top: usize) -> usize {
+        candidates(self.rescore_factor, top)
+    }
+}
+
+fn candidates(factor: usize, top: usize) -> usize {
+    factor.saturating_mul(top.max(FEW_RESULTS)).max(top)
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -60,7 +84,7 @@ thread_local! {
 static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
     RwLock::new(LadderSearchKnobs {
         probe_leaves: env_usize(PROBE_LEAVES_ENV, 32),
-        stage2_factor: env_usize(STAGE2_FACTOR_ENV, 32),
+        stage2_factor: env_usize(STAGE2_FACTOR_ENV, 64),
         rescore_factor: env_usize(RESCORE_FACTOR_ENV, 4),
         cell_pool: env_usize(CELL_POOL_ENV, 8),
         coverage: env_usize(COVERAGE_ENV, 950),

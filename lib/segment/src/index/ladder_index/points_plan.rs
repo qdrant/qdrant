@@ -125,8 +125,7 @@ impl<S: UniversalRead> LadderData<S> {
         let candidates = (top as f64 / passing).ceil() as usize;
         let narrow_points = filter_knobs.narrow_bytes / self.config.final_record_bytes();
         let narrow_requests = knobs
-            .rescore_factor
-            .saturating_mul(candidates)
+            .final_count(candidates)
             .saturating_mul(NARROW_REQUESTS);
         let narrow = match self.config.final_nesting {
             FinalNesting::SelfContained => {
@@ -427,8 +426,7 @@ impl<S: UniversalRead> LadderData<S> {
             .map(|(index, (stages, &id))| (codes.est1(&stages[..stage0_bytes]), id, index as u32))
             .collect();
         let thinned = ask.as_ref().map_or(1.0, |ask| 1.0 / ask.passing);
-        let second_count = knobs.stage2_factor.saturating_mul(top).max(top);
-        let second_count = (second_count as f64 * thinned).ceil() as usize;
+        let second_count = (knobs.second_count(top) as f64 * thinned).ceil() as usize;
         if second_count < first.len() {
             first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
             first.truncate(second_count);
@@ -442,7 +440,7 @@ impl<S: UniversalRead> LadderData<S> {
                 (estimate, id, index)
             })
             .collect();
-        let final_count = knobs.rescore_factor.saturating_mul(top).max(top);
+        let final_count = knobs.final_count(top);
         let (picked, passing) = pick_finals(scored, final_count, ask)?;
         Ok(Candidates {
             arena,

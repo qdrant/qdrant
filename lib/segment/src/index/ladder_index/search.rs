@@ -324,9 +324,8 @@ impl<S: UniversalRead> LadderData<S> {
         // the same codes, so the best `n` points are among the best `MAX_RECORDS_PER_POINT * n`
         // records.
         // Far from the query many points are about as near to it, and the codes tell less
-        let mut second_count = knobs.stage2_factor.saturating_mul(top).max(top);
         // Of those that are yet to pass a question, as many more
-        second_count = (second_count as f64 * care * thinned).ceil() as usize;
+        let second_count = (knobs.second_count(top) as f64 * care * thinned).ceil() as usize;
         let keep = second_count.saturating_mul(MAX_RECORDS_PER_POINT);
         if keep < first.len() {
             first.select_nth_unstable_by(keep - 1, |a, b| b.0.total_cmp(&a.0));
@@ -349,7 +348,7 @@ impl<S: UniversalRead> LadderData<S> {
             })
             .collect();
 
-        let final_count = knobs.rescore_factor.saturating_mul(top).max(top);
+        let final_count = knobs.final_count(top);
         let final_count =
             final_count.max(((final_count as f64 * care) as usize).min(CAREFUL_FINALS));
         let (picked, passing) = pick_finals(second, final_count, ask)?;
@@ -632,7 +631,7 @@ where
         },
     };
     let payload_index = &view.payload_index;
-    let to_pass = knobs.rescore_factor.saturating_mul(top);
+    let to_pass = knobs.final_count(top);
     let points_of = |mut points: Vec<PointOffsetType>| {
         points.retain(|&id| !is_deleted(id) && (id as usize) < data.config.final_slots);
         points.sort_unstable();
