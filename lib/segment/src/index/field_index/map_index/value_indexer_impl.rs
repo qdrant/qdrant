@@ -206,30 +206,28 @@ fn value_retriever_uuid<'a, T: MapIndexRead<'a, UuidIntType> + 'a, S: UniversalR
     })
 }
 
-/// See [`FieldIndexRead::value_retriever`](crate::index::field_index::FieldIndexRead::value_retriever).
-/// With `cold` set, the values of all `queried_points` are read now, in one
-/// batched read, and the closure only looks them up; without it, the closure
-/// reads each point from `index` when asked.
+/// See [`crate::index::field_index::FieldIndexRead::value_retriever`].
 fn value_retriever<'a, N, T, S>(
     index: &'a T,
     cold: Option<&OnDiskMapIndex<N, S>>,
     queried_points: &AHashSet<PointOffsetType>,
-    to_json: impl Fn(&N) -> Option<Value> + 'a,
+    to_json: impl Fn(&N) -> Option<Value> + Copy + 'a,
 ) -> OperationResult<VariableRetrieverFn<'a>>
 where
     N: MapIndexKey + Key + ?Sized + 'a,
     T: MapIndexRead<'a, N> + 'a,
     S: UniversalRead,
 {
+    let read = move |point_id| -> OperationResult<MultiValue<Value>> {
+        Ok(index
+            .get_values(point_id)?
+            .into_iter()
+            .flatten()
+            .filter_map(|value| to_json(&value))
+            .collect())
+    };
     let Some(cold) = cold else {
-        return Ok(Box::new(move |point_id| {
-            Ok(index
-                .get_values(point_id)?
-                .into_iter()
-                .flatten()
-                .filter_map(|value| to_json(&value))
-                .collect())
-        }));
+        return Ok(Box::new(read));
     };
     let mut values = AHashMap::with_capacity(queried_points.len());
     cold.for_points_values(queried_points.iter().copied(), |point_id, point_values| {
@@ -237,7 +235,10 @@ where
             point_values.filter_map(|value| to_json(&value)).collect();
         values.insert(point_id, point_values);
     })?;
-    Ok(Box::new(move |point_id| Ok(values[&point_id].clone())))
+    Ok(Box::new(move |point_id| match values.get(&point_id) {
+        Some(point_values) => Ok(point_values.clone()),
+        None => read(point_id),
+    }))
 }
 
 fn cold_on_disk<N: MapIndexKey + ?Sized>(index: &MapIndex<N>) -> Option<&OnDiskMapIndex<N>>

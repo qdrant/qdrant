@@ -25,8 +25,7 @@ where
 {
     /// Prepares optimized functions to extract each of the variables, given a point id.
     ///
-    /// The functions may only be called with ids from `queried_points`; see
-    /// [`FieldIndexRead::value_retriever`].
+    /// For `queried_points`, see [`FieldIndexRead::value_retriever`].
     pub(crate) fn retrievers_map<'b, 'q>(
         &'b self,
         variables: HashSet<JsonPath>,
