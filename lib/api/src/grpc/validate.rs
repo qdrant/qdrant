@@ -328,18 +328,7 @@ impl Validate for grpc::FieldCondition {
 
         errors.merge_self("range", range.validate());
         errors.merge_self("geo_bounding_box", geo_bounding_box.validate());
-        errors.merge_self("geo_radius", geo_radius.validate());
-        if let Some(geo_radius) = geo_radius
-            && (!geo_radius.radius.is_finite() || geo_radius.radius < 0.0)
-        {
-            errors.add(
-                "geo_radius",
-                ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
-                    "geo radius must be a finite, non-negative number of meters, got {}",
-                    geo_radius.radius
-                ))),
-            );
-        }
+        errors.merge_self("geo_radius", validate_geo_radius(geo_radius));
         errors.merge_self("geo_polygon", geo_polygon.validate());
 
         if errors.is_empty() {
@@ -753,6 +742,32 @@ impl Validate for grpc::points_update_operation::Operation {
     }
 }
 
+/// Nested `GeoRadius` validation already stores center errors under `geo_radius`.
+/// Collect the radius check in that same child result so both failures can be
+/// reported together. Adding a field error onto an existing nested entry panics.
+fn validate_geo_radius(geo_radius: &Option<grpc::GeoRadius>) -> Result<(), ValidationErrors> {
+    let Some(geo_radius) = geo_radius else {
+        return Ok(());
+    };
+
+    let mut errors = geo_radius.validate().err().unwrap_or_default();
+    if !geo_radius.radius.is_finite() || geo_radius.radius < 0.0 {
+        errors.add(
+            "radius",
+            ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
+                "geo radius must be a finite, non-negative number of meters, got {}",
+                geo_radius.radius
+            ))),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 /// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
 pub fn validate_not_nan(value: &f64) -> Result<(), ValidationError> {
     if value.is_nan() {
@@ -971,6 +986,21 @@ mod tests {
         assert!(condition(f32::NAN).validate().is_err());
         assert!(condition(f32::INFINITY).validate().is_err());
         assert!(condition(f32::NEG_INFINITY).validate().is_err());
+
+        // An invalid center already occupies the nested `geo_radius` error
+        // entry. Combining it with a negative radius must still return a
+        // validation error, not panic while aggregating both failures.
+        let bad_center_and_radius = FieldCondition {
+            geo_radius: Some(GeoRadius {
+                center: Some(GeoPoint {
+                    lat: 200.0,
+                    lon: 13.4,
+                }),
+                radius: -1.0,
+            }),
+            ..Default::default()
+        };
+        assert!(bad_center_and_radius.validate().is_err());
     }
 
     #[test]
