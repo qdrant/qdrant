@@ -1,3 +1,6 @@
+use common::universal_io::MmapFile;
+
+use super::LazyValuesCounts;
 use super::mutable_null_index::MutableNullIndex;
 
 mod lifecycle;
@@ -5,7 +8,12 @@ mod read_ops;
 
 pub use self::lifecycle::ImmutableNullIndexBuilder;
 
-pub struct ImmutableNullIndex(pub(super) MutableNullIndex);
+pub struct ImmutableNullIndex {
+    /// The flags, shared with the mutable variant, which never writes here
+    pub(super) inner: MutableNullIndex,
+    /// Value counts per point, written when the index is built
+    pub(super) values_counts: LazyValuesCounts<MmapFile>,
+}
 
 #[cfg(test)]
 mod tests {

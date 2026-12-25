@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use common::universal_io::UniversalRead;
 
+use super::LazyValuesCounts;
 use crate::common::flags::read_only_flags::ReadOnlyFlags;
 use crate::index::payload_config::IndexMutability;
 
@@ -29,6 +30,8 @@ pub struct ReadOnlyNullIndex<S: UniversalRead> {
     pub(super) _base_dir: PathBuf,
     pub(super) storage: ReadOnlyStorage<S>,
     pub(super) total_point_count: usize,
+    /// Value counts per point, read on the first `values_count` condition only
+    pub(super) values_counts: LazyValuesCounts<S>,
 }
 
 pub(super) struct ReadOnlyStorage<S: UniversalRead> {
@@ -321,5 +324,83 @@ mod tests {
         };
         assert!(err.is_not_found(), "{err}");
         assert!(err.to_string().contains(HAS_VALUES_DIRNAME), "{err}");
+    }
+
+    /// Value counts are written by the immutable builder only, and read on first
+    /// use, never when the index is opened.
+    #[test]
+    fn values_counts_are_read_on_first_use() {
+        use super::super::immutable_null_index::ImmutableNullIndex;
+        use super::super::values_counts::VALUES_COUNTS_FILE;
+        use crate::types::ValuesCount;
+
+        type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
+        let fs = RoFs::from_context(Default::default()).unwrap();
+        let open = |dir: &TempDir| {
+            ReadOnlyNullIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), 3)
+                .unwrap()
+                .unwrap()
+        };
+        let _scope = ambient::test_guard();
+
+        let dir = TempDir::with_prefix("null_index_values_counts").unwrap();
+        let mut builder = ImmutableNullIndex::builder(dir.path(), 0).unwrap();
+        builder.add_point(0, &[&json!(["a", "a"])]).unwrap();
+        builder.add_point(1, &[&json!("a")]).unwrap();
+        builder.add_point(2, &[]).unwrap();
+        builder.finalize().unwrap();
+        let file = dir.path().join(VALUES_COUNTS_FILE);
+        assert!(file.is_file());
+
+        // Part of the index files, so snapshots carry it
+        let immutable =
+            ImmutableNullIndex::open(dir.path(), 3, &common::bitvec::BitVec::repeat(false, 3))
+                .unwrap()
+                .unwrap();
+        assert!(NullIndexRead::files(&immutable).contains(&file));
+        drop(immutable);
+
+        // Opened cold: nothing is read until the first `values_count` condition
+        let index = open(&dir);
+        assert!(!index.values_counts.is_loaded());
+        let counts = index.values_counts().unwrap().unwrap();
+        assert!(index.values_counts.is_loaded());
+        let two = ValuesCount {
+            lt: None,
+            gt: None,
+            gte: Some(2),
+            lte: Some(2),
+        };
+        assert_eq!(counts.matching_points(&two).collect_vec(), [0]);
+
+        // No counts file: the index opens, and has no counts
+        drop(index);
+        fs_err::remove_file(&file).unwrap();
+        assert!(open(&dir).values_counts().unwrap().is_none());
+
+        // No counts for a mutable index, for one built without them, or with
+        // several values for a point
+        let mutable_dir = TempDir::with_prefix("null_index_no_counts").unwrap();
+        let mut builder = MutableNullIndex::builder(mutable_dir.path(), 0).unwrap();
+        builder.add_point(0, &[&json!(["a"])]).unwrap();
+        let mutable = builder.finalize().unwrap();
+        assert!(mutable.values_counts().unwrap().is_none());
+
+        let without_dir = TempDir::with_prefix("null_index_without_counts").unwrap();
+        let mut builder = ImmutableNullIndex::builder(without_dir.path(), 0)
+            .unwrap()
+            .without_values_counts();
+        builder.add_point(0, &[&json!(["a"])]).unwrap();
+        builder.finalize().unwrap();
+
+        let several_dir = TempDir::with_prefix("null_index_several_values").unwrap();
+        let mut builder = ImmutableNullIndex::builder(several_dir.path(), 0).unwrap();
+        builder.add_point(0, &[&json!("a"), &json!("b")]).unwrap();
+        builder.finalize().unwrap();
+
+        for dir in [&mutable_dir, &without_dir, &several_dir] {
+            assert!(!dir.path().join(VALUES_COUNTS_FILE).exists());
+            assert!(open(dir).values_counts().unwrap().is_none());
+        }
     }
 }
