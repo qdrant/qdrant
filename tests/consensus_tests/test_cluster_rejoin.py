@@ -534,29 +534,15 @@ def test_replace_running_peer_without_shards_same_uri(tmp_path: pathlib.Path):
     # Do not kill the extra peer — it stays running
 
     # Bootstrap a new peer on different ports but announcing the same p2p URI
-    # as the still-running extra peer. We must construct the process manually
-    # because start_peer always derives the URI from the port.
-    new_peer_port = PORT_SEED + (N_PEERS + 1) * 100
-    new_peer_p2p_port = new_peer_port + 0
-    busy_ports[new_peer_p2p_port] = True
-    new_peer_grpc_port = new_peer_port + 1
-    busy_ports[new_peer_grpc_port] = True
-    new_peer_http_port = new_peer_port + 2
-    busy_ports[new_peer_http_port] = True
-
+    # as the still-running extra peer
     new_peer_dir = make_peer_folder(tmp_path, N_PEERS + 1)
-    test_log_folder = init_pytest_log_folder()
-    log_file = open(f"{test_log_folder}/peer_extra_replaced.log", "w")
-
-    args = [
-        get_qdrant_exec(),
-        "--bootstrap", bootstrap_uri,
-        "--uri", extra_peer_p2p_uri,  # same URI as the old peer
-    ]
-    env = get_env(new_peer_p2p_port, new_peer_grpc_port, new_peer_http_port)
-    proc = Popen(args, env=env, cwd=new_peer_dir, stdout=log_file)
-    processes.append(PeerProcess(proc, new_peer_http_port, new_peer_grpc_port, new_peer_p2p_port))
-    new_extra_peer_api_uri = get_uri(new_peer_http_port)
+    new_extra_peer_api_uri = start_peer(
+        new_peer_dir,
+        "peer_extra_replaced.log",
+        bootstrap_uri,
+        port=PORT_SEED + (N_PEERS + 1) * 100,
+        uri=extra_peer_p2p_uri,
+    )
 
     # The old peer (still running) should observe its removal and stop consensus.
     # We cannot wait for the new peer to be fully online because it announced
@@ -640,9 +626,3 @@ def add_new_peer(tmp_path: pathlib.Path, peer_idx: int, bootstrap_uri: str, coll
         wait_collection_on_all_peers(collection, [peer_uri])
 
     return peer_uri, peer_dir
-
-
-def get_cluster_info(peer_uri: str):
-    resp = requests.get(f"{peer_uri}/cluster")
-    assert_http_ok(resp)
-    return resp.json()['result']

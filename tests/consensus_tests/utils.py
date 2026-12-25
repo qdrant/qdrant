@@ -27,6 +27,64 @@ processes: List['PeerProcess'] = []
 busy_ports = {}
 peer_proxies: Dict[int, PeerProxy] = {}
 
+# A consensus entry applied for longer than this fails the test; normal applies on CI stay under ~6 s
+CONSENSUS_STALL_LIMIT_SEC = 20
+# Rust prints durations of 1 s and more in seconds
+_CONSENSUS_STALL_RE = re.compile(r"Consensus thread blocked for ([0-9.]+)s ")
+_STAGING_DELAY_RE = re.compile(r"^QDRANT_+STAGING_+\w*DELAY")
+
+
+class PeerLog:
+    """A peer log scanned for stall signals at test teardown."""
+
+    def __init__(self, path: str, stalls_on_purpose: bool):
+        self.path = path
+        self.stalls_on_purpose = stalls_on_purpose
+        self.offset = 0
+
+    def scan(self) -> List[str]:
+        """Return the stall signals logged since the last scan."""
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+            self.offset = f.tell()
+
+        signals = []
+        for line in lines:
+            if "deadlocks detected" in line:
+                signals.append(line)
+                continue
+            stall = _CONSENSUS_STALL_RE.search(line)
+            if stall is None or self.stalls_on_purpose:
+                continue
+            if float(stall.group(1)) >= CONSENSUS_STALL_LIMIT_SEC:
+                signals.append(line)
+        return [f"{self.path}: {line.strip()}" for line in signals]
+
+
+# Peer logs by path, scanned from where the last scan stopped
+peer_logs: Dict[str, PeerLog] = {}
+# Stall signals from logs a restarted peer truncated before teardown
+pending_stall_signals: List[str] = []
+
+
+def _track_peer_log(path: str, env: Dict[str, str]):
+    previous = peer_logs.get(path)
+    if previous is not None:
+        # Opening the log again truncates it, so scan what the previous run wrote
+        pending_stall_signals.extend(previous.scan())
+    stalls_on_purpose = any(_STAGING_DELAY_RE.match(name) for name in env)
+    peer_logs[path] = PeerLog(path, stalls_on_purpose)
+
+
+def take_stall_signals() -> List[str]:
+    """Return the stall signals logged since the last call."""
+    signals = pending_stall_signals.copy()
+    pending_stall_signals.clear()
+    for log in peer_logs.values():
+        signals.extend(log.scan())
+    return signals
+
 
 class PeerProcess:
     def __init__(self, proc: Popen, http_port, grpc_port, p2p_port):
@@ -256,8 +314,8 @@ def init_pytest_log_folder() -> str:
     return log_folder
 
 
-# Starts a peer and returns its api_uri
-def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, extra_env=None, reinit=False, uris_in_env=False, use_peer_proxy=False) -> str:
+def _spawn_peer(peer_dir: Path, log_file: str, bootstrap_uri: Optional[str], port, extra_env, reinit, uris_in_env, use_peer_proxy, uri: Optional[str] = None) -> Tuple[str, str]:
+    """Start a peer, or a new cluster without `bootstrap_uri`. Returns its api_uri and consensus uri."""
     if extra_env is None:
         extra_env = {}
     base_port = get_port_triple() if port is None else port
@@ -268,11 +326,13 @@ def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, ext
     http_port = base_port + 2
     _occupy_port(http_port)
 
-    test_log_folder = init_pytest_log_folder()
-    log_file = open(f"{test_log_folder}/{log_file}", "w")
-    this_peer_consensus_uri = get_peer_consensus_uri(p2p_port, use_peer_proxy)
-    print(f"Starting follower peer with bootstrap uri {bootstrap_uri},"
-          f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
+    consensus_uri = get_peer_consensus_uri(p2p_port, use_peer_proxy) if uri is None else uri
+    if bootstrap_uri is None:
+        print(f"\nStarting first peer with uri {consensus_uri},"
+              f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
+    else:
+        print(f"Starting follower peer with bootstrap uri {bootstrap_uri},"
+              f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
 
     args = [get_qdrant_exec()]
     env = {
@@ -282,11 +342,20 @@ def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, ext
     if p2p_port in peer_proxies:
         env.update(peer_proxies[p2p_port].env)
 
+    test_log_folder = init_pytest_log_folder()
+    log_path = f"{test_log_folder}/{log_file}"
+    # The peer inherits the test runner's environment, so a staging delay may come from there
+    _track_peer_log(log_path, env)
+    log_file = open(log_path, "w")
+
     if uris_in_env:
-        env["QDRANT_BOOTSTRAP"] = bootstrap_uri
-        env["QDRANT_URI"] = this_peer_consensus_uri
+        if bootstrap_uri is not None:
+            env["QDRANT_BOOTSTRAP"] = bootstrap_uri
+        env["QDRANT_URI"] = consensus_uri
     else:
-        args.extend(["--bootstrap", bootstrap_uri, "--uri", this_peer_consensus_uri])
+        if bootstrap_uri is not None:
+            args.extend(["--bootstrap", bootstrap_uri])
+        args.extend(["--uri", consensus_uri])
 
     if reinit:
         args.append("--reinit")
@@ -298,52 +367,18 @@ def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, ext
     processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port))
     if processes[-1].proxy is not None:
         processes[-1].proxy.wait_for_peer_connection()
-    return get_uri(http_port)
+    return get_uri(http_port), consensus_uri
+
+
+# Starts a peer and returns its api_uri. `uri` overrides the consensus uri it announces.
+def start_peer(peer_dir: Path, log_file: str, bootstrap_uri: str, port=None, extra_env=None, reinit=False, uris_in_env=False, use_peer_proxy=False, uri: Optional[str] = None) -> str:
+    api_uri, _ = _spawn_peer(peer_dir, log_file, bootstrap_uri, port, extra_env, reinit, uris_in_env, use_peer_proxy, uri)
+    return api_uri
 
 
 # Starts a peer and returns its api_uri and p2p_uri
 def start_first_peer(peer_dir: Path, log_file: str, port=None, extra_env=None, reinit=False, uris_in_env=False, use_peer_proxy=False) -> Tuple[str, str]:
-    if extra_env is None:
-        extra_env = {}
-
-    base_port = get_port_triple() if port is None else port
-    p2p_port = base_port + 0
-    _occupy_port(p2p_port)
-    grpc_port = base_port + 1
-    _occupy_port(grpc_port)
-    http_port = base_port + 2
-    _occupy_port(http_port)
-
-    test_log_folder = init_pytest_log_folder()
-    log_file = open(f"{test_log_folder}/{log_file}", "w")
-    bootstrap_uri = get_peer_consensus_uri(p2p_port, use_peer_proxy)
-    print(f"\nStarting first peer with uri {bootstrap_uri},"
-          f" http: http://localhost:{http_port}/cluster, p2p: {p2p_port}")
-
-    args = [get_qdrant_exec()]
-    env = {
-        **get_env(p2p_port, grpc_port, http_port),
-        **extra_env
-    }
-    if p2p_port in peer_proxies:
-        env.update(peer_proxies[p2p_port].env)
-
-    if uris_in_env:
-        env["QDRANT_URI"] = bootstrap_uri
-    else:
-        args.extend(["--uri", bootstrap_uri])
-
-    if reinit:
-        args.append("--reinit")
-
-    # Wrap with systemd-run to throttle CPU to investigate issues
-    # wrapped_cmd = ["systemd-run", "--user", "--scope", "-p", "CPUQuota=20%", "--"] + args
-    # proc = Popen(wrapped_cmd, env=env, cwd=peer_dir, stdout=log_file)
-    proc = Popen(args, env=env, cwd=peer_dir, stdout=log_file)
-    processes.append(PeerProcess(proc, http_port, grpc_port, p2p_port))
-    if processes[-1].proxy is not None:
-        processes[-1].proxy.wait_for_peer_connection()
-    return get_uri(http_port), bootstrap_uri
+    return _spawn_peer(peer_dir, log_file, None, port, extra_env, reinit, uris_in_env, use_peer_proxy)
 
 
 def start_cluster(tmp_path, num_peers, port_seed=None, extra_env=None, headers={}, uris_in_env=False, log_file_prefix="", use_peer_proxy=False):
