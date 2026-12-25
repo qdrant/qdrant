@@ -41,7 +41,10 @@ where
     ) -> bool {
         match self.plan_filtered_read(filter, query_cardinality, limit) {
             FilteredReadPlan::Index => true,
-            FilteredReadPlan::Stream { fallback: _ } => false,
+            FilteredReadPlan::Stream {
+                expected_checks: _,
+                fallback: _,
+            } => false,
         }
     }
 
@@ -55,9 +58,9 @@ where
     /// cardinality.
     ///
     /// When they read cold field indexes (`memory: cold`), the paths differ in disk IO, see
-    /// [`FilterIo`]: the stream checks points one at a time, each waiting for the round trips
-    /// of every cold index it reads, while the index path reads posting lists sequentially and
-    /// checks its candidates in batches, whose reads overlap.
+    /// [`FilterIo`]: the stream is priced as checking points one at a time, each waiting for the
+    /// round trips of every cold index it reads, while the index path reads posting lists
+    /// sequentially and checks its candidates in batches, whose reads overlap.
     ///
     /// A stream with a `limit` carries the same costs as a [`StreamFallback`], to switch to the
     /// index if the filter turns out more selective than estimated.
@@ -102,7 +105,10 @@ where
             limit,
             stream_len,
         });
-        FilteredReadPlan::Stream { fallback }
+        FilteredReadPlan::Stream {
+            expected_checks: exp_stream_checks,
+            fallback,
+        }
     }
 
     pub fn read_by_id_stream(
@@ -231,7 +237,10 @@ where
         let cardinality_estimation = self.payload_index.estimate_cardinality(condition)?;
         match self.plan_filtered_read(condition, &cardinality_estimation, limit) {
             FilteredReadPlan::Index => {}
-            FilteredReadPlan::Stream { fallback } => {
+            FilteredReadPlan::Stream {
+                expected_checks: _,
+                fallback,
+            } => {
                 match self.filtered_read_by_id_stream_with_fallback(
                     offset,
                     limit,
@@ -265,7 +274,11 @@ pub enum FilteredReadPlan {
     Index,
     /// Stream points and check each against the filter, switching to the index as `fallback`
     /// says, if any.
-    Stream { fallback: Option<StreamFallback> },
+    Stream {
+        /// Checks expected until `limit` points match.
+        expected_checks: usize,
+        fallback: Option<StreamFallback>,
+    },
 }
 
 /// Costs of the two read paths, in the planner's units, see
@@ -280,7 +293,7 @@ struct ReadCosts {
 impl ReadCosts {
     /// Costs on a filter whose checks read cold field indexes, in batched reads.
     ///
-    /// The stream waits for every read of every check in turn. The index path pays its
+    /// The stream is priced as waiting for each read of each check in turn. The index path pays its
     /// preparation, then checks its candidates in batches, whose reads overlap: a batched read
     /// costs [`COLD_SERIAL_TO_BATCHED_CHECKS_RATIO`] times less than a serial one. Both sides
     /// are counted in batched reads, to avoid rounding small batches to whole round trips.

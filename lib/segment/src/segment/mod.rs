@@ -13,7 +13,8 @@ pub mod snapshot;
 mod as_view;
 mod read_view;
 #[cfg(test)]
-pub(crate) use read_view::{FilteredReadPlan, StreamRead};
+pub(crate) use read_view::FilteredReadPlan;
+pub use read_view::StreamRead;
 #[cfg(test)]
 mod tests;
 
