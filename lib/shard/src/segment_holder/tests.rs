@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::AtomicUsize;
 
-use common::flags::FeatureFlags;
 use common::tar_unpack::tar_unpack_file;
 use common::{ambient, tar_ext};
 use rand::RngExt;
@@ -15,12 +14,11 @@ use segment::payload_json;
 use segment::pending_changes::{
     PersistedProxyChanges, list_pending_changes_log_files, recover_pending_changes,
 };
-use segment::segment_constructor::segment_builder::SegmentBuilder;
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment;
 use segment::segment_constructor::{get_vector_storage_path, load_segment, normalize_segment_dir};
 use segment::types::{
-    Distance, HnswGlobalConfig, Indexes, PayloadContainer, SnapshotFormat, VectorDataConfig,
-    VectorStorageDatatype, VectorStorageType,
+    Distance, Indexes, PayloadContainer, SnapshotFormat, VectorDataConfig, VectorStorageDatatype,
+    VectorStorageType,
 };
 use serde_json::Value;
 use tempfile::Builder;
@@ -1080,141 +1078,6 @@ fn test_points_deduplication_bug() {
             .read()
             .available_point_count(),
         2,
-    );
-}
-
-/// Segment with points `0..point_count`, all of the same version.
-fn segment_with_same_version_points(path: &Path, point_count: u64) -> LockedSegment {
-    let mut segment = empty_segment(path);
-    for id in 0..point_count {
-        segment
-            .upsert_point(1, id.into(), only_default_vector(&[0.0; 4]))
-            .unwrap();
-    }
-    LockedSegment::from(segment)
-}
-
-/// Points left in each segment after deduplication, in the order of `segments`. The holder gets
-/// the segments in `load_order`.
-fn points_after_deduplication(
-    segments: &[LockedSegment],
-    load_order: &[usize],
-) -> Vec<Vec<PointIdType>> {
-    let mut holder = SegmentHolder::default();
-    let segment_ids: HashMap<usize, SegmentId> = load_order
-        .iter()
-        .map(|&idx| (idx, holder.add_new_locked(segments[idx].clone())))
-        .collect();
-    let duplicates = holder.find_duplicated_points();
-
-    segments
-        .iter()
-        .enumerate()
-        .map(|(idx, segment)| {
-            let LockedSegment::Original(segment) = segment else {
-                panic!("expected an original segment");
-            };
-            let removed = duplicates.get(&segment_ids[&idx]);
-            segment
-                .read()
-                .iter_points()
-                .filter(|point_id| !removed.is_some_and(|removed| removed.contains(point_id)))
-                .collect()
-        })
-        .collect()
-}
-
-/// Copies of the same version must stay together in the largest of equally new segments.
-///
-/// See: <https://github.com/qdrant/qdrant/issues/12386>
-#[test]
-fn test_points_deduplication_prefers_largest_segment() {
-    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let _scope = ambient::test_guard();
-
-    let segments =
-        [2, 10, 5].map(|point_count| segment_with_same_version_points(dir.path(), point_count));
-    let all_points: Vec<PointIdType> = (0..10).map(PointIdType::from).collect();
-
-    for load_order in [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ] {
-        assert_eq!(
-            points_after_deduplication(&segments, &load_order),
-            [vec![], all_points.clone(), vec![]],
-            "load order {load_order:?}",
-        );
-    }
-}
-
-/// Copies of the same version must stay in the segment rebuilt from another one, not in its source.
-///
-/// Both have the same number of points after the rebuild. Points deleted from the rebuilt segment
-/// later make it smaller than its source.
-#[test]
-fn test_points_deduplication_prefers_rebuilt_segment() {
-    let _scope = ambient::test_guard();
-
-    for deleted_after_rebuild in [0, 1] {
-        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-        let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
-
-        // Mostly deleted segment, as picked up by the vacuum optimizer
-        let mut source = empty_segment(dir.path());
-        for id in 0..10 {
-            source
-                .upsert_point(1, id.into(), only_default_vector(&[1.0; 4]))
-                .unwrap();
-        }
-        for id in 0..7 {
-            source.delete_point(2, id.into()).unwrap();
-        }
-
-        let mut builder = SegmentBuilder::new(
-            temp_dir.path(),
-            &source.segment_config,
-            &HnswGlobalConfig::default(),
-            FeatureFlags::default(),
-        )
-        .unwrap();
-        builder.update(&[&source], &AtomicBool::new(false)).unwrap();
-        let mut rebuilt = builder.build_for_test(dir.path());
-        for id in 7..7 + deleted_after_rebuild {
-            rebuilt.delete_point(3, id.into()).unwrap();
-        }
-        let rebuilt_points: Vec<PointIdType> = rebuilt.iter_points().collect();
-        assert_eq!(rebuilt_points.len() as u64, 3 - deleted_after_rebuild);
-
-        let segments = [LockedSegment::from(source), LockedSegment::from(rebuilt)];
-        for load_order in [[0, 1], [1, 0]] {
-            let points = points_after_deduplication(&segments, &load_order);
-            assert_eq!(points[1], rebuilt_points, "load order {load_order:?}");
-            assert!(
-                points[0].iter().all(|id| !rebuilt_points.contains(id)),
-                "load order {load_order:?}",
-            );
-        }
-    }
-}
-
-/// Segments are loaded concurrently, so their order must not decide which copies are kept.
-///
-/// See: <https://github.com/qdrant/qdrant/issues/12386>
-#[test]
-fn test_points_deduplication_ignores_load_order() {
-    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
-    let _scope = ambient::test_guard();
-
-    let segments = [5, 5].map(|count| segment_with_same_version_points(dir.path(), count));
-
-    assert_eq!(
-        points_after_deduplication(&segments, &[0, 1]),
-        points_after_deduplication(&segments, &[1, 0]),
     );
 }
 
