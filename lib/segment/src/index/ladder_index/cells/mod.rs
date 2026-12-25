@@ -6,9 +6,11 @@
 //! - [`divide`] splits the records of every leaf into cells at build and orders them by cell.
 //! - [`CellCodes`] holds the coded centers: 2 bits along each of the first principal directions, of
 //!   the center less the decoded code of its leaf.
-//! - [`Cells`] is the table a search keeps in RAM, and its file.
-//! - [`Cells::choose`] picks the cells a query reads, [`Cells::choose_listed`] the records of the
-//!   points of a filter.
+//! - [`Cells`] is the table a search keeps in RAM, and its file, which holds the codes too.
+//! - [`CellTable`] is both of them. The codes of a small table are read at open. Those of a large one
+//!   are read by the searches, as far as they need them, and then in the background.
+//! - [`CellTable::choose`] picks the cells a query reads, [`CellTable::choose_listed`] the records of
+//!   the points of a filter.
 //!
 //! The file is optional. The records of a leaf have no order of their own, so an index with cells
 //! can be searched by whole leaves too.
@@ -18,8 +20,10 @@ mod choose;
 mod codes;
 mod divide;
 mod listed;
+mod open;
 mod passing;
 mod scores;
+mod source;
 mod stop;
 mod strays;
 mod table;
@@ -28,9 +32,10 @@ pub use self::choose::{CellQuery, Chosen};
 pub use self::codes::cell_dirs;
 pub use self::divide::{Divided, divide};
 pub use self::listed::Listed;
+pub use self::open::CellTable;
 pub use self::passing::{CellPoints, Passes, Passing};
 pub use self::stop::Budget;
-pub use self::table::Cells;
+pub use self::table::Shape;
 
 /// Records of a cell on average, unless the build is told otherwise.
 ///
@@ -62,14 +67,38 @@ pub struct Spread {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use common::universal_io::{MmapFile, MmapFs};
+    use tempfile::TempDir;
+
     use super::super::codes::Coder;
+    use super::super::env::{CellTableKnobs, RestOfCodes};
     use super::super::leaves::lay_out;
     use super::super::leaves::tests::blobs;
     use super::super::pca::{dot, pca};
     use super::super::points::Matrix;
     use super::super::rng::Rng;
     use super::super::router::Router;
+    use super::source::CodeSource;
+    use super::table::Cells;
     use super::*;
+
+    /// The same table, its codes read by every search leaf by leaf.
+    fn in_parts(cells: &Cells, codes: &[u8], shape: &Shape<'_>) -> (TempDir, CellTable<MmapFile>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cells");
+        fs_err::write(&path, cells.to_bytes(codes)).unwrap();
+        let knobs = CellTableKnobs {
+            at_open_bytes: 0,
+            gap_bytes: 0,
+            leaves_at_once: 1,
+            rest: RestOfCodes::Never,
+        };
+        let table = CellTable::open_with(&MmapFs, &path, *shape, &knobs).unwrap();
+        let table = table.expect("the table");
+        assert!(table.cells == *cells);
+        assert!(matches!(table.codes, CodeSource::Stored(_)));
+        (dir, table)
+    }
 
     /// Cells of a small base: they keep the records of every leaf, do not depend on the threads,
     /// and for the price of a few whole leaves hold more of the nearest points than those leaves.
@@ -116,7 +145,7 @@ mod tests {
             };
             let divided = in_pool(1);
             assert!(divided == in_pool(5));
-            let (records, cells) = divided;
+            let (records, (cells, codes)) = divided;
             let sorted = |leaf: &[u32]| {
                 let mut leaf = leaf.to_vec();
                 leaf.sort_unstable();
@@ -130,9 +159,16 @@ mod tests {
                 offsets.push(offsets.last().unwrap() + leaf.len() as u32);
             }
             let records = records.concat();
-            let read =
-                Cells::from_bytes(&cells.to_bytes(), cell_dirs(coder.coded()), &offsets).unwrap();
-            assert!(read == cells);
+            let shape = Shape {
+                dirs: cell_dirs(coder.coded()),
+                cells: cells.count(),
+                leaf_offsets: &offsets,
+            };
+            let read = Cells::from_bytes(&cells.to_bytes(&codes), shape).unwrap();
+            assert!(read == (cells, codes));
+            let (cells, codes) = read;
+            let (_dir, in_parts) = in_parts(&cells, &codes, &shape);
+            let table = CellTable::<MmapFile>::in_ram(cells, codes);
 
             let (mut by_leaves, mut by_cells) = (0usize, 0usize);
             // Shares of the wanted records and the leaves scored at first
@@ -173,10 +209,13 @@ mod tests {
                         wanted: 2.0 * TOP as f64,
                         coverage,
                     };
-                    *found += held(&cells.choose(&query, first_leaves, budget, None).ranges);
+                    let chosen = table.choose(&query, first_leaves, budget, None).unwrap();
+                    let parts = in_parts.choose(&query, first_leaves, budget, None).unwrap();
+                    assert_eq!(parts, chosen);
+                    *found += held(&chosen.ranges);
                 }
                 // More than the price of the best leaves allows
-                let chosen = cells
+                let chosen = table
                     .choose(
                         &query,
                         6 * PROBE,
@@ -188,6 +227,7 @@ mod tests {
                         },
                         None,
                     )
+                    .unwrap()
                     .ranges;
                 assert!(chosen.iter().all(|(first, end)| first < end));
                 assert!(chosen.windows(2).all(|pair| pair[0].1 < pair[1].0));
@@ -216,7 +256,7 @@ mod tests {
                     }
                 }
             }
-            let cell_points = CellPoints::new(&own_records, &cells);
+            let cell_points = CellPoints::new(&own_records, &table.cells);
             let (mut by_points, mut by_share) = (0usize, 0usize);
             for query in queries.chunks_exact(dim) {
                 let score = |i: u32| dot(query, &rows[i as usize * dim..(i as usize + 1) * dim]);
@@ -249,7 +289,7 @@ mod tests {
                         wanted,
                         coverage: 0.95,
                     };
-                    let Chosen { ranges, care } = cells.choose(&query, 2, budget, passing);
+                    let Chosen { ranges, care } = table.choose(&query, 2, budget, passing).unwrap();
                     assert_eq!(care > 1.0, passing.is_some(), "{care}");
                     let read: ahash::AHashSet<u32> = ranges
                         .iter()
@@ -273,7 +313,7 @@ mod tests {
 
             // A tenth of the records, as a filter leaves them
             let listed_records: Vec<u32> = (0..records.len() as u32).step_by(10).collect();
-            let listed = Listed::new(listed_records.iter().rev().copied().collect(), &cells);
+            let listed = Listed::new(listed_records.iter().rev().copied().collect(), &table.cells);
             let budget = Budget {
                 request: 50.0,
                 cost: 7000.0,
@@ -296,7 +336,10 @@ mod tests {
                     leaf_scores: &leaf_scores,
                     tree: coder.tree(),
                 };
-                let ranges = cells.choose_listed(&query, &listed, 1000, budget).ranges;
+                let chosen = table.choose_listed(&query, &listed, 1000, budget).unwrap();
+                let parts = in_parts.choose_listed(&query, &listed, 1000, budget);
+                assert_eq!(parts.unwrap(), chosen);
+                let ranges = chosen.ranges;
                 assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
                 // A range starts and ends with a listed record
                 assert!(ranges.iter().all(|(a, b)| a % 10 == 0 && (b - 1) % 10 == 0));
@@ -359,7 +402,8 @@ mod tests {
             tree: coder.tree(),
             cell_records: 20,
         };
-        let cells = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+        let (cells, codes) = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+        let table = CellTable::<MmapFile>::in_ram(cells, codes);
         let records = records.concat();
         let mut found = 0usize;
         for query in queries.chunks_exact(dim) {
@@ -367,7 +411,7 @@ mod tests {
             let mut nearest: Vec<u32> = (0..count as u32).collect();
             nearest.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
             let dots = coder.dots(query, coder.coded());
-            let ranges = cells
+            let ranges = table
                 .choose(
                     &CellQuery {
                         dots: &dots,
@@ -384,6 +428,7 @@ mod tests {
                     },
                     None,
                 )
+                .unwrap()
                 .ranges;
             let read: ahash::AHashSet<u32> = ranges
                 .iter()
@@ -444,7 +489,8 @@ mod tests {
                 tree: coder.tree(),
                 cell_records: 9,
             };
-            let cells = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+            let (cells, codes) = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+            let table = CellTable::<MmapFile>::in_ram(cells, codes);
             let total: usize = records.iter().map(Vec::len).sum();
             let query = &rows[..dim];
             let dots = coder.dots(query, coder.coded());
@@ -461,10 +507,11 @@ mod tests {
                 wanted: 25.0,
                 coverage: 0.99,
             };
-            let ranges = cells.choose(&query, 6, budget, None).ranges;
+            let ranges = table.choose(&query, 6, budget, None).unwrap().ranges;
             // Something is read for a filter even when the scores say nothing
-            let listed = Listed::new((0..total as u32).step_by(7).collect(), &cells);
-            let of_listed = cells.choose_listed(&query, &listed, 100, budget).ranges;
+            let listed = Listed::new((0..total as u32).step_by(7).collect(), &table.cells);
+            let of_listed = table.choose_listed(&query, &listed, 100, budget).unwrap();
+            let of_listed = of_listed.ranges;
             assert!(!of_listed.is_empty(), "{name}");
             let cost: u32 = of_listed.iter().map(|(first, end)| end - first + 100).sum();
             assert!(cost <= 500, "{name}: {cost}");
@@ -475,7 +522,11 @@ mod tests {
                     .all(|&(first, end)| first < end && end as usize <= total),
                 "{name}"
             );
-            println!("{name}: {} cells, {} ranges", cells.count(), ranges.len());
+            println!(
+                "{name}: {} cells, {} ranges",
+                table.cells.count(),
+                ranges.len()
+            );
         }
     }
 }

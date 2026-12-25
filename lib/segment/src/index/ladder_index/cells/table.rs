@@ -1,4 +1,6 @@
-use super::codes::{CellCodes, code_bytes};
+use std::ops::Range;
+
+use super::codes::code_bytes;
 use super::{GROUPS, Spread};
 
 const MAGIC: [u8; 8] = *b"LDRCELL1";
@@ -9,7 +11,8 @@ const WIDE: u8 = u8::MAX;
 /// Steps of the logarithm of a variance.
 const VARIANCE_STEPS: f32 = 255.0;
 
-/// The cells of all leaves, as a search keeps them in RAM.
+/// The cells of all leaves, as a search keeps them in RAM. Their codes are apart, see
+/// [`CodeSource`](super::source::CodeSource).
 ///
 /// The file, little-endian: the header, the scale of every direction, the logarithms of the
 /// smallest and the largest variance, the factors of the groups (all `f32`), the cells of every
@@ -21,11 +24,33 @@ pub struct Cells {
     pub(super) first_cell: Vec<u32>,
     /// Cell `c` holds the records `first_record[c]..first_record[c + 1]`.
     pub(super) first_record: Vec<u32>,
-    pub(super) codes: CellCodes,
+    /// The scales of the codes, see [`CellCodes`](super::codes::CellCodes).
+    pub(super) scales: Vec<f32>,
     /// Per cell the step of its variance.
     variances: Vec<u8>,
     variance_ends: [f32; 2],
     pub(super) factors: [f32; GROUPS],
+}
+
+/// What an index tells of its table of cells.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape<'a> {
+    /// Directions the cells are coded along.
+    pub dirs: usize,
+    pub cells: usize,
+    /// The first record of every leaf, and the end of the last one.
+    pub leaf_offsets: &'a [u32],
+}
+
+impl Shape<'_> {
+    /// The bytes of the codes in the file. All that is before them and after them is read at open.
+    pub(super) fn codes_in_file(&self) -> Range<usize> {
+        let floats = self.dirs + 2 + GROUPS;
+        let leaves = self.leaf_offsets.len().saturating_sub(1);
+        let head = HEADER_BYTES + floats * size_of::<f32>() + leaves * size_of::<u16>();
+        let start = head + self.cells * 2;
+        start..start + self.cells * code_bytes(self.dirs)
+    }
 }
 
 /// `0`, then the running sums.
@@ -41,7 +66,7 @@ fn running_sums(counts: impl Iterator<Item = u32>) -> Vec<u32> {
 
 impl Cells {
     /// `cells` holds the cells of every leaf, `counts` the records of every cell.
-    pub fn new(cells: &[u16], counts: Vec<u16>, codes: CellCodes, spread: Spread) -> Self {
+    pub fn new(cells: &[u16], counts: Vec<u16>, scales: Vec<f32>, spread: Spread) -> Self {
         let Spread { variances, factors } = spread;
         let logs: Vec<f32> = variances.iter().map(|v| v.max(1e-30).ln()).collect();
         let (low, high) = logs
@@ -53,7 +78,7 @@ impl Cells {
         Self {
             first_cell: running_sums(cells.iter().map(|&n| u32::from(n))),
             first_record: running_sums(counts.iter().map(|&n| u32::from(n))),
-            codes,
+            scales,
             variances: logs
                 .iter()
                 .map(|x| ((x - low) / width * VARIANCE_STEPS).round() as u8)
@@ -75,6 +100,11 @@ impl Cells {
         self.first_cell.len() - 1
     }
 
+    /// The cells of leaf `leaf`.
+    pub(super) fn cells_of(&self, leaf: usize) -> Range<usize> {
+        self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize
+    }
+
     /// Records of leaf `leaf`.
     pub(super) fn records_of(&self, leaf: usize) -> u32 {
         let first = |leaf: usize| self.first_record[self.first_cell[leaf] as usize];
@@ -91,15 +121,15 @@ impl Cells {
         usize::from(self.variances[cell])
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_BYTES + self.ram_bytes());
+    /// The file; `codes` are those of the cells.
+    pub fn to_bytes(&self, codes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_BYTES + self.ram_bytes() + codes.len());
         out.extend_from_slice(&MAGIC);
         let leaves = self.first_cell.len() - 1;
-        for value in [self.codes.dirs(), leaves, self.count()] {
+        for value in [self.scales.len(), leaves, self.count()] {
             out.extend_from_slice(&(value as u32).to_le_bytes());
         }
         let floats = self
-            .codes
             .scales
             .iter()
             .chain(&self.variance_ends)
@@ -110,7 +140,7 @@ impl Cells {
         let counts = || self.first_record.windows(2).map(|w| w[1] - w[0]);
         out.extend(counts().map(|n| n.min(u32::from(WIDE)) as u8));
         out.extend_from_slice(&self.variances);
-        out.extend_from_slice(&self.codes.data);
+        out.extend_from_slice(codes);
         out.extend(
             counts()
                 .filter(|&n| n >= u32::from(WIDE))
@@ -119,11 +149,23 @@ impl Cells {
         out
     }
 
-    /// The table from the bytes of [`Self::to_bytes`], for an index whose leaves hold the records
-    /// `leaf_offsets` and whose cells are coded along `dirs` directions. `None` if the bytes are
-    /// not that.
-    pub fn from_bytes(bytes: &[u8], dirs: usize, leaf_offsets: &[u32]) -> Option<Self> {
-        let mut rest = bytes;
+    /// The table and the codes from the bytes of [`Self::to_bytes`]. `None` if the bytes are not a
+    /// table of this `shape`.
+    pub fn from_bytes(bytes: &[u8], shape: Shape<'_>) -> Option<(Self, Vec<u8>)> {
+        let codes = shape.codes_in_file();
+        let (head, rest) = bytes.split_at_checked(codes.start)?;
+        let (codes, wide) = rest.split_at_checked(codes.len())?;
+        Some((Self::from_parts(head, wide, shape)?, codes.to_vec()))
+    }
+
+    /// The same from what the file holds before the codes and after them.
+    pub(super) fn from_parts(head: &[u8], wide: &[u8], shape: Shape<'_>) -> Option<Self> {
+        let Shape {
+            dirs,
+            cells: count,
+            leaf_offsets,
+        } = shape;
+        let mut rest = head;
         let mut take = |len: usize| {
             let (part, tail) = rest.split_at_checked(len)?;
             rest = tail;
@@ -143,19 +185,19 @@ impl Cells {
         if take(MAGIC.len())? != MAGIC
             || u32_of(take(4)?)? as usize != dirs
             || u32_of(take(4)?)? as usize != leaves
+            || u32_of(take(4)?)? as usize != count
         {
             return None;
         }
-        let count = u32_of(take(4)?)? as usize;
         let scales = f32s(take(dirs * 4)?);
         let variance_ends: [f32; 2] = f32s(take(2 * 4)?).try_into().ok()?;
         let factors: [f32; GROUPS] = f32s(take(GROUPS * 4)?).try_into().ok()?;
         let cells = u16s(take(leaves * 2)?);
         let counts = take(count)?;
         let variances = take(count)?.to_vec();
-        let data = take(count.checked_mul(code_bytes(dirs))?)?.to_vec();
-        let wide = u16s(take(counts.iter().filter(|&&n| n == WIDE).count() * 2)?);
+        let wide_count = counts.iter().filter(|&&n| n == WIDE).count();
         if !rest.is_empty()
+            || wide.len() != wide_count * size_of::<u16>()
             || scales
                 .iter()
                 .chain(&factors)
@@ -166,7 +208,7 @@ impl Cells {
         }
 
         let first_cell = running_sums(cells.iter().map(|&n| u32::from(n)));
-        let mut wide = wide.into_iter();
+        let mut wide = u16s(wide).into_iter();
         let first_record = running_sums(counts.iter().map(|&n| match n {
             WIDE => wide.next().map_or(0, u32::from),
             n => u32::from(n),
@@ -180,7 +222,7 @@ impl Cells {
         agrees.then_some(Self {
             first_cell,
             first_record,
-            codes: CellCodes { scales, data },
+            scales,
             variances,
             variance_ends,
             factors,
@@ -189,9 +231,8 @@ impl Cells {
 
     /// Heap bytes.
     pub fn ram_bytes(&self) -> usize {
-        (self.first_cell.len() + self.first_record.len() + self.codes.scales.len()) * 4
+        (self.first_cell.len() + self.first_record.len() + self.scales.len()) * 4
             + self.variances.len()
-            + self.codes.data.len()
     }
 }
 
@@ -199,6 +240,7 @@ impl Cells {
 mod tests {
     use super::super::super::rng::{Rng, gaussian};
     use super::super::super::tree::Tree;
+    use super::super::codes::CellCodes;
     use super::*;
 
     #[test]
@@ -215,21 +257,38 @@ mod tests {
             factors: std::array::from_fn(|g| 1.0 + g as f32),
         };
         let codes = CellCodes::build(&centers, &counts, dirs, &Tree::build());
-        let table = Cells::new(&cells, counts, codes, spread.clone());
+        let CellCodes { scales, data } = codes;
+        let count = counts.len();
+        let table = Cells::new(&cells, counts, scales, spread.clone());
         let leaf_offsets = [0u32, 561, 816, 1729];
-        let bytes = table.to_bytes();
-        let read = Cells::from_bytes(&bytes, dirs, &leaf_offsets).expect("the table");
+        let shape = Shape {
+            dirs,
+            cells: count,
+            leaf_offsets: &leaf_offsets,
+        };
+        let bytes = table.to_bytes(&data);
+        let (read, read_data) = Cells::from_bytes(&bytes, shape).expect("the table");
         assert!(read == table);
+        assert!(read_data == data);
+        assert_eq!(bytes[shape.codes_in_file()], data);
         let variances = read.variance_table();
         for (cell, want) in spread.variances.iter().enumerate() {
             let got = variances[read.variance_step(cell)];
             assert!((got / want - 1.0).abs() < 0.01, "{got} for {want}");
         }
         // Another index, a cut file, a longer one
-        assert!(Cells::from_bytes(&bytes, dirs + 1, &leaf_offsets).is_none());
-        assert!(Cells::from_bytes(&bytes, dirs, &[0, 560, 816, 1729]).is_none());
-        assert!(Cells::from_bytes(&bytes[..bytes.len() - 1], dirs, &leaf_offsets).is_none());
-        let longer = [bytes.as_slice(), &[0]].concat();
-        assert!(Cells::from_bytes(&longer, dirs, &leaf_offsets).is_none());
+        let is_read = |bytes: &[u8], shape: Shape<'_>| Cells::from_bytes(bytes, shape).is_some();
+        assert!(!is_read(&bytes, Shape { dirs: 38, ..shape }));
+        assert!(!is_read(&bytes, Shape { cells: 7, ..shape }));
+        let leaf_offsets = &[0, 560, 816, 1729];
+        assert!(!is_read(
+            &bytes,
+            Shape {
+                leaf_offsets,
+                ..shape
+            }
+        ));
+        assert!(!is_read(&bytes[..bytes.len() - 1], shape));
+        assert!(!is_read(&[bytes.as_slice(), &[0]].concat(), shape));
     }
 }

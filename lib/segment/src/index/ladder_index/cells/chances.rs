@@ -1,7 +1,7 @@
-use std::ops::Range;
 use std::sync::LazyLock;
 
 use super::choose::CellQuery;
+use super::codes::cell_scores;
 use super::divide::mean_and_spread;
 use super::scores::CellScores;
 use super::table::Cells;
@@ -23,7 +23,7 @@ const MOST_STEPS: usize = 64;
 /// Scores cells for one query.
 pub(super) struct Scorer<'a> {
     cells: &'a Cells,
-    above: CellScores<'a>,
+    above: CellScores,
     /// One over the spread of the scores of a cell, by the group of its score and the step of its
     /// variance.
     sharpness: [[f32; 256]; GROUPS],
@@ -68,7 +68,7 @@ impl<'a> Scorer<'a> {
         let (middle, width) = mean_and_spread(leaf_scores.iter().copied().zip(weights));
         Self {
             cells,
-            above: cells.codes.scores(dots, tree),
+            above: cell_scores(&cells.scales, dots, tree),
             sharpness: cells.factors.map(|factor| {
                 let of_variance =
                     |variance: f32| ((variance * factor).sqrt() * length).max(f32::MIN_POSITIVE);
@@ -80,9 +80,9 @@ impl<'a> Scorer<'a> {
         }
     }
 
-    /// The scores of the cells `cells` of leaf `leaf`.
-    pub(super) fn scores(&self, leaf: usize, cells: Range<usize>, scores: &mut Vec<f32>) {
-        self.above.above_leaf(cells, scores);
+    /// The scores of cells of leaf `leaf` by their `codes`.
+    pub(super) fn scores(&self, leaf: usize, codes: &[u8], scores: &mut Vec<f32>) {
+        self.above.above_leaf(codes, scores);
         scores
             .iter_mut()
             .for_each(|score| *score += self.leaf_scores[leaf]);

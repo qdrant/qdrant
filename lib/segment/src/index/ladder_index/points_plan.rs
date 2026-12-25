@@ -9,7 +9,7 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UniversalRead};
 
-use super::cells::{Budget, Cells, Listed};
+use super::cells::{Budget, Listed};
 use super::config::PointMap;
 use super::data::LadderData;
 use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
@@ -30,7 +30,7 @@ const MOST_CODES_PER_POINT: usize = 4;
 const POOL_PER_WANTED: usize = 4;
 
 /// How a search among listed points goes.
-pub(super) enum PointsPlan<'a> {
+pub(super) enum PointsPlan {
     /// The points are few, or a few runs of them: their final records are read, whatever their
     /// leaves.
     Finals(Vec<PointOffsetType>),
@@ -39,7 +39,7 @@ pub(super) enum PointsPlan<'a> {
     Codes(ListedCodes),
     /// The points are scattered, and their records are known. Every query reads the records of the
     /// points that are likely near it.
-    Records(ListedRecords<'a>),
+    Records(ListedRecords),
     /// As the one before, in an index that does not know the records. Every query probes the
     /// leaves that hold the points, or reads the stage codes of the points of the best leaves by
     /// offset.
@@ -54,8 +54,7 @@ pub(super) struct ListedCodes {
 }
 
 /// The points of a filter, and where their records are.
-pub(super) struct ListedRecords<'a> {
-    pub(super) cells: &'a Cells,
+pub(super) struct ListedRecords {
     pub(super) listed: Listed,
     /// The points by offset.
     bits: BitVec,
@@ -116,10 +115,14 @@ impl<S: UniversalRead> LadderData<S> {
         knobs: &LadderSearchKnobs,
         filter_knobs: &LadderFilterKnobs,
         limits: &Limits,
-    ) -> OperationResult<PointsPlan<'_>> {
+    ) -> OperationResult<PointsPlan> {
         // What picks the records to read, in an index that knows those of the points
         let cells = match self.config.point_map {
-            PointMap::Records => self.cells.as_ref().filter(|_| knobs.cell_pool > 0),
+            PointMap::Records => self
+                .cells
+                .as_ref()
+                .filter(|_| knobs.cell_pool > 0)
+                .map(|table| &table.cells),
             PointMap::Leaves => None,
         };
         let candidates = (top as f64 / passing).ceil() as usize;
@@ -169,7 +172,6 @@ impl<S: UniversalRead> LadderData<S> {
             && let Some(records) = self.records_of_points(&points)?
         {
             return Ok(PointsPlan::Records(ListedRecords {
-                cells,
                 listed: Listed::new(records, cells),
                 bits: bits_of(&points),
                 // Of the points of the filter as many as the first look of a search without one is
@@ -215,7 +217,7 @@ impl<S: UniversalRead> LadderData<S> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn listed_candidates(
         &self,
-        plan: &PointsPlan<'_>,
+        plan: &PointsPlan,
         query: &[f32],
         top: usize,
         knobs: &LadderSearchKnobs,

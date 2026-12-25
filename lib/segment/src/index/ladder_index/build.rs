@@ -142,13 +142,13 @@ where
                 tree: coder.tree(),
                 cell_records,
             };
-            let cells = divide(&points, &mut records, &by, SEED, stopped)?;
+            let (cells, codes) = divide(&points, &mut records, &by, SEED, stopped)?;
             log::debug!(
                 "ladder build: {} cells in {:.1} s",
                 cells.count(),
                 cells_started.elapsed().as_secs_f64()
             );
-            Some(cells)
+            Some((cells, codes))
         }
         None => None,
     };
@@ -175,9 +175,9 @@ where
     atomic_save(&path.join(LADDER_ROUTER_FILE), |writer| {
         writer.write_all(&router.to_hot_bytes())
     })?;
-    if let Some(cells) = &cells {
+    if let Some((cells, codes)) = &cells {
         atomic_save(&path.join(LADDER_CELLS_FILE), |writer| {
-            writer.write_all(&cells.to_bytes())
+            writer.write_all(&cells.to_bytes(codes))
         })?;
     }
     atomic_save(&path.join(LADDER_CENTROIDS_FILE), |writer| {
@@ -275,7 +275,7 @@ where
         final_nesting,
         final_code_bytes: final_coder.code_bytes(),
         final_slots,
-        cell_count: cells.as_ref().map_or(0, |cells| cells.count()),
+        cell_count: cells.as_ref().map_or(0, |(cells, _)| cells.count()),
         point_map,
     };
     config.save(&LadderConfig::get_config_path(path))?;

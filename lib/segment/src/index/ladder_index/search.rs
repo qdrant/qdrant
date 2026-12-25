@@ -131,7 +131,7 @@ enum FilterPlan<'a, P> {
     Unfiltered,
     /// The points that pass are listed, or those that pass the conditions worth listing.
     Points {
-        plan: PointsPlan<'a>,
+        plan: PointsPlan,
         rest: Option<Box<YetToAsk<'a, P>>>,
     },
     /// The points are too many to look their records up: more is read, as many times as the filter
@@ -149,7 +149,7 @@ struct YetToAsk<'a, P> {
     points: Vec<PointOffsetType>,
     filter: SplitFilter<'a, P>,
     /// The plan for the points that pass everything, once the other conditions had to be listed.
-    all_listed: OnceCell<PointsPlan<'a>>,
+    all_listed: OnceCell<PointsPlan>,
 }
 
 /// What a look at the index ends with.
@@ -174,7 +174,7 @@ pub(super) enum LeafChoice<'a> {
     /// These.
     These(Vec<u32>),
     /// Not whole leaves but the records of the points of a filter.
-    Records(&'a ListedRecords<'a>),
+    Records(&'a ListedRecords),
 }
 
 /// A point scored from its final record.
@@ -243,7 +243,7 @@ impl<S: UniversalRead> LadderData<S> {
         let read = match leaves {
             LeafChoice::These(leaves) => self.records_of_leaves(leaves),
             LeafChoice::Records(listed) => {
-                let chosen = self.listed_records(query, &dots, listed, thinned);
+                let chosen = self.listed_records(query, &dots, listed, thinned)?;
                 care = chosen.care;
                 chosen.ranges
             }
@@ -268,7 +268,7 @@ impl<S: UniversalRead> LadderData<S> {
                     budget.wanted /= passing;
                 }
                 let chosen =
-                    self.best_cells(query, &dots, first_leaves, budget, passing_points.as_ref());
+                    self.best_cells(query, &dots, first_leaves, budget, passing_points.as_ref())?;
                 if chosen.ranges.is_empty() {
                     self.records_of_leaves(best(probe))
                 } else {
@@ -383,12 +383,12 @@ impl<S: UniversalRead> LadderData<S> {
         first_leaves: usize,
         budget: Budget,
         passing: Option<&Passing<'_>>,
-    ) -> Chosen {
+    ) -> OperationResult<Chosen> {
         let Some(cells) = &self.cells else {
-            return Chosen::default();
+            return Ok(Chosen::default());
         };
         if first_leaves == 0 {
-            return Chosen::default();
+            return Ok(Chosen::default());
         }
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
         cells.choose(
@@ -410,11 +410,14 @@ impl<S: UniversalRead> LadderData<S> {
         &self,
         query: &[f32],
         dots: &[f32],
-        listed: &ListedRecords<'_>,
+        listed: &ListedRecords,
         thinned: f64,
-    ) -> Chosen {
+    ) -> OperationResult<Chosen> {
+        let Some(cells) = &self.cells else {
+            return Ok(Chosen::default());
+        };
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
-        listed.cells.choose_listed(
+        cells.choose_listed(
             &CellQuery {
                 dots,
                 length: dot(query, query).sqrt(),
@@ -547,7 +550,7 @@ pub(super) fn search<S, I, V, Q, P>(
     query_context: &VectorQueryContext,
 ) -> OperationResult<Vec<Vec<ScoredPointOffset>>>
 where
-    S: UniversalRead,
+    S: UniversalRead + 'static,
     I: IdTrackerRead,
     V: VectorStorageRead + RawScorerBuilder,
     Q: QuantizedVectorsRead,
@@ -726,7 +729,7 @@ where
         }
     };
 
-    vectors
+    let found = vectors
         .iter()
         .map(|&query| {
             let Some(dense) = dense_nearest(query) else {
@@ -780,7 +783,7 @@ where
                     (FilterPlanKind::Unfiltered, Picked::Candidates(candidates))
                 }
                 FilterPlan::Points { plan, rest } => {
-                    let look = |plan: &PointsPlan<'_>, ask: Option<Ask<'_>>| {
+                    let look = |plan: &PointsPlan, ask: Option<Ask<'_>>| {
                         data.listed_candidates(plan, dense, top, knobs, is_deleted, ask)
                     };
                     let question = rest
@@ -919,5 +922,7 @@ where
             }
             Ok(found.into_iter().map(|found| found.scored).collect())
         })
-        .collect()
+        .collect();
+    data.read_ahead();
+    found
 }

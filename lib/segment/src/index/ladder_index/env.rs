@@ -166,6 +166,67 @@ pub fn set_filter_knobs_for_test(knobs: LadderFilterKnobs) {
     *FILTER_KNOBS.write() = knobs;
 }
 
+const CELLS_AT_OPEN_BYTES_ENV: &str = "QDRANT_LADDER_CELLS_AT_OPEN_BYTES";
+const CELLS_GAP_BYTES_ENV: &str = "QDRANT_LADDER_CELLS_GAP_BYTES";
+const CELLS_LEAVES_AT_ONCE_ENV: &str = "QDRANT_LADDER_CELLS_LEAVES_AT_ONCE";
+const CELLS_REST_ENV: &str = "QDRANT_LADDER_CELLS_REST";
+
+/// How the codes of the cells get into RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellTableKnobs {
+    /// A table of cells of at most this many bytes is read whole at open. The codes of a larger one
+    /// are read by the searches, as far as they need them.
+    ///
+    /// A table of 5M points takes 24 MB, as long as the 4 rounds of reads on S3 Express One Zone. The
+    /// searches would read a third of it, in a round or two.
+    pub at_open_bytes: usize,
+    /// Codes between those of two leaves are read along when they are at most this many bytes: about
+    /// the price of a request.
+    pub gap_bytes: usize,
+    /// A search reads the codes of at least this many of the best leaves at once.
+    ///
+    /// It looks at the leaves in rounds of twice as many, and a round of reads takes as much time as
+    /// 6 MB. In 40M points of 512 dimensions the codes of 4,096 leaves take 15 MB, and two thirds of
+    /// the searches without a filter look at no more.
+    pub leaves_at_once: usize,
+    pub rest: RestOfCodes,
+}
+
+/// What happens to the codes that the first search did not need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestOfCodes {
+    /// They are read in the background after it.
+    InBackground,
+    /// Every search reads what it needs, unless that is most of them. To measure single searches.
+    Never,
+}
+
+static CELL_TABLE_KNOBS: LazyLock<RwLock<CellTableKnobs>> = LazyLock::new(|| {
+    let rest = match std::env::var(CELLS_REST_ENV).as_deref() {
+        Ok("never") => RestOfCodes::Never,
+        Ok(other) => {
+            log::warn!("ignoring {CELLS_REST_ENV}={other:?}");
+            RestOfCodes::InBackground
+        }
+        Err(_) => RestOfCodes::InBackground,
+    };
+    RwLock::new(CellTableKnobs {
+        at_open_bytes: env_usize(CELLS_AT_OPEN_BYTES_ENV, 30_000_000),
+        gap_bytes: env_usize(CELLS_GAP_BYTES_ENV, 64 << 10),
+        leaves_at_once: env_usize(CELLS_LEAVES_AT_ONCE_ENV, 4096),
+        rest,
+    })
+});
+
+pub fn cell_table_knobs() -> CellTableKnobs {
+    *CELL_TABLE_KNOBS.read()
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn set_cell_table_knobs_for_test(knobs: CellTableKnobs) {
+    *CELL_TABLE_KNOBS.write() = knobs;
+}
+
 /// `1` nests the final codes of an index built from now on in the stage records of the leaves.
 /// The final records get shorter, but a point can then be scored only with its leaf record.
 const FINAL_NESTED_ENV: &str = "QDRANT_LADDER_FINAL_NESTED";

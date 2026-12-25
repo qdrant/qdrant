@@ -1,7 +1,6 @@
-use std::ops::Range;
 use std::sync::OnceLock;
 
-use super::codes::{CellCodes, DIR_CELLS, DIRS_PER_BYTE, code_bytes};
+use super::codes::{DIR_CELLS, DIRS_PER_BYTE, code_bytes};
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -21,8 +20,9 @@ type Weights = [[i8; LINE]; DIRS_PER_BYTE];
 /// A query that finds little near it asks for those of all cells, so they are sums of products of
 /// small integers, the same with every kernel. What the rounding of the weights adds is lost next to
 /// what the codes leave out.
-pub struct CellScores<'a> {
-    codes: &'a CellCodes,
+pub struct CellScores {
+    /// Bytes of a code.
+    bytes: usize,
     lines: Vec<Weights>,
     levels: [u8; DIR_CELLS],
     /// A score is `offset + step * sum`.
@@ -50,18 +50,18 @@ fn kernels() -> Vec<Kernel> {
     all
 }
 
-impl<'a> CellScores<'a> {
-    /// `weights` are those of the directions of `codes`, and `values` what a field of a code stands
+impl CellScores {
+    /// `weights` are those of the directions of the codes, and `values` what a field of a code stands
     /// for.
-    pub fn new(codes: &'a CellCodes, weights: &[f32], values: [f32; DIR_CELLS]) -> Self {
+    pub fn new(weights: &[f32], values: [f32; DIR_CELLS]) -> Self {
         static KERNEL: OnceLock<Kernel> = OnceLock::new();
         let kernel = *KERNEL.get_or_init(|| kernels().pop().unwrap_or(Kernel::Portable));
         let most = |values: &[f32]| values.iter().fold(0f32, |most, x| most.max(x.abs()));
         let least = values.iter().copied().fold(f32::INFINITY, f32::min);
         let level = most(&values.map(|value| value - least)).max(f32::MIN_POSITIVE) / MOST_LEVEL;
         let weight = most(weights).max(f32::MIN_POSITIVE) / MOST_WEIGHT;
-        let mut lines =
-            vec![[[0i8; LINE]; DIRS_PER_BYTE]; code_bytes(weights.len()).div_ceil(LINE)];
+        let bytes = code_bytes(weights.len());
+        let mut lines = vec![[[0i8; LINE]; DIRS_PER_BYTE]; bytes.div_ceil(LINE)];
         let mut sum = 0f32;
         for (d, x) in weights.iter().enumerate() {
             let (byte, field) = (d / DIRS_PER_BYTE, d % DIRS_PER_BYTE);
@@ -70,7 +70,7 @@ impl<'a> CellScores<'a> {
             sum += rounded * weight;
         }
         Self {
-            codes,
+            bytes,
             lines,
             levels: values.map(|value| ((value - least) / level).round() as u8),
             offset: least * sum,
@@ -79,18 +79,17 @@ impl<'a> CellScores<'a> {
         }
     }
 
-    /// The scores of the cells `cells` above that of their leaf.
-    pub fn above_leaf(&self, cells: Range<usize>, scores: &mut Vec<f32>) {
+    /// The scores of the cells with these `codes` above that of their leaf.
+    pub fn above_leaf(&self, codes: &[u8], scores: &mut Vec<f32>) {
         let Self {
-            codes,
+            bytes,
             lines,
             levels,
             offset,
             step,
             kernel,
         } = self;
-        let bytes = code_bytes(codes.dirs());
-        let codes = &codes.data[cells.start * bytes..cells.end * bytes];
+        let bytes = *bytes;
         scores.clear();
         let each = |sum: i32| scores.push(offset + step * sum as f32);
         match kernel {
@@ -134,20 +133,17 @@ mod tests {
         let mut rng = Rng::new(17);
         for dirs in [3usize, 128, 150, 256] {
             let bytes = code_bytes(dirs);
-            let codes = CellCodes {
-                scales: vec![1.0; dirs],
-                data: (0..50 * bytes).map(|_| rng.below(256) as u8).collect(),
-            };
+            let codes: Vec<u8> = (0..50 * bytes).map(|_| rng.below(256) as u8).collect();
             // The largest products in all fields too
             for spread in [0, 200] {
                 let weights: Vec<f32> = (0..dirs)
                     .map(|_| 1.0 - rng.below(spread + 1) as f32 / 100.0)
                     .collect();
-                let mut scores = CellScores::new(&codes, &weights, [-1.5, -0.45, 0.45, 1.5]);
-                let of = |scores: &CellScores<'_>| {
+                let mut scores = CellScores::new(&weights, [-1.5, -0.45, 0.45, 1.5]);
+                let of = |scores: &CellScores| {
                     let (mut all, mut some) = (Vec::new(), Vec::new());
-                    scores.above_leaf(0..50, &mut all);
-                    scores.above_leaf(7..19, &mut some);
+                    scores.above_leaf(&codes, &mut all);
+                    scores.above_leaf(&codes[7 * bytes..19 * bytes], &mut some);
                     assert_eq!(all[7..19], some);
                     all
                 };

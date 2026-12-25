@@ -9,7 +9,7 @@ use common::universal_io::{
     CachedReadFs, OpenOptions, Populate, ReadRange, UniversalRead, UniversalReadFs, read_whole_via,
 };
 
-use super::cells::{CellPoints, Cells, cell_dirs};
+use super::cells::{CellPoints, CellTable, Shape, cell_dirs};
 use super::codes::Coder;
 use super::config::{
     LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
@@ -31,7 +31,7 @@ pub struct LadderData<S: UniversalRead> {
     /// Coded leaf centroids: what a search ranks the leaves by.
     pub(super) router: Router,
     /// The cells inside the leaves, if the index has them.
-    pub(super) cells: Option<Cells>,
+    pub(super) cells: Option<CellTable<S>>,
     /// Stage records by leaf.
     pub(super) records: S,
     /// Stage codes by point offset.
@@ -95,13 +95,15 @@ impl<S: UniversalRead> LadderData<S> {
 
     /// Schedule background prefetch of the files [`Self::open`] reads whole. The records are
     /// opened cold and read in pieces.
-    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) {
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) -> OperationResult<()>
+    where
+        S: 'static,
+    {
         fs.schedule_open(&LadderConfig::get_config_path(path), None, None);
         fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
-        // Optional: an index without cells does not open it
-        fs.schedule_open(&path.join(LADDER_CELLS_FILE), None, None);
+        CellTable::preopen(fs, &path.join(LADDER_CELLS_FILE))?;
         // One of the maps of points is there: which one the config tells
         for file in [
             LADDER_RECORDS_FILE,
@@ -112,6 +114,7 @@ impl<S: UniversalRead> LadderData<S> {
         ] {
             fs.schedule_open(&path.join(file), Some(records_open_options()), None);
         }
+        Ok(())
     }
 
     pub fn open(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<Self> {
@@ -210,18 +213,13 @@ impl<S: UniversalRead> LadderData<S> {
         }
 
         let cells = if cell_count > 0 {
-            let cells = read_whole_via(fs, path.join(LADDER_CELLS_FILE), |bytes| {
-                Ok(Cells::from_bytes(
-                    &bytes,
-                    cell_dirs(coder.coded()),
-                    &leaf_offsets,
-                ))
-            })?;
-            Some(
-                cells
-                    .filter(|cells| cells.count() == cell_count)
-                    .ok_or_else(|| corrupted(LADDER_CELLS_FILE))?,
-            )
+            let shape = Shape {
+                dirs: cell_dirs(coder.coded()),
+                cells: cell_count,
+                leaf_offsets: &leaf_offsets,
+            };
+            let cells = CellTable::open(fs, &path.join(LADDER_CELLS_FILE), shape)?;
+            Some(cells.ok_or_else(|| corrupted(LADDER_CELLS_FILE))?)
         } else {
             None
         };
@@ -322,16 +320,28 @@ impl<S: UniversalRead> LadderData<S> {
     /// The points whose own records are in every cell. The first call reads the map of points and
     /// keeps both in RAM. `None` if the index does not know the records or has no cells.
     pub(super) fn cell_points(&self) -> OperationResult<Option<&CellPoints>> {
-        let Some(cells) = &self.cells else {
+        let Some(table) = &self.cells else {
             return Ok(None);
         };
         match self.config.point_map {
             PointMap::Leaves => Ok(None),
             PointMap::Records => {
                 let map = self.point_map()?;
-                let points = self.cell_points.get_or_init(|| CellPoints::new(map, cells));
+                let points = self
+                    .cell_points
+                    .get_or_init(|| CellPoints::new(map, &table.cells));
                 Ok(Some(points))
             }
+        }
+    }
+
+    /// After a search: what the next ones may need is read in the background.
+    pub(super) fn read_ahead(&self)
+    where
+        S: 'static,
+    {
+        if let Some(table) = &self.cells {
+            table.read_rest();
         }
     }
 
@@ -346,7 +356,7 @@ impl<S: UniversalRead> LadderData<S> {
         (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
             + self.leaf_offsets.len() * size_of::<u32>()
             + self.router.ram_bytes()
-            + self.cells.as_ref().map_or(0, Cells::ram_bytes)
+            + self.cells.as_ref().map_or(0, CellTable::ram_bytes)
             + self.point_map.get().map_or(0, Vec::len) * size_of::<u32>()
             + self.cell_points.get().map_or(0, CellPoints::ram_bytes)
     }

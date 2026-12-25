@@ -1,8 +1,11 @@
+use common::universal_io::UniversalRead;
+
 use super::super::tree::Tree;
 use super::chances::{Floor, Groups, Scorer};
+use super::open::CellTable;
 use super::passing::Passing;
 use super::stop::{Budget, Reads, stop};
-use super::table::Cells;
+use crate::common::operation_error::OperationResult;
 
 /// Of the records a query is ready to miss, the share the last leaves scored may hold.
 const LAST_LEAVES_SHARE: f64 = 0.1;
@@ -31,7 +34,7 @@ pub struct CellQuery<'a> {
 }
 
 /// What a query reads.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Chosen {
     /// Records `(first, end)`, ascending. Empty when the scores say nothing (a query of zeros, for
     /// one).
@@ -49,7 +52,7 @@ struct Scored {
     first: usize,
 }
 
-impl Cells {
+impl<S: UniversalRead> CellTable<S> {
     /// The records to read, `(first, end)` ascending: at most one range of cells of every leaf, and
     /// what lies between two close ones. The cells of the `first_leaves` best leaves are scored, and
     /// of twice as many until the last ones hardly hold any of the wanted records.
@@ -62,14 +65,22 @@ impl Cells {
     /// With `passing`, only the records that pass count as wanted ones and are among those
     /// `budget` wants. They are paid for with the others of their cells. The fewer of the records
     /// around the query pass, next to all others, the more of the wanted ones it covers.
+    ///
+    /// Codes that are not in RAM are read, in a round for the first leaves and one for every time as
+    /// many more are scored.
     pub fn choose(
         &self,
         query: &CellQuery<'_>,
         first_leaves: usize,
         mut budget: Budget,
         passing: Option<&Passing<'_>>,
-    ) -> Chosen {
-        let leaves = self.leaves();
+    ) -> OperationResult<Chosen> {
+        let Self {
+            cells: table,
+            codes,
+        } = self;
+        let mut codes = codes.for_search(table.scales.len());
+        let leaves = table.leaves();
         let mut ranked: Vec<u32> = (0..leaves as u32).collect();
         let best_first = |a: &u32, b: &u32| {
             query.leaf_scores[*b as usize]
@@ -77,13 +88,15 @@ impl Cells {
                 .then(a.cmp(b))
         };
         // The chances of the cells of as many of the best leaves as matter
-        let scorer = Scorer::new(self, query);
+        let scorer = Scorer::new(table, query);
         let mut groups = Groups::default();
         let mut scored: Vec<Scored> = Vec::new();
         let mut next = first_leaves.clamp(1, leaves);
         // All records of every scored cell; `groups` counts those that pass
         let mut sizes: Vec<f32> = Vec::new();
         let everywhere = passing.map_or(1.0, |passing| passing.everywhere);
+        // The first of `ranked` are the best leaves: those the codes are at hand of
+        let mut at_hand = 0;
         // Leaves looked at, and the records of those that have no chance
         let mut looked = 0;
         let mut far = 0f64;
@@ -93,7 +106,18 @@ impl Cells {
         let mut scores = Vec::new();
         let chances = loop {
             let before = groups.len();
-            let rest = &mut ranked[looked..];
+            if at_hand < next {
+                let more = codes.leaves_to_read(next, leaves) - at_hand;
+                let rest = &mut ranked[at_hand..];
+                if more < rest.len() {
+                    rest.select_nth_unstable_by(more - 1, best_first);
+                }
+                let more = &mut rest[..more];
+                more.sort_unstable();
+                codes.read(more.iter().map(|&leaf| table.cells_of(leaf as usize)))?;
+                at_hand += more.len();
+            }
+            let rest = &mut ranked[looked..at_hand];
             let more = next - looked;
             looked = next;
             if more < rest.len() {
@@ -103,13 +127,13 @@ impl Cells {
             rest[..more].sort_unstable();
             for &leaf in &rest[..more] {
                 let leaf = leaf as usize;
-                let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
+                let cells = table.cells_of(leaf);
                 let from = groups.len();
                 let first = cells.start;
                 let mut may = false;
-                scorer.scores(leaf, cells.clone(), &mut scores);
+                scorer.scores(leaf, codes.of(cells.clone())?, &mut scores);
                 for (cell, &score) in cells.zip(&scores) {
-                    let records = (self.first_record[cell + 1] - self.first_record[cell]) as f32;
+                    let records = (table.first_record[cell + 1] - table.first_record[cell]) as f32;
                     // What passes of a cell without a chance does not matter
                     let mut share = everywhere;
                     may |= scorer.push_within(score, cell, &floor, &mut groups, || {
@@ -134,7 +158,7 @@ impl Cells {
                 });
             }
             let Some(chances) = groups.chances(budget.wanted, &mut floor) else {
-                return Chosen::default();
+                return Ok(Chosen::default());
             };
             if before == 0
                 && let Some(passing) = passing
@@ -177,8 +201,8 @@ impl Cells {
                     continue;
                 }
                 let range = (
-                    self.first_record[leaf.first + from],
-                    self.first_record[leaf.first + to],
+                    table.first_record[leaf.first + from],
+                    table.first_record[leaf.first + to],
                 );
                 let records = f64::from(range.1 - range.0);
                 reads.cost += records + budget.request;
@@ -193,10 +217,10 @@ impl Cells {
             .found
             .ranges;
         found.sort_unstable();
-        Chosen {
+        Ok(Chosen {
             ranges: join_near(&found, budget.request),
             care,
-        }
+        })
     }
 }
 

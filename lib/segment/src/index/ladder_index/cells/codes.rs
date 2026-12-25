@@ -15,7 +15,7 @@ pub(super) const DIRS_PER_BYTE: usize = 8 / DIR_BITS;
 pub struct CellCodes {
     /// Per direction, the root mean square of what the codes hold, over the records of the cells.
     pub scales: Vec<f32>,
-    /// [`Self::code_bytes`] per cell, the first direction in the low bits.
+    /// [`code_bytes`] per cell, the first direction in the low bits.
     pub data: Vec<u8>,
 }
 
@@ -76,19 +76,15 @@ impl CellCodes {
             );
         Self { scales, data }
     }
+}
 
-    pub fn dirs(&self) -> usize {
-        self.scales.len()
-    }
-
-    /// The scores of a query; `dots` are its products with at least [`Self::dirs`] principal
-    /// directions.
-    pub fn scores(&self, dots: &[f32], tree: &Tree) -> CellScores<'_> {
-        let values = std::array::from_fn(|v| tree.cent(DIR_BITS, (v << (LEVELS - DIR_BITS)) as u8));
-        let weights = dots.iter().zip(&self.scales);
-        let weights: Vec<f32> = weights.map(|(dot, scale)| dot * scale).collect();
-        CellScores::new(self, &weights, values)
-    }
+/// The scores of a query for codes with these `scales`; `dots` are its products with at least as many
+/// principal directions.
+pub(super) fn cell_scores(scales: &[f32], dots: &[f32], tree: &Tree) -> CellScores {
+    let values = std::array::from_fn(|v| tree.cent(DIR_BITS, (v << (LEVELS - DIR_BITS)) as u8));
+    let weights = dots.iter().zip(scales);
+    let weights: Vec<f32> = weights.map(|(dot, scale)| dot * scale).collect();
+    CellScores::new(&weights, values)
 }
 
 #[cfg(test)]
@@ -111,8 +107,8 @@ mod tests {
             assert_eq!(codes.data.len(), 700 * code_bytes(dirs));
             let query: Vec<f32> = (0..dirs).map(|_| gaussian(&mut rng) as f32).collect();
             let mut scores = Vec::new();
-            let table = codes.scores(&query, &tree);
-            table.above_leaf(0..700, &mut scores);
+            let table = cell_scores(&codes.scales, &query, &tree);
+            table.above_leaf(&codes.data, &mut scores);
             let (mut off, mut spread) = (0f32, 0f32);
             let (mut lost, mut energy) = (0f32, 0f32);
             for (cell, center) in centers.chunks_exact(dirs).enumerate() {

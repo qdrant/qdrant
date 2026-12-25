@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use super::config::{LadderConfig, PointMap};
 use super::env::{
-    LadderFilterKnobs, LadderSearchKnobs, WideAnswers, filter_knobs, search_knobs,
+    CellTableKnobs, LadderFilterKnobs, LadderSearchKnobs, RestOfCodes, WideAnswers,
+    cell_table_knobs, filter_knobs, search_knobs, set_cell_table_knobs_for_test,
     set_filter_knobs_for_test, set_search_knobs_for_test, with_ladder_enabled,
 };
 use super::search::{FilterPlanKind, filter_plan_counts};
@@ -540,6 +541,81 @@ fn ladder_replaces_hnsw_behind_the_switch() {
 
 /// Filters of several conditions. Whichever of them are listed and whichever the payload index is
 /// asked about, the points found pass all and are the nearest.
+/// The codes of the cells are read whole at open, or in parts by the searches: they find the same.
+#[test]
+fn codes_of_cells_are_read_at_open_or_by_searches() {
+    let _knobs = KNOBS.lock();
+    let _scope = ambient::test_guard();
+    let default_knobs = cell_table_knobs();
+    let default_filter = filter_knobs();
+    let mut rng = StdRng::seed_from_u64(78);
+    let centers: Vec<Vec<f32>> = (0..CENTERS)
+        .map(|_| (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect())
+        .collect();
+    let vectors = clustered(&mut rng, POINTS, &centers);
+    let queries = clustered(&mut rng, 10, &centers);
+    let segments_dir = Builder::new().prefix("ladder_segments").tempdir().unwrap();
+    let segment = with_ladder_enabled(|| build(&vectors, segments_dir.path()));
+    let path = segment.data_path();
+    // By the records of the points of a filter too
+    set_filter_knobs_for_test(LadderFilterKnobs {
+        narrow_bytes: 0,
+        ..default_filter
+    });
+    let group = serde_json::from_value::<Filter>(
+        json!({"must": [{"key": "group", "match": {"value": "g1"}}]}),
+    )
+    .unwrap();
+    let few_leaves = SearchParams {
+        hnsw_ef: Some(1),
+        ..Default::default()
+    };
+    let requests = [
+        (None, None),
+        (None, Some(&few_leaves)),
+        (Some(&group), None),
+        (Some(&group), Some(&few_leaves)),
+        (Some(&west_of(0.7)), Some(&few_leaves)),
+    ];
+    let expected: Vec<_> = requests
+        .iter()
+        .flat_map(|&(filter, params)| queries.iter().map(move |query| (query, filter, params)))
+        .map(|(query, filter, params)| search(&segment, query, filter, params))
+        .collect();
+
+    for (gap_bytes, leaves_at_once, rest) in [
+        (0, 1, RestOfCodes::Never),
+        (0, 1, RestOfCodes::InBackground),
+        (
+            default_knobs.gap_bytes,
+            default_knobs.leaves_at_once,
+            RestOfCodes::Never,
+        ),
+    ] {
+        set_cell_table_knobs_for_test(CellTableKnobs {
+            at_open_bytes: 0,
+            gap_bytes,
+            leaves_at_once,
+            rest,
+        });
+        let cold = ColdFs::new(&path);
+        let read_only =
+            ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
+        let mut expected = expected.iter();
+        for (filter, params) in requests {
+            for (index, query) in queries.iter().enumerate() {
+                let (found, cost) = cold.measure(|| search(&read_only, query, filter, params));
+                assert_eq!(Some(&found), expected.next());
+                if index == 0 {
+                    println!("{rest:?}, {leaves_at_once} leaves at once: first query {cost}");
+                }
+            }
+        }
+    }
+    set_cell_table_knobs_for_test(default_knobs);
+    set_filter_knobs_for_test(default_filter);
+}
+
 #[test]
 fn conditions_are_listed_or_asked_about() {
     let _knobs = KNOBS.lock();
