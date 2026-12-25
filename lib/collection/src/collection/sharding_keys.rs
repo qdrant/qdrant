@@ -87,7 +87,7 @@ impl Collection {
         // Adding shards to an existing key starts resharding. Keep its current routing
         // until SetReshardingState persists the state and installs the dual ring.
         if let Some(previous_ring) = previous_ring {
-            holder.rings.insert(shard_key, previous_ring);
+            holder.set_ring(shard_key, previous_ring);
         }
 
         Ok(())
@@ -129,6 +129,7 @@ impl Collection {
             self.search_runtime.clone(),
             self.optimizer_resource_budget.clone(),
             Some(init_state.unwrap_or(ReplicaState::Active)),
+            self.ring_cells.get(shard_id),
         )
         .await
     }

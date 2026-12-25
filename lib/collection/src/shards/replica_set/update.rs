@@ -1168,6 +1168,7 @@ mod tests {
             search_runtime,
             ResourceBudget::default(),
             None,
+            crate::shards::stray_point_filter::ShardRingCell::default(),
         )
         .await
         .unwrap()

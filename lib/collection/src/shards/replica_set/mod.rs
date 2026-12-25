@@ -55,6 +55,7 @@ use crate::shards::replica_set::clock_set::ClockSet;
 use crate::shards::shard::{PeerId, Shard, ShardId};
 use crate::shards::shard_config::ShardConfig;
 use crate::shards::shard_trait::ShardOperation as _;
+use crate::shards::stray_point_filter::{ShardRingCell, StrayPointFilter};
 use crate::shards::{remove_shard_initializing_flag, shard_initializing_flag_path};
 #[cfg(feature = "testing")]
 use crate::update_handler::Optimizer;
@@ -138,6 +139,8 @@ pub struct ShardReplicaSet {
     snapshot_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     /// Counts cleanup markers written for this shard, so a snapshot notices a mark while it runs
     pub(crate) cleanup_marks: Arc<AtomicU64>,
+    /// Handed to every local shard of this replica set
+    stray_filter: StrayPointFilter,
 }
 
 pub type AbortShardTransfer = Arc<dyn Fn(ShardTransfer, &str) + Send + Sync>;
@@ -168,7 +171,9 @@ impl ShardReplicaSet {
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
         init_state: Option<ReplicaState>,
+        ring_cell: ShardRingCell,
     ) -> CollectionResult<Self> {
+        let stray_filter = StrayPointFilter::new(shard_id, ring_cell);
         let shard_path = super::create_shard_dir(collection_path, shard_id).await?;
         let local = if local {
             let shard = LocalShard::build(
@@ -182,6 +187,7 @@ impl ShardReplicaSet {
                 search_runtime.clone(),
                 optimizer_resource_budget.clone(),
                 effective_optimizers_config.clone(),
+                Some(stray_filter.clone()),
             )
             .await?;
             Some(Shard::Local(shard))
@@ -239,6 +245,7 @@ impl ShardReplicaSet {
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
+            stray_filter,
         })
     }
 
@@ -265,7 +272,9 @@ impl ShardReplicaSet {
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
+        ring_cell: ShardRingCell,
     ) -> Self {
+        let stray_filter = StrayPointFilter::new(shard_id, ring_cell);
         let replica_state: SaveOnDisk<ReplicaSetState> =
             SaveOnDisk::load_or_init_default(shard_path.join(REPLICA_STATE_FILE)).unwrap();
 
@@ -318,6 +327,7 @@ impl ShardReplicaSet {
                     update_runtime.clone(),
                     search_runtime.clone(),
                     optimizer_resource_budget.clone(),
+                    Some(stray_filter.clone()),
                 )
                 .await;
 
@@ -373,6 +383,7 @@ impl ShardReplicaSet {
             partial_snapshot_meta: PartialSnapshotMeta::default(),
             snapshot_recovery_lock: Default::default(),
             cleanup_marks: Default::default(),
+            stray_filter,
         };
 
         // `active_remote_shards` includes `Active` and `ReshardingScaleDown` replicas!
@@ -448,6 +459,11 @@ impl ShardReplicaSet {
         let local = self.local.read().await;
         let local_shard = local.as_ref()?.local_shard()?;
         Some(local_shard.optimizers.load_full())
+    }
+
+    /// Filter for the local shards of this replica set, see [`StrayPointFilter`]
+    pub(crate) fn stray_filter(&self) -> StrayPointFilter {
+        self.stray_filter.clone()
     }
 
     pub fn shard_key(&self) -> Option<ShardKey> {
@@ -773,6 +789,7 @@ impl ShardReplicaSet {
             self.search_runtime.clone(),
             self.optimizer_resource_budget.clone(),
             self.optimizers_config.clone(),
+            Some(self.stray_filter()),
         )
         .await;
 
@@ -1044,6 +1061,7 @@ impl ShardReplicaSet {
                     self.search_runtime.clone(),
                     self.optimizer_resource_budget.clone(),
                     self.optimizers_config.clone(),
+                    Some(self.stray_filter()),
                 )
                 .await?;
 
@@ -1702,4 +1720,5 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     partial_snapshot_meta,
     snapshot_recovery_lock,
     cleanup_marks,
+    stray_filter,
 });

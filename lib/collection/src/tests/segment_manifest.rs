@@ -39,6 +39,7 @@ async fn writes_segment_manifest_when_flag_enabled() {
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();

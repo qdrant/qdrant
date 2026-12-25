@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Deref as _;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use shard::operations::point_ops::UpdateMode;
 use uuid::Uuid;
 
 use super::ShardHolder;
+use super::rings::Rings;
 use crate::config::ShardingMethod;
 use crate::hash_ring::{self, HashRingRouter};
 use crate::operations::CollectionUpdateOperations;
@@ -63,7 +64,7 @@ impl ShardHolder {
         let ring = if let Some(state) = &state {
             // Build from registered shards so replay does not start scale-down on an
             // already reduced ring. Keep the current ring until persistence succeeds.
-            get_ring(&mut self.rings, &state.shard_key)?;
+            get_ring(&self.rings, &state.shard_key)?;
 
             let mut ring = HashRingRouter::single();
             for &shard_id in self.shards.keys() {
@@ -86,7 +87,7 @@ impl ShardHolder {
             .write_optional(|current| (current != &state).then(|| state.clone()))?;
 
         if let Some((key, ring)) = ring {
-            self.rings.insert(key, ring);
+            self.set_ring(key, ring);
         }
 
         Ok(())
@@ -131,7 +132,7 @@ impl ShardHolder {
             }
         }
 
-        let ring = get_ring(&mut self.rings, shard_key)?;
+        let ring = get_ring(&self.rings, shard_key)?;
 
         {
             let state = self.resharding_state.read();
@@ -218,7 +219,7 @@ impl ShardHolder {
 
         // TODO(resharding): Delete shard on error!?
 
-        let ring_res = get_ring(&mut self.rings, &shard_key);
+        let ring_res = get_ring(&self.rings, &shard_key);
         let previous_ring = match ring_res {
             Ok(ring) => ring.clone(),
             Err(err) => {
@@ -240,7 +241,7 @@ impl ShardHolder {
         if let Err(err) = self.set_resharding_state(Some(state)) {
             // Registration adds the new shard to routing. Until state is saved,
             // updates must keep reaching the shards that already hold their points.
-            self.rings.insert(shard_key, previous_ring);
+            self.set_ring(shard_key, previous_ring);
             return Err(err);
         }
 
@@ -338,7 +339,7 @@ impl ShardHolder {
     }
 
     fn check_resharding(
-        &mut self,
+        &self,
         resharding_key: &ReshardKey,
         check_state: impl Fn(&ReshardState) -> CollectionResult<()>,
     ) -> CollectionResult<()> {
@@ -348,7 +349,7 @@ impl ShardHolder {
             ..
         } = resharding_key;
 
-        let ring = get_ring(&mut self.rings, shard_key)?;
+        let ring = get_ring(&self.rings, shard_key)?;
 
         let state = self.resharding_state.read();
         assert_resharding_state_consistency(&state, ring, &resharding_key.shard_key);
@@ -562,22 +563,24 @@ impl ShardHolder {
 
     /// Revert resharding hash-ring into regular mode.
     pub fn revert_resharding_hashring(&mut self, resharding_key: &ReshardKey) {
-        let Some(ring) = self.rings.get_mut(&resharding_key.shard_key) else {
-            log::warn!(
-                "aborting resharding {resharding_key}, \
-                 but {:?} hashring does not exist",
-                resharding_key.shard_key,
+        self.rings.update(&self.shard_id_to_key_mapping, |rings| {
+            let Some(ring) = rings.get_mut(&resharding_key.shard_key) else {
+                log::warn!(
+                    "aborting resharding {resharding_key}, \
+                     but {:?} hashring does not exist",
+                    resharding_key.shard_key,
+                );
+
+                return;
+            };
+
+            log::debug!(
+                "reverting resharding hashring for shard {}",
+                resharding_key.shard_id,
             );
 
-            return;
-        };
-
-        log::debug!(
-            "reverting resharding hashring for shard {}",
-            resharding_key.shard_id,
-        );
-
-        ring.abort_resharding(resharding_key.shard_id, resharding_key.direction);
+            ring.abort_resharding(resharding_key.shard_id, resharding_key.direction);
+        });
     }
 
     /// Scale-up resharding only. Drop the target shard that scale-up resharding created.
@@ -626,6 +629,7 @@ impl ShardHolder {
 
         self.drop_and_remove_shard(shard_id).await?;
         self.shard_id_to_key_mapping.remove(&shard_id);
+        self.rings.publish(&self.shard_id_to_key_mapping);
 
         Ok(())
     }
@@ -868,10 +872,10 @@ impl From<CollectionUpdateOperations> for OperationsByMode {
 }
 
 fn get_ring<'a>(
-    rings: &'a mut HashMap<Option<ShardKey>, HashRingRouter>,
+    rings: &'a Rings,
     shard_key: &'_ Option<ShardKey>,
-) -> CollectionResult<&'a mut HashRingRouter> {
-    rings.get_mut(shard_key).ok_or_else(|| {
+) -> CollectionResult<&'a HashRingRouter> {
+    rings.get(shard_key).ok_or_else(|| {
         CollectionError::bad_request(format!(
             "{} hashring does not exist",
             shard_key_fmt(shard_key)
@@ -1183,9 +1187,12 @@ mod tests {
         let active_key = make_reshard_key(1);
         holder
             .rings
-            .get_mut(&None)
-            .unwrap()
-            .start_resharding(active_key.shard_id, active_key.direction);
+            .update(&holder.shard_id_to_key_mapping, |rings| {
+                rings
+                    .get_mut(&None)
+                    .unwrap()
+                    .start_resharding(active_key.shard_id, active_key.direction)
+            });
         holder
             .resharding_state
             .write(|state| {
@@ -1219,9 +1226,12 @@ mod tests {
         // successful `start_resharding` had been applied on this peer.
         holder
             .rings
-            .get_mut(&None)
-            .unwrap()
-            .start_resharding(key.shard_id, key.direction);
+            .update(&holder.shard_id_to_key_mapping, |rings| {
+                rings
+                    .get_mut(&None)
+                    .unwrap()
+                    .start_resharding(key.shard_id, key.direction)
+            });
         holder
             .resharding_state
             .write(|state| {

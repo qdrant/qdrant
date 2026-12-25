@@ -25,6 +25,7 @@ use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::CollectionResult;
 use crate::shards::CollectionId;
 use crate::shards::local_shard::LocalShardClocks;
+use crate::shards::stray_point_filter::StrayPointFilter;
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_workers::UpdateWorkers;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
@@ -136,6 +137,9 @@ pub struct UpdateHandler {
 
     /// Persist the applied op_num sequence number
     applied_seq_handler: Arc<AppliedSeqHandler>,
+
+    /// Drops inserted points that the shard's hash ring doesn't route to the shard
+    stray_filter: Option<StrayPointFilter>,
 }
 
 impl UpdateHandler {
@@ -159,6 +163,7 @@ impl UpdateHandler {
         scroll_read_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         applied_seq_handler: Arc<AppliedSeqHandler>,
+        stray_filter: Option<StrayPointFilter>,
     ) -> Self {
         UpdateHandler {
             collection_name,
@@ -187,6 +192,7 @@ impl UpdateHandler {
             scroll_read_lock,
             update_tracker,
             applied_seq_handler,
+            stray_filter,
         }
     }
 
@@ -213,6 +219,7 @@ impl UpdateHandler {
                 self.scroll_read_lock.clone(),
                 self.update_tracker.clone(),
                 optimization_finished_sender,
+                self.stray_filter.clone(),
             ),
         ));
 
@@ -241,6 +248,7 @@ impl UpdateHandler {
             self.payload_index_schema.clone(),
             optimization_finished_receiver,
             applied_seq_handler,
+            self.stray_filter.clone(),
             cancel,
         )));
 

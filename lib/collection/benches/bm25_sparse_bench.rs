@@ -246,6 +246,7 @@ fn shard_with(
             search_handle.clone(),
             ResourceBudget::default(),
             optimizer_config,
+            None,
         ))
         .unwrap();
 
