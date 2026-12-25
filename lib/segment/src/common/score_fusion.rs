@@ -75,6 +75,8 @@ pub fn score_fusion(
         .flat_map(|(points, weight)| {
             points.into_iter().map(move |p| ScoredPoint {
                 score: p.score * weight,
+                // Rank by the fused score from now on, `order_value` would take precedence over it
+                order_value: None,
                 ..p
             })
         })
@@ -175,6 +177,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::data_types::order_by::OrderValue;
 
     fn point(id: usize, score: ScoreType) -> ScoredPoint {
         ScoredPoint {
@@ -203,6 +206,25 @@ mod tests {
             diff <= tolerance,
             "{a} is not close to {b}: difference {diff} exceeds tolerance {tolerance}"
         );
+    }
+
+    #[test]
+    fn dbsf_ranks_order_by_points_by_fused_score() {
+        let nearest = vec![point(1, 0.9), point(2, 0.8), point(3, 0.1)];
+        // Points of an order-by prefetch all have the same score, and carry an `order_value`
+        let order_by = [4, 5].map(|id| ScoredPoint {
+            order_value: Some(OrderValue::Int(100)),
+            ..point(id, 1.0)
+        });
+
+        let fused = score_fusion([nearest, order_by.to_vec()], ScoreFusion::dbsf());
+
+        assert_eq!(fused.len(), 5);
+        assert_eq!(fused[0].id, 1.into());
+        assert_eq!(fused[1].id, 2.into());
+        assert!(fused.array_windows().all(|[a, b]| a.score >= b.score));
+        // Otherwise, later comparisons would rank by `order_value` instead of by fused score
+        assert!(fused.iter().all(|p| p.order_value.is_none()));
     }
 
     proptest! {
