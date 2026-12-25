@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use async_trait::async_trait;
 use collection::collection::{Collection, RequestShardTransfer};
 use collection::config::{CollectionConfigInternal, CollectionParams, ShardingMethod, WalConfig};
@@ -210,7 +211,7 @@ pub async fn new_local_collection(
         Default::default(),
         CollectionShardDistribution::all_local(Some(config.params.shard_number.into()), 0),
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
@@ -263,7 +264,7 @@ pub fn custom_sharding_config() -> CollectionConfigInternal {
 /// Channel service that resolves the local peer, so `create_shard_key` accepts placements on it
 #[cfg(test)]
 pub fn local_peer_channel_service() -> ChannelService {
-    let channel_service = ChannelService::new(REST_PORT, false, None, None);
+    let channel_service = ChannelService::new(REST_PORT, false, InternalApiKey::none());
     channel_service
         .id_to_address
         .write()
@@ -309,7 +310,7 @@ pub async fn load_local_collection(
         path,
         snapshots_path,
         Default::default(),
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),

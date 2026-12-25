@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use collection::config::ShardingMethod;
 use collection::operations::vector_params_builder::VectorParamsBuilder;
 use collection::operations::verification::new_unchecked_verification_pass;
@@ -252,7 +253,7 @@ pub(super) fn open_dispatcher(
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, InternalApiKey::none()),
             0,
             Some(propose_operation_sender),
         )

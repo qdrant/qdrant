@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use api::grpc::qdrant::ReadBatchRange;
 use collection::common::snapshots_manager::SnapshotsConfig;
 use collection::config::WalConfig;
@@ -112,7 +113,7 @@ fn create_service() -> (StorageReadService<MmapFile>, TempDir, PathBuf) {
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, InternalApiKey::none()),
             0,
             None,
         )

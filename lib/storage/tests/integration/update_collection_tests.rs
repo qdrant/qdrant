@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use api::grpc::internal_api_key::InternalApiKey;
 use api::rest::MaxOptimizationThreads;
 use collection::collection::Collection;
 use collection::operations::CollectionUpdateOperations;
@@ -334,7 +335,7 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
-            ChannelService::new(6333, false, None, None),
+            ChannelService::new(6333, false, InternalApiKey::none()),
             0,
             Some(propose_operation_sender),
         )
