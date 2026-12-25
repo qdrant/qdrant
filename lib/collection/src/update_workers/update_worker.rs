@@ -110,6 +110,28 @@ impl UpdateWorkers {
 
                         match record {
                             Some(serialized_record) => match serialized_record.deserialize() {
+                                // Only the WAL tail queued by `LocalShard::load_from_wal` comes
+                                // without an operation. Like the synchronous replay there, don't
+                                // build a payload index that the collection no longer has. These
+                                // operations have no sender to report to.
+                                Ok(deserialized)
+                                    if deserialized
+                                        .operation
+                                        .created_field_index()
+                                        .is_some_and(|field_name| {
+                                            !payload_index_schema
+                                                .read()
+                                                .schema
+                                                .contains_key(field_name)
+                                        }) =>
+                                {
+                                    log::warn!(
+                                        "Skipped WAL operation {op_num} of collection \
+                                         {collection_name}: it creates a payload index that is \
+                                         not in the collection schema",
+                                    );
+                                    continue;
+                                }
                                 Ok(deserialized) => deserialized.operation,
                                 Err(err) => {
                                     log::error!("Can't read operation {op_num} from WAL - {err}");
