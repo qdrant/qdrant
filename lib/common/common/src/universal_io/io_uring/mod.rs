@@ -6,6 +6,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+use std::cmp;
 use std::io::{self, Read as _, Seek as _};
 use std::ops::Range;
 use std::os::fd::AsRawFd as _;
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ::io_uring::types::Fd;
-use aligned_vec::avec_rt;
+use aligned_vec::{AVec, RuntimeAlign, avec_rt};
 use fs_err as fs;
 use fs_err::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
@@ -49,6 +50,108 @@ pub struct IoUringFile {
 impl IoUringFile {
     fn fd(&self) -> Fd {
         Fd(self.file.as_raw_fd())
+    }
+
+    /// Assert that a read can start at `offset` in the file:
+    /// `O_DIRECT` can only start at a block boundary.
+    fn assert_kernel_file_offset(&self, offset: u64) {
+        if self.direct_io {
+            assert!(
+                offset.is_multiple_of(KERNEL_PAGE_SIZE as _),
+                "O_DIRECT read offset must be aligned to {KERNEL_PAGE_SIZE} bytes (offset: {offset})",
+            );
+        }
+    }
+
+    /// Alignment of the buffer to read into:
+    /// `O_DIRECT` needs it to be aligned to a block.
+    fn kernel_align(&self, align: usize) -> usize {
+        if self.direct_io {
+            cmp::max(align, KERNEL_PAGE_SIZE)
+        } else {
+            align
+        }
+    }
+
+    /// Length to request from the kernel to read `length` bytes:
+    /// `O_DIRECT` can only read whole blocks.
+    fn kernel_read_length(&self, length: usize) -> usize {
+        if self.direct_io {
+            length.next_multiple_of(KERNEL_PAGE_SIZE)
+        } else {
+            length
+        }
+    }
+
+    /// Round `offset` down to a multiple of `KERNEL_PAGE_SIZE` for `O_DIRECT`.
+    /// `O_DIRECT` can only read starting at a block boundary.
+    ///
+    /// E.g., if a read stopped after 5000 bytes, it can't continue from 5000,
+    /// it has to start from 4096 and re-read 904 bytes.
+    fn kernel_read_offset(&self, offset: usize) -> usize {
+        if self.direct_io {
+            offset - offset % KERNEL_PAGE_SIZE
+        } else {
+            offset
+        }
+    }
+
+    /// Finish a short read of `length` bytes at the specified `offset`.
+    /// `buffer` contains the bytes read so far.
+    ///
+    /// On success the first `length` bytes of `buffer` are the bytes read from `offset`.
+    /// With `O_DIRECT` `buffer` may be longer, so the caller has to truncate it.
+    ///
+    /// E.g.:
+    ///
+    /// We are reading a file of 6000 bytes, and `buffer` contains 5000 bytes already.
+    ///
+    /// With `O_DIRECT` we can't continue reading from 5000,
+    /// we have to start from 4096 and re-read 904 bytes.
+    ///
+    /// Similarly, we can't request 1000 or 1904 bytes, we have to request n * 4096 bytes,
+    /// and the kernel will return the bytes up to the end of file, if it ends earlier.
+    #[cold]
+    fn finish_read(
+        &self,
+        offset: u64,
+        length: usize,
+        buffer: &mut AVec<u8, RuntimeAlign>,
+    ) -> io::Result<()> {
+        self.assert_kernel_file_offset(offset);
+
+        let mut total_bytes_read = buffer.len();
+
+        buffer.resize(self.kernel_read_length(length), 0);
+
+        while total_bytes_read < length {
+            let read_offset = self.kernel_read_offset(total_bytes_read);
+
+            let result = self
+                .file
+                .read_at(&mut buffer[read_offset..], offset + read_offset as u64);
+
+            let new_total_bytes_read = match result {
+                Ok(bytes_read) => read_offset + bytes_read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+
+            // No progress, this is the end of the file
+            if new_total_bytes_read <= total_bytes_read {
+                let error = io::Error::from(io::ErrorKind::UnexpectedEof);
+                let context = format!(
+                    "failed to read {length} bytes at offset {offset} from {}, got {total_bytes_read} bytes",
+                    self.file.path().display(),
+                );
+
+                return Err(io_error_context(error, context));
+            }
+
+            total_bytes_read = new_total_bytes_read;
+        }
+
+        Ok(())
     }
 }
 
@@ -286,8 +389,7 @@ impl UniversalWrite for IoUringFile {
         &mut self,
         items: impl IntoIterator<Item = (ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
-        let file = &*self;
-        let file_len = file.file.metadata()?.len();
+        let file_len = self.file.metadata()?.len();
 
         let mut rt = IoUringWriteRuntime::new()?;
         let mut items = items.into_iter().peekable();
@@ -301,7 +403,7 @@ impl UniversalWrite for IoUringFile {
                 let bytes = bytemuck::cast_slice(items);
                 check_write_bounds::<T>(file_len, byte_offset, bytes)?;
 
-                let entry = state.write((), file, byte_offset, bytes);
+                let entry = state.write((), self, byte_offset, bytes);
                 Ok(Some(entry))
             })?;
 
@@ -319,7 +421,6 @@ impl UniversalWrite for IoUringFile {
         files: &mut [Self],
         writes: impl IntoIterator<Item = (FileIndex, ByteOffset, &'a [T])>,
     ) -> UioResult<()> {
-        let files = &*files;
         let file_lens = files
             .iter()
             .map(|file| Ok(file.file.metadata()?.len()))
