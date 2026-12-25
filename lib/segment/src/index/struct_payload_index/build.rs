@@ -119,7 +119,7 @@ impl StructPayloadIndex {
     }
 }
 
-fn field_builders(
+pub(super) fn field_builders(
     selector: &IndexSelector,
     field: PayloadKeyTypeRef,
     payload_schema: &PayloadFieldSchema,
