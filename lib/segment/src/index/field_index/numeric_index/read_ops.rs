@@ -99,6 +99,18 @@ where
         self.inner.condition_checker(condition)
     }
 
+    fn is_single_valued(&self) -> bool {
+        self.inner.is_single_valued()
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        self.inner.points_without_values_into(total_points, sink)
+    }
+
     fn special_check_condition(
         &self,
         condition: &FieldCondition,

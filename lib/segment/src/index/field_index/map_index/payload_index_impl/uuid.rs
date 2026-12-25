@@ -86,6 +86,18 @@ impl PayloadFieldIndexRead for MapIndex<UuidIntType> {
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
         Ok(condition_checker_impl(self, condition).map(ConditionCheckerEnum::MapUuidWritable))
     }
+
+    fn is_single_valued(&self) -> bool {
+        MapIndexRead::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        super::points_without_values_into(self, total_points, sink)
+    }
 }
 
 impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyMapIndex<UuidIntType, S>
@@ -132,6 +144,18 @@ where
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
         Ok(condition_checker_impl(self, condition).map(S::condition_checker_map_uuid))
+    }
+
+    fn is_single_valued(&self) -> bool {
+        MapIndexRead::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        super::points_without_values_into(self, total_points, sink)
     }
 }
 

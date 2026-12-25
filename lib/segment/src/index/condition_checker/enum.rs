@@ -57,6 +57,9 @@ pub enum ConditionCheckerEnum<'a> {
     /// [`ResolvedPoints`](crate::index::query_optimization::resolved_points::ResolvedPoints).
     /// Behind an `Arc` so sharing never copies the set.
     Points(Arc<PointSet>),
+    /// Every point except those of the set: a condition read up front as the points it
+    /// rejects, see [`Materialized`](crate::index::query_optimization::materialized::Materialized).
+    ExcludedPoints(Arc<PointSet>),
     #[cfg(feature = "testing")]
     Plain(PlainFilterContext<'a>),
     #[cfg(feature = "testing")]
@@ -115,7 +118,11 @@ impl ConditionCheckerEnum<'_> {
         match self {
             Self::Filter(c) => c.reads_cold_index(),
             Self::DynCold(_) => true,
-            Self::Constant(_) | Self::Dyn(_) | Self::Ids(_) | Self::Points(_) => false,
+            Self::Constant(_)
+            | Self::Dyn(_)
+            | Self::Ids(_)
+            | Self::Points(_)
+            | Self::ExcludedPoints(_) => false,
             #[cfg(feature = "testing")]
             Self::Plain(_) | Self::TestBitOfId(_) => false,
             Self::BoolImmutable(_) | Self::BoolMutable(_) | Self::BoolRoMmap(_) => false,
@@ -160,6 +167,9 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
             Self::Filter(c) => c.check_batched(ids, select, rest),
             Self::Ids(c) => c.check_batched(ids, select, rest),
             Self::Points(c) => c.check_batched(ids, select, rest),
+            Self::ExcludedPoints(c) => {
+                default_check_batched(ids, select, rest, |id| Ok(!c.contains(id)))
+            }
             #[cfg(feature = "testing")]
             Self::Plain(c) => c.check_batched(ids, select, rest),
             #[cfg(feature = "testing")]
@@ -201,6 +211,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
             Self::Filter(c) => c.check(point_id),
             Self::Ids(c) => c.check(point_id),
             Self::Points(c) => c.check(point_id),
+            Self::ExcludedPoints(c) => Ok(!c.contains(point_id)),
             #[cfg(feature = "testing")]
             Self::Plain(c) => c.check(point_id),
             #[cfg(feature = "testing")]
@@ -242,6 +253,7 @@ impl ConditionChecker for ConditionCheckerEnum<'_> {
             Self::Filter(c) => c.check_infallible(point_id),
             Self::Ids(c) => c.check_infallible(point_id),
             Self::Points(c) => c.check_infallible(point_id),
+            Self::ExcludedPoints(c) => !c.contains(point_id),
             #[cfg(feature = "testing")]
             Self::Plain(c) => c.check_infallible(point_id),
             #[cfg(feature = "testing")]

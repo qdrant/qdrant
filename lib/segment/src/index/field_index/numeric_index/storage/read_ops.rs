@@ -80,6 +80,14 @@ where
         }
     }
 
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            NumericIndexInner::Mutable(index) => index.has_values(idx),
+            NumericIndexInner::Immutable(index) => index.has_values(idx),
+            NumericIndexInner::OnDisk(index) => index.has_values(idx),
+        }
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             NumericIndexInner::Mutable(index) => index.values_count(idx),

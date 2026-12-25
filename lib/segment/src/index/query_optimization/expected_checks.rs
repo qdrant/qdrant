@@ -25,25 +25,30 @@ const RAM_POSTING_TO_BATCHED_CHECKS_RATIO: usize = 4;
 /// round trip.
 pub const COLD_SERIAL_TO_BATCHED_CHECKS_RATIO: usize = 16;
 
+/// Cost of one batched check through an index that is cold or not, in posting-list
+/// entries read sequentially.
+pub fn batched_check_cost(cold_index: bool) -> usize {
+    if cold_index {
+        COLD_POSTING_TO_BATCHED_CHECKS_RATIO
+    } else {
+        RAM_POSTING_TO_BATCHED_CHECKS_RATIO
+    }
+}
+
 impl ExpectedChecks {
-    /// Whether a posting list of `posting_len` points is worth reading up front instead
-    /// of checking points through an index that is cold (`memory: cold`) or not.
+    /// Posting-list entries worth reading up front instead of making these checks through
+    /// an index that is cold (`memory: cold`) or not. `None` when nothing is worth reading.
     ///
     /// A serial check on a cold index is a disk round trip of ~100 µs, worth tens of
     /// thousands of sequentially read posting entries, more than any posting list in a
-    /// segment: always read. On an index held in RAM a serial check is a memory lookup,
-    /// cheap next to the vector scoring around it: never read.
-    pub fn reads_posting(self, posting_len: usize, cold_index: bool) -> bool {
+    /// segment: unbounded. On an index held in RAM a serial check is a memory lookup,
+    /// cheap next to the vector scoring around it: nothing.
+    pub fn posting_budget(self, cold_index: bool) -> Option<usize> {
         match self {
             ExpectedChecks::Batched { count } => {
-                let ratio = if cold_index {
-                    COLD_POSTING_TO_BATCHED_CHECKS_RATIO
-                } else {
-                    RAM_POSTING_TO_BATCHED_CHECKS_RATIO
-                };
-                posting_len <= count.saturating_mul(ratio)
+                Some(count.saturating_mul(batched_check_cost(cold_index)))
             }
-            ExpectedChecks::Serial => cold_index,
+            ExpectedChecks::Serial => cold_index.then_some(usize::MAX),
         }
     }
 
@@ -64,16 +69,17 @@ mod tests {
     #[test]
     fn test_batched_ratios() {
         let batched = ExpectedChecks::Batched { count: 1000 };
-        assert!(batched.reads_posting(64_000, true));
-        assert!(!batched.reads_posting(64_001, true));
-        assert!(batched.reads_posting(4_000, false));
-        assert!(!batched.reads_posting(4_001, false));
+        assert_eq!(batched.posting_budget(true), Some(64_000));
+        assert_eq!(batched.posting_budget(false), Some(4_000));
     }
 
     #[test]
     fn test_serial_reads_only_cold() {
-        assert!(ExpectedChecks::Serial.reads_posting(usize::MAX, true));
-        assert!(!ExpectedChecks::Serial.reads_posting(0, false));
+        assert_eq!(
+            ExpectedChecks::Serial.posting_budget(true),
+            Some(usize::MAX)
+        );
+        assert_eq!(ExpectedChecks::Serial.posting_budget(false), None);
         assert_eq!(ExpectedChecks::Serial.point_set_checks(1_000), 1_000);
     }
 }

@@ -112,6 +112,12 @@ pub trait NumericIndexRead<T: Encodable + Numericable + Default + StoredValue> {
         Ok(self.values_count(idx)?.unwrap_or(0) == 0)
     }
 
+    /// Whether `idx` is live and holds at least one value. Variants that know it from
+    /// memory, without reading the values, override it.
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(!self.values_is_empty(idx)?)
+    }
+
     fn get_telemetry_data(&self) -> PayloadIndexTelemetry {
         PayloadIndexTelemetry {
             field_name: None,

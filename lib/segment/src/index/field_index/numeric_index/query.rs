@@ -30,6 +30,7 @@ use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::utils::check_boundaries;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::types::{
     FieldCondition, FloatPayloadType, IntPayloadType, Match, MatchValue, PayloadKeyType, Range,
     RangeInterface, UuidIntType, ValueVariants,
@@ -455,4 +456,36 @@ where
     Ok(Either::Right(
         index.orderable_values_range(start_bound, end_bound)?,
     ))
+}
+
+/// [`PayloadFieldIndexRead::is_single_valued`] for every numeric index variant.
+///
+/// [`PayloadFieldIndexRead::is_single_valued`]: crate::index::field_index::PayloadFieldIndexRead::is_single_valued
+pub(super) fn is_single_valued<T, I>(index: &I) -> bool
+where
+    T: Encodable + Numericable + StoredValue + Send + Sync + Default,
+    I: NumericIndexRead<T>,
+{
+    index.get_max_values_per_point() <= 1
+}
+
+/// [`PayloadFieldIndexRead::points_without_values_into`] for every numeric index variant:
+/// [`NumericIndexRead::has_values`] answers from memory in each of them.
+///
+/// [`PayloadFieldIndexRead::points_without_values_into`]: crate::index::field_index::PayloadFieldIndexRead::points_without_values_into
+pub(super) fn points_without_values_into<T, I>(
+    index: &I,
+    total_points: usize,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool>
+where
+    T: Encodable + Numericable + StoredValue + Send + Sync + Default,
+    I: NumericIndexRead<T>,
+{
+    for point in 0..total_points as PointOffsetType {
+        if !index.has_values(point)? {
+            sink.push(point);
+        }
+    }
+    Ok(true)
 }

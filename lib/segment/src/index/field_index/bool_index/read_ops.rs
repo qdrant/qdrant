@@ -28,6 +28,7 @@ use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::MultiValue;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::index::payload_config::{ImmutableLayout, StorageType};
+use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{
@@ -367,4 +368,28 @@ pub(super) fn value_retriever<'a, N: BoolIndexRead + ?Sized + 'a>(
             .collect())
         },
     ))
+}
+
+/// [`PayloadFieldIndexRead::is_single_valued`](crate::index::field_index::PayloadFieldIndexRead::is_single_valued):
+/// no point is both `true` and `false`. `false` if the counts can't be read.
+pub fn is_single_valued(index: &impl BoolIndexRead) -> bool {
+    let counts = || -> OperationResult<bool> {
+        Ok(index.trues_count()? + index.falses_count()? == index.indexed_count()?)
+    };
+    counts().unwrap_or(false)
+}
+
+/// [`PayloadFieldIndexRead::points_without_values_into`](crate::index::field_index::PayloadFieldIndexRead::points_without_values_into),
+/// from the in-memory flags.
+pub fn points_without_values_into(
+    index: &impl BoolIndexRead,
+    total_points: usize,
+    sink: &mut impl PointSink,
+) -> OperationResult<bool> {
+    for point in 0..total_points as PointOffsetType {
+        if index.values_is_empty(point)? {
+            sink.push(point);
+        }
+    }
+    Ok(true)
 }

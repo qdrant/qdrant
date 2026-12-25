@@ -65,4 +65,16 @@ where
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
         Ok(query::condition_checker(self, condition).map(T::condition_checker_read_only::<S>))
     }
+
+    fn is_single_valued(&self) -> bool {
+        query::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        query::points_without_values_into(self, total_points, sink)
+    }
 }

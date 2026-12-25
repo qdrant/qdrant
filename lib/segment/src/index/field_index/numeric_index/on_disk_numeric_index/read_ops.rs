@@ -74,6 +74,11 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         )
     }
 
+    /// From memory: the deletion bitvec also marks the points that had no values at build.
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        Ok(self.storage.deleted.is_active(idx))
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         if !self.storage.deleted.is_active(idx) {
             return Ok(None);
