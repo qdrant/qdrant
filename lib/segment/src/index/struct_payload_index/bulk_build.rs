@@ -31,6 +31,10 @@ const CHUNK_SIZE: usize = 128;
 /// indexed and the next one.
 const CHUNKS_PER_THREAD: usize = 2;
 
+/// Fields built in one pass even with fewer threads. Reading and parsing the payloads again costs
+/// more than keeping a few more builders in memory.
+const MIN_FIELDS_PER_PASS: usize = 8;
+
 /// A field to index, with its schema and the progress of its build.
 pub type FieldToIndex = (PayloadKeyType, PayloadFieldSchema, ProgressTracker);
 
@@ -42,8 +46,8 @@ type Chunk = Vec<(PointOffsetType, Map<String, Value>)>;
 impl StructPayloadIndex {
     /// Index several fields on up to `threads` threads.
     ///
-    /// Each payload is read and parsed once and given to the builders of all fields, instead of
-    /// once per field. In exchange, all the builders are in memory at the same time.
+    /// Each payload is read and parsed once for a whole batch of fields, instead of once per
+    /// field. Only the builders of one batch are in memory at the same time.
     pub fn set_indexed_bulk(
         &mut self,
         fields: Vec<FieldToIndex>,
@@ -65,17 +69,26 @@ impl StructPayloadIndex {
             return Ok(());
         }
 
-        for (field, payload_schema, indexes) in self.build_bulk(to_build, threads, stopped)? {
-            self.apply_index(field, payload_schema, indexes)?;
+        let threads = threads.max(1);
+        let pool = build_thread_pool(threads)?;
+        let batch_size = fields_per_pass(to_build.len(), threads);
+        let mut to_build = to_build.into_iter();
+        loop {
+            let batch: Vec<_> = to_build.by_ref().take(batch_size).collect();
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for (field, payload_schema, indexes) in self.build_batch(batch, &pool, stopped)? {
+                self.apply_index(field, payload_schema, indexes)?;
+            }
         }
-        Ok(())
     }
 
-    /// Build the indexes of `fields`, without applying them.
-    fn build_bulk(
+    /// Build the indexes of `fields` in one pass over the payloads, without applying them.
+    fn build_batch(
         &self,
         fields: Vec<FieldToIndex>,
-        threads: usize,
+        pool: &ThreadPool,
         stopped: &AtomicBool,
     ) -> OperationResult<Vec<BuiltField>> {
         let mut builds: Vec<_> = fields
@@ -96,11 +109,10 @@ impl StructPayloadIndex {
         let (payload_storage, id_tracker) = (&*payload_storage, &*id_tracker);
         let total = id_tracker.total_point_count();
 
-        let threads = threads.max(1);
-        let window = threads * CHUNKS_PER_THREAD * CHUNK_SIZE;
+        let window = pool.current_num_threads() * CHUNKS_PER_THREAD * CHUNK_SIZE;
 
         // The closures given to rayon must enter the caller's scope on their thread
-        build_thread_pool(threads)?.ambient_install(|handoff| {
+        pool.ambient_install(|handoff| {
             let parse_window = |start: usize| -> OperationResult<Vec<Chunk>> {
                 let end = start.saturating_add(window).min(total);
                 (start..end)
@@ -178,6 +190,13 @@ impl StructPayloadIndex {
     }
 }
 
+/// How many of `num_fields` fields to build in each pass over the payloads: up to one per thread,
+/// but at least [`MIN_FIELDS_PER_PASS`], split evenly over the passes.
+fn fields_per_pass(num_fields: usize, threads: usize) -> usize {
+    let passes = num_fields.div_ceil(threads.max(MIN_FIELDS_PER_PASS));
+    num_fields.div_ceil(passes.max(1))
+}
+
 /// Field whose indexes are being built.
 struct FieldBuild {
     field: PayloadKeyType,
@@ -252,4 +271,27 @@ fn build_thread_pool(threads: usize) -> OperationResult<ThreadPool> {
         })
         .build()?;
     Ok(pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_fields_over_passes() {
+        // (fields, threads, fields per pass)
+        let cases = [
+            (1, 1, 1),
+            (8, 1, 8),
+            (9, 1, 5),
+            (24, 1, 8),
+            (24, 8, 8),
+            (24, 16, 12),
+            (24, 32, 24),
+        ];
+        for (num_fields, threads, expected) in cases {
+            let per_pass = fields_per_pass(num_fields, threads);
+            assert_eq!(per_pass, expected, "{num_fields} fields, {threads} threads");
+        }
+    }
 }

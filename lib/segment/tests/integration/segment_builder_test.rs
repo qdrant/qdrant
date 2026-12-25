@@ -1031,8 +1031,8 @@ fn test_building_new_segment_leaves_no_tracker_journal() {
     );
 }
 
-/// Fields indexed together in one pass over the payloads must answer like the indexes of the
-/// source segment, whatever the number of threads.
+/// Fields indexed in bulk, in more than one pass over the payloads, must answer like the indexes
+/// of the source segment, whatever the number of threads.
 #[test]
 fn test_building_field_indexes_in_bulk() {
     // Several windows of payloads, even with the most threads used below
