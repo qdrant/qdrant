@@ -1179,6 +1179,26 @@ message PrefetchQuery {
   optional LookupLocation lookup_from = 8;
 }
 
+// Restrict a query to points whose payload key matches a value from a filtered collection.
+// Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to
+// 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request.
+// The lookup and the query do not share a snapshot.
+message FilterFrom {
+  // Name of the collection to read.
+  string collection_name = 1;
+  // Payload key on the points being queried.
+  string key = 2;
+  // Source payload key (strings, integers or arrays of either). Skip missing and null values.
+  // If omitted, use source point IDs instead.
+  optional string source_key = 3;
+  // Only use source points matching this filter.
+  optional Filter filter = 4;
+  // Maximum number of matching source points (1-10000). Exceeding the limit fails the request.
+  uint32 limit = 5;
+  // Shard keys to read in the source collection. Defaults to all shards.
+  optional ShardKeySelector shard_key_selector = 6;
+}
+
 message QueryPoints {
   // Name of the collection
   string collection_name = 1;
@@ -1217,6 +1237,8 @@ message QueryPoints {
   optional uint64 timeout = 15;
   // Options for returning the score of each point in every prefetch of the request. Default is false.
   optional WithPrefetchScoresSelector with_prefetch_scores = 16;
+  // Require a match in a filtered collection in addition to the query filter.
+  optional FilterFrom filter_from = 17;
 }
 
 // Defines how an error in one of the queries of a batch affects the whole batch

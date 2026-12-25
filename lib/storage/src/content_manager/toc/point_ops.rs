@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use api::rest::BatchErrorMode;
+use api::rest::{BatchErrorMode, FilterFrom};
 use collection::collection::Collection;
 use collection::collection::distance_matrix::{
     CollectionSearchMatrixRequest, CollectionSearchMatrixResponse,
@@ -22,14 +22,25 @@ use collection::{discovery, recommendations};
 use futures::TryStreamExt as _;
 use futures::stream::FuturesUnordered;
 use segment::data_types::facets::{FacetParams, FacetResponse};
-use segment::types::{ScoredPoint, ShardKey};
+use segment::json_path::JsonPath;
+use segment::types::{
+    Condition, FieldCondition, Filter, HasIdCondition, Match, PayloadContainer, PointIdType,
+    ScoredPoint, ShardKey, WithPayloadInterface,
+};
 use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
 use shard::search::CoreSearchRequestBatch;
 
 use super::TableOfContent;
+use crate::content_manager::collection_verification::check_strict_mode_toc;
 use crate::content_manager::errors::{StorageError, StorageResult};
 use crate::rbac::Auth;
+
+// Bound the source reads and the resulting filters independently: one source
+// point may contain many values, or a single very large string.
+const MAX_FILTER_FROM_POINTS: usize = 10_000;
+const MAX_FILTER_FROM_VALUES: usize = 10_000;
+const MAX_FILTER_FROM_BYTES: usize = 1024 * 1024;
 
 impl TableOfContent {
     /// Recommend points using positive and negative example from the request
@@ -408,8 +419,14 @@ impl TableOfContent {
         error_mode: BatchErrorMode,
     ) -> StorageResult<Vec<CollectionResult<Vec<ScoredPoint>>>> {
         let mut collection_pass = None;
-        for (request, _shard_selector) in &mut requests {
+        let mut points_left = MAX_FILTER_FROM_POINTS;
+        for (request, _) in &requests {
             collection_pass = Some(auth.check_point_op(collection_name, request, "query_batch")?);
+            if let Some(source) = &request.filter_from {
+                points_left = points_left.checked_sub(source.limit).ok_or_else(|| {
+                    StorageError::bad_input("Combined filter_from limits exceed 10000 points")
+                })?;
+            }
         }
         let Some(collection_pass) = collection_pass else {
             // This can happen only if there are no requests
@@ -421,7 +438,65 @@ impl TableOfContent {
             self.validate_query_lookup_from(request).await?;
         }
 
-        collection
+        let mut timeout = timeout;
+        let mut failures = Vec::new();
+        if points_left < MAX_FILTER_FROM_POINTS {
+            let start = Instant::now();
+            let budget = timeout.unwrap_or_else(|| {
+                self.storage_config
+                    .to_shared_storage_config(self.is_distributed())
+                    .search_timeout
+            });
+            let remaining = || {
+                budget
+                    .checked_sub(start.elapsed())
+                    .ok_or_else(|| StorageError::timeout(budget, "filter_from"))
+            };
+            let timeout_secs = timeout.map(|t| t.as_secs() as usize);
+            let mut values_left = MAX_FILTER_FROM_VALUES;
+            let mut bytes_left = MAX_FILTER_FROM_BYTES;
+            let mut resolved = Vec::with_capacity(requests.len());
+            for (idx, (mut request, selector)) in requests.into_iter().enumerate() {
+                if let Some(mut source) = request.filter_from.take() {
+                    let result = self
+                        .scroll_filter_from(
+                            &mut source,
+                            read_consistency,
+                            routing_token,
+                            &auth,
+                            timeout_secs,
+                            remaining()?,
+                        )
+                        .await?;
+                    let condition = match filter_from_condition(
+                        source.key,
+                        source.source_key.as_ref(),
+                        result,
+                        &mut values_left,
+                        &mut bytes_left,
+                    ) {
+                        Ok(condition) => condition,
+                        Err(err) if error_mode == BatchErrorMode::FailQuery => {
+                            failures.push((idx, err));
+                            continue;
+                        }
+                        Err(err) => return Err(StorageError::from(err)),
+                    };
+                    request.filter = Filter::merge_opts(
+                        request.filter.take(),
+                        Some(Filter::new_must(condition)),
+                    );
+                    // Check the actual generated filter against the target's index and size limits.
+                    check_strict_mode_toc(&request, timeout_secs, collection_name, self, &auth)
+                        .await?;
+                }
+                resolved.push((request, selector));
+            }
+            requests = resolved;
+            timeout = Some(remaining()?);
+        }
+
+        let results = collection
             .query_batch_with_error_mode(
                 requests,
                 |name| self.get_collection_opt(name),
@@ -430,8 +505,62 @@ impl TableOfContent {
                 timeout,
                 error_mode,
             )
-            .await
-            .map_err(|err| err.into())
+            .await?;
+        if failures.is_empty() {
+            return Ok(results);
+        }
+
+        // Merge query-local lookup errors without shifting the rest of the batch per error.
+        let count = results.len() + failures.len();
+        let mut results = results.into_iter();
+        let mut failures = failures.into_iter().peekable();
+        (0..count)
+            .map(|idx| {
+                if let Some((_, err)) = failures.next_if(|(pos, _)| *pos == idx) {
+                    Ok(Err(err))
+                } else {
+                    results
+                        .next()
+                        .ok_or_else(|| StorageError::service_error("Missing query batch result"))
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve the source once on the coordinator. Only the resulting ordinary
+    /// filter is forwarded to the target shards.
+    async fn scroll_filter_from(
+        &self,
+        source: &mut FilterFrom,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        auth: &Auth,
+        timeout_secs: Option<usize>,
+        remaining: Duration,
+    ) -> StorageResult<ScrollResult> {
+        let scroll = ScrollRequestInternal {
+            filter: source.filter.take(),
+            limit: Some(source.limit),
+            with_payload: Some(match &source.source_key {
+                Some(path) => WithPayloadInterface::Fields(vec![path.wildcard_indices()]),
+                None => WithPayloadInterface::Bool(false),
+            }),
+            ..Default::default()
+        };
+        check_strict_mode_toc(&scroll, timeout_secs, &source.collection, self, auth).await?;
+        self.scroll(
+            &source.collection,
+            scroll,
+            read_consistency,
+            routing_token,
+            Some(remaining),
+            source
+                .shard_key
+                .take()
+                .map_or(ShardSelectorInternal::All, ShardSelectorInternal::from),
+            auth.clone(),
+        )
+        .await
     }
 
     // Return unique values for a payload key, and a count of points for each value.
@@ -749,4 +878,93 @@ impl TableOfContent {
 
         Ok(())
     }
+}
+
+/// Project source values into a single condition so that mixed key types
+/// do not broaden an existing `should` clause in the target query.
+fn filter_from_condition(
+    key: JsonPath,
+    source_key: Option<&JsonPath>,
+    result: ScrollResult,
+    values_left: &mut usize,
+    bytes_left: &mut usize,
+) -> CollectionResult<Condition> {
+    if result.next_page_offset.is_some() {
+        return Err(CollectionError::bad_request(
+            "filter_from matched more points than its limit",
+        ));
+    }
+
+    let mut integers = Vec::new();
+    let mut strings = Vec::new();
+    let mut charge = |bytes| {
+        if *values_left == 0 || bytes > *bytes_left {
+            return Err(CollectionError::bad_request(
+                "filter_from exceeds 10000 values or 1 MiB of keys",
+            ));
+        }
+        *values_left -= 1;
+        *bytes_left -= bytes;
+        Ok(())
+    };
+
+    for point in result.points {
+        let Some(path) = source_key else {
+            match point.id {
+                PointIdType::NumId(id) => {
+                    charge(size_of::<i64>())?;
+                    integers.push(i64::try_from(id).map_err(|_| {
+                        CollectionError::bad_request(
+                            "filter_from point ID exceeds the signed integer range",
+                        )
+                    })?);
+                }
+                PointIdType::Uuid(id) => {
+                    let id = id.to_string();
+                    charge(id.len())?;
+                    strings.push(id);
+                }
+            }
+            continue;
+        };
+
+        let Some(payload) = point.payload else {
+            continue;
+        };
+        for value in payload.get_value(path) {
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            for value in values {
+                if value.is_null() {
+                    continue;
+                }
+                if let Some(n) = value.as_i64() {
+                    charge(size_of::<i64>())?;
+                    integers.push(n);
+                } else if let Some(s) = value.as_str() {
+                    charge(s.len())?;
+                    strings.push(s.to_owned());
+                } else {
+                    return Err(CollectionError::bad_request(
+                        "filter_from requires integer or string values",
+                    ));
+                }
+            }
+        }
+    }
+
+    let matches = |values| Condition::Field(FieldCondition::new_match(key.clone(), values));
+    Ok(match (integers.is_empty(), strings.is_empty()) {
+        (true, true) => Condition::HasId(HasIdCondition::from_iter([])),
+        (false, true) => matches(Match::from(integers)),
+        (true, false) => matches(Match::from(strings)),
+        (false, false) => Condition::Filter(Filter {
+            should: Some(vec![
+                matches(Match::from(integers)),
+                matches(Match::from(strings)),
+            ]),
+            ..Filter::new()
+        }),
+    })
 }

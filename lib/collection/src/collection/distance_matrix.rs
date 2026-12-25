@@ -274,6 +274,7 @@ impl Collection {
                         with_vector: WithVector::Bool(false),
                         with_payload: WithPayloadInterface::Bool(false),
                         lookup_from: None,
+                        filter_from: None,
                         with_prefetch_scores: WithPrefetchScores::DISABLED,
                     };
 

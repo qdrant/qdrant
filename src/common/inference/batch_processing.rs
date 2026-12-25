@@ -206,6 +206,7 @@ pub fn collect_query_request(request: &QueryRequestInternal) -> StorageResult<Ba
         with_vector: _,
         with_payload: _,
         lookup_from: _,
+        filter_from: _,
         with_prefetch_scores: _,
     } = request;
 

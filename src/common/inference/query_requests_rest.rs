@@ -116,6 +116,7 @@ pub async fn convert_query_request_from_rest(
         with_vector,
         with_payload,
         lookup_from,
+        filter_from,
         with_prefetch_scores,
     } = request;
 
@@ -145,6 +146,7 @@ pub async fn convert_query_request_from_rest(
         with_vector: with_vector.unwrap_or(CollectionQueryRequest::DEFAULT_WITH_VECTOR),
         with_payload: with_payload.unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PAYLOAD),
         lookup_from,
+        filter_from: filter_from.map(Box::new),
         with_prefetch_scores: with_prefetch_scores
             .unwrap_or(CollectionQueryRequest::DEFAULT_WITH_PREFETCH_SCORES),
     };

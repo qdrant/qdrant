@@ -247,6 +247,9 @@ impl CheckableCollectionOperation for CollectionQueryRequest {
 
     fn check_access(&self, access: &CollectionAccessList) -> Result<(), StorageError> {
         access.check_lookup_from(&self.lookup_from)?;
+        if let Some(source) = &self.filter_from {
+            access.find_view(&source.collection)?;
+        }
 
         for prefetch_query in self.prefetch.iter() {
             check_access_for_prefetch(prefetch_query, access)?;
