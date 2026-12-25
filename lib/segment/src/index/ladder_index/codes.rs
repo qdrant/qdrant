@@ -16,6 +16,8 @@
 use super::pca::dot;
 use super::tree::{LEVELS, Tree};
 
+mod second;
+
 /// Cumulative bits of the code stages: the prototype's default ladder (`s512`).
 pub const STAGE_BITS: [usize; 3] = [512, 1024, 2048];
 pub const STAGES: usize = STAGE_BITS.len();

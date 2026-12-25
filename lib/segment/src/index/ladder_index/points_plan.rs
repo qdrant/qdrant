@@ -417,7 +417,7 @@ impl<S: UniversalRead> LadderData<S> {
         let stride = self.config.point_code_bytes();
         let [stage0_bytes, _] = self.config.stage_bytes;
         let dots = self.coder.dots(query, self.coder.coded());
-        let mut codes = self.coder.query(query, &dots);
+        let codes = self.coder.query(query, &dots);
         // First stage for every point, second for the best of the first
         let mut first: Vec<(f32, PointOffsetType, u32)> = arena
             .chunks_exact(stride)
@@ -431,12 +431,13 @@ impl<S: UniversalRead> LadderData<S> {
             first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
             first.truncate(second_count);
         }
+        let second_stage = self.coder.second_stage(&codes);
         let scored: Vec<(f32, PointOffsetType, u32)> = first
             .into_iter()
             .map(|(_, id, index)| {
                 let stages = &arena[index as usize * stride..][..stride];
                 let (stage0, stage1) = stages.split_at(stage0_bytes);
-                let estimate = self.coder.estimate(&mut codes, &[stage0, stage1]);
+                let estimate = second_stage.estimate(stage0, stage1);
                 (estimate, id, index)
             })
             .collect();
