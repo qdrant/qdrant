@@ -14,7 +14,6 @@ const DETAIL: TelemetryDetail = TelemetryDetail {
     level: DetailsLevel::Level2,
     histograms: false,
     per_collection: false,
-    workload: true,
 };
 const REPORTING_INTERVAL: Duration = Duration::from_secs(60 * 60); // One hour
 

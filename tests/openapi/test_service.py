@@ -174,6 +174,9 @@ def test_telemetry_detail(level: int):
             segment = local_shard['segments'][0]
             assert set(segment.keys()) == {'info', 'config', 'vector_index_searches', 'payload_field_indices'}
 
+            segments = [s for shard in collection['shards'] for s in shard['local']['segments']]
+            assert collection['workload']['num_vectors'] == sum(s['info']['num_vectors'] for s in segments) > 0
+
 
 def test_issues():
     response = request_with_validation(

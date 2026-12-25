@@ -21,7 +21,7 @@ use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::full_text_index::Bm25Params;
 use crate::index::{PayloadIndexRead, UniversalReadExt};
 use crate::json_path::JsonPath;
-use crate::telemetry::{SegmentTelemetry, VectorIndexSearchesTelemetry};
+use crate::telemetry::SegmentTelemetry;
 use crate::types::{
     ExtendedPointId, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
     PointAtOffset, PointIdType, ScoredPoint, SearchParams, SegmentConfig, SegmentInfo, SegmentType,
@@ -372,10 +372,6 @@ impl<S: UniversalReadExt + 'static> ReadSegmentEntry for ReadOnlySegment<S> {
                 detail,
             )
         })
-    }
-
-    fn vector_index_searches(&self, detail: TelemetryDetail) -> Vec<VectorIndexSearchesTelemetry> {
-        self.with_view(|view| view.vector_index_searches(detail))
     }
 
     fn fill_query_context(&self, query_context: &mut QueryContext) -> OperationResult<()> {

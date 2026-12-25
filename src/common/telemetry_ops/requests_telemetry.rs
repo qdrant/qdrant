@@ -348,7 +348,6 @@ mod tests {
             level: DetailsLevel::Level0,
             histograms: false,
             per_collection: true,
-            workload: false,
         }
     }
 

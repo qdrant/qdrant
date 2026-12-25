@@ -35,9 +35,6 @@ pub struct TelemetryDetail {
     pub level: DetailsLevel,
     pub histograms: bool,
     pub per_collection: bool,
-    /// Add a compact workload summary to each collection, from [`DetailsLevel::Level2`] on.
-    /// Off for consumers that would drop it: metrics and the internal telemetry service.
-    pub workload: bool,
 }
 
 impl TelemetryDetail {
@@ -46,7 +43,6 @@ impl TelemetryDetail {
             level,
             histograms,
             per_collection: false,
-            workload: false,
         }
     }
 }
@@ -71,7 +67,6 @@ pub enum DetailsLevel {
     /// Collections:
     ///  - detailed config
     ///  - Shards - basic config
-    ///  - workload summary
     Level2,
     /// Shards:
     ///  - detailed config
@@ -87,7 +82,6 @@ impl Default for TelemetryDetail {
             level: DetailsLevel::Level0,
             histograms: false,
             per_collection: false,
-            workload: false,
         }
     }
 }

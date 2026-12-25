@@ -50,39 +50,25 @@ pub struct SnapshotTelemetryCollector {
     pub snapshots_total: Arc<AtomicUsize>,
 }
 
-/// How long collecting the workload summary of all collections may take.
+/// How long collecting the workload summary may take, for all collections and for a single one.
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long collecting the workload summary of a single collection may take, so that a busy one
-/// doesn't use up the time of the others.
 const COLLECTION_WORKLOAD_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Best effort: a busy collection goes without a summary, it must not fail the whole report.
+/// Best effort: a busy collection goes without a summary, it must not fail the whole telemetry.
 async fn collect_workload(
     collection: &Collection,
     deadline: Instant,
 ) -> Option<CollectionWorkloadTelemetry> {
-    let now = Instant::now();
-    if now >= deadline {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(COLLECTION_WORKLOAD_TIMEOUT);
+    if timeout.is_zero() {
         return None;
     }
-    let deadline = deadline.min(now + COLLECTION_WORKLOAD_TIMEOUT);
-
-    let collect = collection.get_workload_telemetry(deadline);
-    match tokio::time::timeout_at(deadline.into(), collect).await {
-        Ok(Ok(workload)) => workload,
-        Ok(Err(err)) => {
-            log::debug!("Skipping workload summary of {}: {err}", collection.name());
-            None
-        }
-        Err(_elapsed) => {
-            log::debug!(
-                "Skipping workload summary of {}: timeout",
-                collection.name()
-            );
-            None
-        }
-    }
+    let detail = TelemetryDetail::new(DetailsLevel::Level4, false);
+    let telemetry = collection.get_telemetry_data(detail, timeout);
+    let telemetry = tokio::time::timeout(timeout, telemetry).await.ok()?.ok()?;
+    CollectionWorkloadTelemetry::from_shards(&telemetry.shards?)
 }
 
 impl TableOfContent {
@@ -108,9 +94,12 @@ impl TableOfContent {
             }
             if let Ok(collection) = self.get_collection(collection_pass).await {
                 let mut telemetry = collection.get_telemetry_data(detail, timeout).await?;
-                if detail.workload && detail.level >= DetailsLevel::Level2 {
-                    telemetry.workload = collect_workload(&collection, workload_deadline).await;
-                }
+                telemetry.workload = match &telemetry.shards {
+                    Some(shards) if detail.level >= DetailsLevel::Level4 => {
+                        CollectionWorkloadTelemetry::from_shards(shards)
+                    }
+                    _ => collect_workload(&collection, workload_deadline).await,
+                };
                 collection_telemetry.push(telemetry);
             }
         }

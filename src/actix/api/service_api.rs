@@ -59,7 +59,6 @@ fn telemetry(
             level: details_level,
             histograms: false,
             per_collection: params.per_collection.unwrap_or(false),
-            workload: true,
         };
         let telemetry_data = telemetry_collector
             .prepare_data(&auth, detail, None, params.timeout())
@@ -110,7 +109,6 @@ async fn metrics(
                 level: DetailsLevel::Level4,
                 histograms: true,
                 per_collection,
-                workload: false,
             },
             None,
             params.timeout(),

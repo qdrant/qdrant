@@ -22,7 +22,7 @@ use segment::entry::entry_point::{NonAppendableSegmentEntry, ReadSegmentEntry, S
 use segment::index::field_index::full_text_index::Bm25Params;
 use segment::index::field_index::{CardinalityEstimation, FieldIndex};
 use segment::json_path::JsonPath;
-use segment::telemetry::{SegmentTelemetry, VectorIndexSearchesTelemetry};
+use segment::telemetry::SegmentTelemetry;
 use segment::types::*;
 use uuid::Uuid;
 
@@ -968,13 +968,6 @@ impl ReadSegmentEntry for ProxySegment {
 
     fn get_telemetry_data(&self, detail: TelemetryDetail) -> OperationResult<SegmentTelemetry> {
         self.wrapped_segment.get().read().get_telemetry_data(detail)
-    }
-
-    fn vector_index_searches(&self, detail: TelemetryDetail) -> Vec<VectorIndexSearchesTelemetry> {
-        self.wrapped_segment
-            .get()
-            .read()
-            .vector_index_searches(detail)
     }
 
     fn fill_query_context(&self, query_context: &mut QueryContext) -> OperationResult<()> {

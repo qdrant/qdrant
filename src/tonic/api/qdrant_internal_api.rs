@@ -103,7 +103,6 @@ impl QdrantInternal for QdrantInternalService {
             level: details_level,
             histograms: false,
             per_collection: false,
-            workload: false,
         };
 
         let only_collections =

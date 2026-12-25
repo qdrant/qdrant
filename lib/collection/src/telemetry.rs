@@ -48,7 +48,7 @@ pub struct CollectionTelemetry {
     #[anonymize(false)]
     pub shard_clean_tasks: Option<HashMap<ShardId, ShardCleanStatusTelemetry>>,
 
-    /// Compact workload summary. Absent if this node has no shards of the collection, or if they
+    /// Workload summary. Absent if this node has no shards of the collection, or if they
     /// were too busy to collect it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<CollectionWorkloadTelemetry>,
