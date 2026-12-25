@@ -17,14 +17,6 @@
     R = _mm_cvtss_f32(x32); \
     }
 
-#define HSUM128_EPI16(X, R) \
-    int R = 0; \
-    { \
-    __m128i x64 = _mm_add_epi16(X, _mm_srli_si128(X, 8)); \
-    __m128i x32 = _mm_add_epi16(x64, _mm_srli_si128(x64, 4)); \
-    R = _mm_extract_epi16(x32, 0) + _mm_extract_epi16(x32, 1); \
-    }
-
 EXPORT float impl_score_dot_sse(
     const uint8_t* query_ptr,
     const uint8_t* vector_ptr,
@@ -474,40 +466,22 @@ EXPORT float impl_score_l1_sse(
     const uint8_t* vector_ptr,
     uint32_t dim
 ) {
-    const __m128i* v_ptr = (const __m128i*)vector_ptr;
-    const __m128i* q_ptr = (const __m128i*)query_ptr;
-
     uint32_t m = dim - (dim % 16);
-    __m128i sum128 = _mm_setzero_si128();
+    __m128i sum64 = _mm_setzero_si128();
 
-    // the vector sizes are assumed to be multiples of 16, no remaining part here
     for (uint32_t i = 0; i < m; i += 16) {
-        __m128i vec2 = _mm_loadu_si128(v_ptr);
-        __m128i vec1 = _mm_loadu_si128(q_ptr);
-        v_ptr++;
-        q_ptr++;
-
-        // Compute the difference in both directions
-        __m128i diff1 = _mm_subs_epu8(vec1, vec2);
-        __m128i diff2 = _mm_subs_epu8(vec2, vec1);
-
-        // Take the maximum
-        __m128i abs_diff = _mm_max_epu8(diff1, diff2);
-
-        __m128i abs_diff16_low = _mm_unpacklo_epi8(abs_diff, _mm_setzero_si128());
-        __m128i abs_diff16_high = _mm_unpackhi_epi8(abs_diff, _mm_setzero_si128());
-
-        sum128 = _mm_add_epi16(sum128, abs_diff16_low);
-        sum128 = _mm_add_epi16(sum128, abs_diff16_high);
+        __m128i q = _mm_loadu_si128((const __m128i*)(query_ptr + i));
+        __m128i v = _mm_loadu_si128((const __m128i*)(vector_ptr + i));
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(q, v));
     }
 
-    // Convert 16-bit sums to 32-bit and sum them up
-    __m128i sum_epi32 = _mm_add_epi32(
-        _mm_unpacklo_epi16(sum128, _mm_setzero_si128()),
-        _mm_unpackhi_epi16(sum128, _mm_setzero_si128()));
+    __m128i sum_hi = _mm_srli_si128(sum64, 8);
+    int64_t sum = _mm_cvtsi128_si64(_mm_add_epi64(sum64, sum_hi));
 
-    // Horizontal sum using the macro
-    HSUM128_EPI16(sum_epi32, sum);
+    for (uint32_t i = m; i < dim; i++) {
+        int d = (int)query_ptr[i] - (int)vector_ptr[i];
+        sum += d < 0 ? -d : d;
+    }
 
-    return (float) sum;
+    return (float)sum;
 }

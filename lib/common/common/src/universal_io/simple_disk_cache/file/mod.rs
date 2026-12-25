@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 
 use super::local_state::LocalState;
 use super::meta::{self, MirrorMeta};
-use super::{DiskCacheFs, DiskCacheRemote};
+use super::{BlockSize, DiskCacheFs, DiskCacheRemote};
 use crate::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::universal_io::{
     OpenOptions, OwnedPipeline, UioResult, UniversalFlush, UniversalIoError, UniversalRead,
@@ -79,6 +79,8 @@ where
     etag: Mutex<Option<String>>,
     /// Set when this instance's mirror may outlive it.
     kept: Option<KeptMirror>,
+    /// Block size of the mirror, from the open extras.
+    pub(super) block_size: BlockSize,
 }
 
 /// A [`MirrorMode::Persistent`](super::MirrorMode::Persistent) mirror, kept on
@@ -237,6 +239,7 @@ where
         state: State<R>,
         etag: Option<String>,
         kept: Option<KeptMirror>,
+        block_size: BlockSize,
     ) -> Self {
         let is_ready = state.is_ready();
         Self {
@@ -249,6 +252,7 @@ where
             is_ready: AtomicBool::new(is_ready),
             etag: Mutex::new(etag),
             kept,
+            block_size,
         }
     }
 
@@ -322,6 +326,7 @@ where
             mirror: self.local_path.clone(),
             etag: opened_etag,
             len,
+            block_size: local.block_size.bytes(),
             fetched: local.fetched_blocks(),
         };
         meta::store(&base, &meta).is_ok()

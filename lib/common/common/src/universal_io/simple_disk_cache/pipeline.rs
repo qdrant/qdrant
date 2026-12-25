@@ -10,9 +10,7 @@ use crate::ambient::hw::HwMetric;
 use crate::ext::aligned_vec::ACow;
 use crate::generic_consts::{AccessPattern, Random, Sequential};
 use crate::universal_io::simple_disk_cache::local_state::LocalState;
-use crate::universal_io::simple_disk_cache::{
-    BLOCK_SIZE, DiskCache, DiskCacheRemote, block_aligned_fetch, to_block_range,
-};
+use crate::universal_io::simple_disk_cache::{DiskCache, DiskCacheRemote};
 use crate::universal_io::{ReadPipeline, UioResult, UniversalIoError, UniversalRead, UserData};
 
 #[cfg(target_os = "linux")]
@@ -127,7 +125,8 @@ where
         });
     }
 
-    let blocks_range = to_block_range(range.clone());
+    let block_size = local.block_size;
+    let blocks_range = block_size.to_block_range(range.clone());
 
     // Fast path skips the bitmap mutex once the file is fully populated.
     if local.contains(blocks_range.clone()) {
@@ -145,13 +144,13 @@ where
             is_sequential: P::IS_SEQUENTIAL,
         });
     };
-    let block_bytes = |block: u32| u64::from(block) * BLOCK_SIZE as u64;
-    let range =
-        range.start.max(block_bytes(missing.start))..range.end.min(block_bytes(missing.end));
+    let range = range.start.max(block_size.block_start(missing.start))
+        ..range.end.min(block_size.block_start(missing.end));
 
-    // BLOCK_SIZE aligned, clamped to EOF. `range` is non-empty here, so the
+    // Block aligned, clamped to EOF. `range` is non-empty here, so the
     // block range is non-empty and `block_aligned_fetch` yields `Some`.
-    let (blocks_range, blocks_byte_range) = block_aligned_fetch(range, local.mmap().len::<u8>()?)
+    let (blocks_range, blocks_byte_range) = block_size
+        .block_aligned_fetch(range, local.mmap().len::<u8>()?)
         .expect("non-empty range has a non-empty block range");
 
     Ok(Source::Remote {
@@ -394,15 +393,16 @@ where
         state.local.placeholders.remove(&read.placeholder);
 
         // confirm it isn't available locally
-        let blocks_range = to_block_range(read.range.clone());
+        let block_size = state.local.block_size;
+        let blocks_range = block_size.to_block_range(read.range.clone());
         if state.local.contains(blocks_range) {
             return unsafe { self.finish(read) }.map(Some);
         }
 
         // fetch independently on this pipeline
-        let (blocks_range, blocks_byte_range) =
-            block_aligned_fetch(read.range.clone(), state.local.mmap().len::<u8>()?)
-                .expect("non-empty range has non-empty block range");
+        let (blocks_range, blocks_byte_range) = block_size
+            .block_aligned_fetch(read.range.clone(), state.local.mmap().len::<u8>()?)
+            .expect("non-empty range has non-empty block range");
         let guard = Placeholder::new_unshared(blocks_range, blocks_byte_range);
         let placeholder = self.schedule_remote_fetch(read.file, guard, read.is_sequential)?;
         self.pending.push_front(ScheduledRead {

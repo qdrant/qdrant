@@ -24,6 +24,20 @@ pub trait OpenExtra: Default + Debug {
     /// no-op.
     #[must_use]
     fn with_known_etag(self, known_etag: Option<String>) -> Self;
+
+    /// Hint about the block size a block cache fetches the file in. Backends
+    /// without one treat this as a no-op.
+    #[must_use]
+    fn with_cache_block_size(self, block_size: CacheBlockSize) -> Self;
+}
+
+/// Block size a block cache fetches a file in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheBlockSize {
+    #[default]
+    Default,
+    /// For files read in small random records, so less is fetched around each.
+    Small,
 }
 
 impl OpenExtra for () {
@@ -32,4 +46,6 @@ impl OpenExtra for () {
     fn with_known_len(self, _known_len: u64) -> Self {}
 
     fn with_known_etag(self, _known_etag: Option<String>) -> Self {}
+
+    fn with_cache_block_size(self, _block_size: CacheBlockSize) -> Self {}
 }
