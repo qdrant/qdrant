@@ -125,6 +125,64 @@ where
     Ok((range_size as f32 / avg_values_per_point).max(1.0).round() as usize)
 }
 
+/// The first second of a minute shares index keys with a possible preceding leap second.
+/// When a range cuts through that second, fall back to the original payload if any
+/// indexed values could be on the other side of the bound.
+fn range_needs_payload_check<T, I>(index: &I, range: &RangeInterface) -> OperationResult<bool>
+where
+    T: Encodable + Numericable + StoredValue + Default,
+    I: NumericIndexRead<T>,
+{
+    let RangeInterface::DateTime(range) = range else {
+        return Ok(false);
+    };
+
+    const MICROS_PER_SECOND: i64 = 1_000_000;
+    for (bound, split_after_bound) in [
+        (range.gt, true),
+        (range.gte, false),
+        (range.lt, false),
+        (range.lte, true),
+    ] {
+        let Some(bound) = bound else { continue };
+        let timestamp = bound.timestamp();
+        let second = timestamp.div_euclid(MICROS_PER_SECOND);
+        if second.rem_euclid(60) != 0 {
+            continue;
+        }
+
+        let second_start = second * MICROS_PER_SECOND;
+        let second_end = second_start + MICROS_PER_SECOND;
+        let cutoff = timestamp + i64::from(split_after_bound);
+        // Leap-second values sort before all ordinary values in the shared
+        // second. Only one side of the encoded cutoff can disagree with that
+        // ordering, depending on which kind of value the bound represents.
+        let (start, end) = if bound.0.timestamp_subsec_micros() >= MICROS_PER_SECOND as u32 {
+            (second_start, cutoff)
+        } else {
+            (cutoff, second_end)
+        };
+        if start >= end {
+            continue;
+        }
+
+        let start = Included(Point::new(
+            T::from_u128(start as u128),
+            PointOffsetType::MIN,
+        ));
+        let end = Excluded(Point::new(T::from_u128(end as u128), PointOffsetType::MIN));
+        if index
+            .orderable_values_range(start, end)?
+            .next()
+            .transpose()?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Point iterator for a `match`/`range` field condition.
 ///
 /// Returns `Ok(None)` when the condition is not one a numeric index can
@@ -154,6 +212,9 @@ where
     let Some(range_cond) = condition.range.as_ref() else {
         return Ok(None);
     };
+    if range_needs_payload_check::<T, _>(index, range_cond)? {
+        return Ok(None);
+    }
 
     let (start_bound, end_bound) = match range_cond {
         RangeInterface::Float(float_range) => T::from_f64_range(*float_range),
@@ -197,16 +258,16 @@ where
         }
     }
 
-    condition
-        .range
-        .as_ref()
-        .map(|range| {
-            let mut cardinality = range_cardinality(index, range)?;
-            cardinality
-                .push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
-            Ok(cardinality)
-        })
-        .transpose()
+    let Some(range) = condition.range.as_ref() else {
+        return Ok(None);
+    };
+    if range_needs_payload_check::<T, _>(index, range)? {
+        // A primary clause can answer a filter without checking each point's payload.
+        return Ok(None);
+    }
+    let mut cardinality = range_cardinality(index, range)?;
+    cardinality.push_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone())));
+    Ok(Some(cardinality))
 }
 
 /// Iterate histogram-balanced payload blocks of at least `threshold` size.
@@ -295,7 +356,7 @@ where
 pub(super) fn condition_checker<'a, T, I>(
     index: &'a I,
     condition: &FieldCondition,
-) -> Option<RangeConditionChecker<'a, I, T>>
+) -> OperationResult<Option<RangeConditionChecker<'a, I, T>>>
 where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,
@@ -314,7 +375,12 @@ where
         is_null: _,
     } = condition;
 
-    let range = range.as_ref()?;
+    let Some(range) = range.as_ref() else {
+        return Ok(None);
+    };
+    if range_needs_payload_check::<T, _>(index, range)? {
+        return Ok(None);
+    }
     // Convert the range bounds into the index's storage type `T`.
     // `T::from_f64_range` / `T::from_u128` are total functions provided by
     // `Numericable`, so every numeric variant (Int / Float / Datetime /
@@ -328,7 +394,7 @@ where
         }
     };
 
-    Some(RangeConditionChecker { index, typed_range })
+    Ok(Some(RangeConditionChecker { index, typed_range }))
 }
 
 pub struct RangeConditionChecker<'a, I, T> {

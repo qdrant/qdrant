@@ -63,6 +63,6 @@ where
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(query::condition_checker(self, condition).map(T::condition_checker_read_only::<S>))
+        Ok(query::condition_checker(self, condition)?.map(T::condition_checker_read_only::<S>))
     }
 }

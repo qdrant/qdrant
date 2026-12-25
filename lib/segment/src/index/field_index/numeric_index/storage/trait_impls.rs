@@ -98,7 +98,7 @@ where
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(query::condition_checker(self, condition).map(T::condition_checker_writable))
+        Ok(query::condition_checker(self, condition)?.map(T::condition_checker_writable))
     }
 }
 
