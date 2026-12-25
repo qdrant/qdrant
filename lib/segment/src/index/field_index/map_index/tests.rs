@@ -619,6 +619,7 @@ fn test_pushed_points_are_the_filtered_ones(
     index_type: IndexType,
     #[values(&[], &[3, 4, 40])] deleted: &[PointOffsetType],
 ) {
+    let _scope = ambient::test_guard();
     // Points with one value and with two, both of which a condition may ask for
     let data: Vec<Vec<IntPayloadType>> = (0..50i64)
         .map(|id| match id % 5 {
