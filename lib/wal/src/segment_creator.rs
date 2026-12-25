@@ -150,6 +150,10 @@ impl SegmentCreatorV2 {
         self.schedule_creation();
         Ok(segment)
     }
+
+    pub fn push_front(&mut self, segment: OpenSegment) {
+        self.pending_segments.insert(0, segment);
+    }
 }
 
 impl Drop for SegmentCreatorV2 {
