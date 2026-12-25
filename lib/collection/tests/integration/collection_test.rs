@@ -551,6 +551,80 @@ async fn test_scroll_without_payload_or_vectors() {
     }
 }
 
+/// An `order_by` query returns one row per value, and all rows of a point must keep
+/// their payload when it is retrieved after merging shard results (large offset).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_query_order_by_repeated_point_with_payload() {
+    const KEY: &str = "rank";
+
+    let collection_dir = Builder::new().prefix("collection").tempdir().unwrap();
+    let collection = simple_collection_fixture(collection_dir.path(), 1).await;
+
+    let ranks = (0..24).collect_vec();
+    let batch = BatchPersisted {
+        ids: vec![1.into()],
+        vectors: BatchVectorStructPersisted::Single(vec![vec![1.0, 0.0, 0.0, 0.0]]),
+        payloads: Some(vec![Some(Payload(Map::from_iter([(
+            KEY.to_string(),
+            ranks.into(),
+        )])))]),
+    };
+    let insert_points = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::from(batch),
+    ));
+    collection
+        .update_from_client_simple(insert_points, true, None, WriteOrdering::default())
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+    collection
+        .create_payload_index_with_wait(
+            KEY.parse().unwrap(),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+            true,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    for with_payload in [false, true] {
+        let points = collection
+            .query(
+                ShardQueryRequest {
+                    prefetches: vec![],
+                    query: Some(ScoringQuery::OrderBy(OrderBy {
+                        key: KEY.parse().unwrap(),
+                        direction: Some(Direction::Asc),
+                        start_from: None,
+                    })),
+                    filter: None,
+                    score_threshold: None,
+                    limit: 2,
+                    offset: 20,
+                    params: None,
+                    with_vector: WithVector::Bool(false),
+                    with_payload: WithPayloadInterface::Bool(with_payload),
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
+                },
+                None,
+                None,
+                ShardSelectorInternal::All,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        assert_eq!(points.len(), 2, "with_payload: {with_payload}");
+        assert!(points.iter().all(|point| point.id == 1.into()));
+        assert!(
+            points
+                .iter()
+                .all(|point| point.payload.is_some() == with_payload)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ordered_read_api() {
     test_ordered_scroll_api_with_shards(1).await;
