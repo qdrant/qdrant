@@ -1081,6 +1081,91 @@ fn test_points_deduplication_bug() {
     );
 }
 
+/// Segment with points `0..point_count`, all of the same version.
+fn segment_with_same_version_points(path: &Path, point_count: u64) -> LockedSegment {
+    let mut segment = empty_segment(path);
+    for id in 0..point_count {
+        segment
+            .upsert_point(1, id.into(), only_default_vector(&[0.0; 4]))
+            .unwrap();
+    }
+    LockedSegment::from(segment)
+}
+
+/// Points left in each segment after deduplication, in the order of `segments`. The holder gets
+/// the segments in `load_order`.
+fn points_after_deduplication(
+    segments: &[LockedSegment],
+    load_order: &[usize],
+) -> Vec<Vec<PointIdType>> {
+    let mut holder = SegmentHolder::default();
+    let segment_ids: HashMap<usize, SegmentId> = load_order
+        .iter()
+        .map(|&idx| (idx, holder.add_new_locked(segments[idx].clone())))
+        .collect();
+    let duplicates = holder.find_duplicated_points();
+
+    segments
+        .iter()
+        .enumerate()
+        .map(|(idx, segment)| {
+            let LockedSegment::Original(segment) = segment else {
+                panic!("expected an original segment");
+            };
+            let removed = duplicates.get(&segment_ids[&idx]);
+            segment
+                .read()
+                .iter_points()
+                .filter(|point_id| !removed.is_some_and(|removed| removed.contains(point_id)))
+                .collect()
+        })
+        .collect()
+}
+
+/// Copies of the same version must stay together in the largest segment.
+///
+/// See: <https://github.com/qdrant/qdrant/issues/12386>
+#[test]
+fn test_points_deduplication_prefers_largest_segment() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let segments =
+        [2, 10, 5].map(|point_count| segment_with_same_version_points(dir.path(), point_count));
+    let all_points: Vec<PointIdType> = (0..10).map(PointIdType::from).collect();
+
+    for load_order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        assert_eq!(
+            points_after_deduplication(&segments, &load_order),
+            [vec![], all_points.clone(), vec![]],
+            "load order {load_order:?}",
+        );
+    }
+}
+
+/// Segments are loaded concurrently, so their order must not decide which copies are kept.
+///
+/// See: <https://github.com/qdrant/qdrant/issues/12386>
+#[test]
+fn test_points_deduplication_ignores_load_order() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let segments = [5, 5].map(|count| segment_with_same_version_points(dir.path(), count));
+
+    assert_eq!(
+        points_after_deduplication(&segments, &[0, 1]),
+        points_after_deduplication(&segments, &[1, 0]),
+    );
+}
+
 #[test]
 fn test_points_deduplication_randomized() {
     const POINT_COUNT: usize = 1000;

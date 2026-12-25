@@ -1604,7 +1604,8 @@ impl SegmentHolder {
     ///
     /// Checks all segments and removes duplicated and outdated points.
     /// If two points have the same id, the point with the highest version is kept.
-    /// If two points have the same id and version, one of them is kept.
+    /// If two points have the same id and version, the copy in the segment with the most points is
+    /// kept.
     pub fn deduplicate_points_tasks(&self) -> Vec<impl Fn() -> OperationResult<usize> + 'static> {
         let points_to_remove = self.find_duplicated_points();
 
@@ -1638,6 +1639,8 @@ impl SegmentHolder {
     pub fn find_duplicated_points(&self) -> AHashMap<SegmentId, Vec<PointIdType>> {
         struct DedupPoint {
             segment_id: SegmentId,
+            /// Position of the segment in the order of preference for copies of the same version.
+            segment_rank: usize,
             point_id: PointIdType,
             version: Option<SeqNumberType>,
             is_deferred: bool,
@@ -1663,12 +1666,26 @@ impl SegmentHolder {
             .map(|(segment_id, segment)| (*segment_id, segment.read()))
             .collect::<BTreeMap<_, _>>();
 
-        // Iterator produces groups of points by point ID
-        let point_group_iter = locked_segments
+        // Prefer to keep copies in larger segments. Spreading them over many segments leaves each
+        // HNSW graph with mostly deleted points, which hurts search recall.
+        // Segment IDs depend on the order in which segments finished loading, so break ties by
+        // UUID to keep the same copies on each load.
+        let ranked_segments = locked_segments
             .iter()
-            .map(|(&segment_id, segment)| {
+            .sorted_by_key(|(_, segment)| {
+                (
+                    Reverse(segment.available_point_count()),
+                    segment.segment_uuid(),
+                )
+            })
+            .enumerate();
+
+        // Iterator produces groups of points by point ID
+        let point_group_iter = ranked_segments
+            .map(|(segment_rank, (&segment_id, segment))| {
                 segment.iter_points().map(move |point_id| DedupPoint {
                     segment_id,
+                    segment_rank,
                     point_id,
                     version: None,
                     is_deferred: false,
@@ -1696,8 +1713,8 @@ impl SegmentHolder {
             }
 
             // Sort points from highest to lowest version
-            // If versions are equal, sort by segment ID to make the order deterministic.
-            points.sort_unstable_by_key(|p| (Reverse(p.version), p.segment_id));
+            // If versions are equal, sort by segment rank to make the order deterministic.
+            points.sort_unstable_by_key(|p| (Reverse(p.version), p.segment_rank));
 
             let latest_version = points[0].version;
 
