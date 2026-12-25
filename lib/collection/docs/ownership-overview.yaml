@@ -1,0 +1,26 @@
+# Source-linked documentation proposal; see ownership-overview.md.
+canvas: {background: "#ffffff"}
+theme:
+  text: {size: 28, color: "#17251F"}
+  palette: {top: "#9ACFBC", left: "#4A887A", right: "#7EAD9F"}
+nodes:
+  scene:
+    shape: composite
+    layout: {mode: auto, gap: 1.2}
+    parts:
+      - {"id": "collection", "shape": "rectangle", "label": "Collection", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 160, "d": 90, "h": 20}}
+      - {"id": "holder", "shape": "rectangle", "label": "ShardHolder", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 176, "d": 90, "h": 20}}
+      - {"id": "replicas", "shape": "rectangle", "label": "ShardReplicaSet", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 240, "d": 90, "h": 20}}
+      - {"id": "local", "shape": "rectangle", "label": "LocalShard", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 160, "d": 90, "h": 20}}
+      - {"id": "remote", "shape": "rectangle", "label": "RemoteShard", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 176, "d": 90, "h": 20}}
+      - {"id": "segments", "shape": "rectangle", "label": "Segments", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 140, "d": 90, "h": 20}}
+      - {"id": "wal", "shape": "rectangle", "label": "RecoverableWal", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 224, "d": 90, "h": 20}}
+      - {"id": "updater", "shape": "rectangle", "label": "UpdateHandler", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 208, "d": 90, "h": 20}}
+    connectors:
+      - {"from": "collection", "to": "holder", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "holder", "to": "replicas", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "replicas", "to": "local", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "replicas", "to": "remote", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "local", "to": "segments", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "local", "to": "wal", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "local", "to": "updater", "routing": "orthogonal", "arrow": "triangle"}
