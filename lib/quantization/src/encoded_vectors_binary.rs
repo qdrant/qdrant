@@ -99,21 +99,41 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         EncodedBinVector { encoded_vector }
     }
 
-    /// ORs `bit` into bit `index` of `encoded_vector`, without branching on it: the bits of a
-    /// vector are close to random, so a branch would be mispredicted on about every other one.
-    /// A `false` bit never clears a set one, so the buffer must start zeroed. The 1.5-bit
-    /// encoding relies on the OR to merge two values into one shared bit.
+    /// ORs `bit` into bit `index` of the words viewed as `encoded_bytes`, without branching on
+    /// it: the bits of a vector are close to random, so a branch would be mispredicted on about
+    /// every other one. A `false` bit never clears a set one, so the buffer must start zeroed.
+    /// The 1.5-bit encoding relies on the OR to merge two values into one shared bit.
+    ///
+    /// The bit is set in its byte rather than in its word: shifting a `u128` by a variable
+    /// amount takes several instructions and a read-modify-write of both of its halves, while
+    /// shifting a byte takes one.
     #[inline(always)]
-    fn set_bit(encoded_vector: &mut [TBitsStoreType], index: usize, bit: bool) {
-        let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
-        encoded_vector[index / bits_count] |= TBitsStoreType::from(bit) << (index % bits_count);
+    fn set_bit(encoded_bytes: &mut [u8], index: usize, bit: bool) {
+        encoded_bytes[Self::byte_index(index)] |= u8::from(bit) << (index % u8::BITS as usize);
+    }
+
+    /// Index of the byte that holds bit `index` of the words, in their byte view.
+    #[inline(always)]
+    fn byte_index(index: usize) -> usize {
+        let byte_bits = u8::BITS as usize;
+        if cfg!(target_endian = "little") {
+            // Byte `k` of a word holds its bits `8k..8k + 8`, so the words are one bit string.
+            index / byte_bits
+        } else {
+            // Bytes are stored from the most significant one.
+            let word_size = std::mem::size_of::<TBitsStoreType>();
+            let word_bits = byte_bits * word_size;
+            let byte_in_word = (index % word_bits) / byte_bits;
+            (index / word_bits) * word_size + (word_size - 1 - byte_in_word)
+        }
     }
 
     fn encode_one_bit_vector(vector: &[f32], encoded_vector: &mut [TBitsStoreType]) {
+        let encoded_bytes: &mut [u8] = bytemuck::cast_slice_mut(encoded_vector);
         for (i, &v) in vector.iter().enumerate() {
             // flag is true if the value is positive
             // It's expected that the vector value is in range [-1; 1]
-            Self::set_bit(encoded_vector, i, v > 0.0);
+            Self::set_bit(encoded_bytes, i, v > 0.0);
         }
     }
 
@@ -122,12 +142,13 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         encoded_vector: &mut [TBitsStoreType],
         vector_stats: &Option<VectorStats>,
     ) {
+        let encoded_bytes: &mut [u8] = bytemuck::cast_slice_mut(encoded_vector);
         for i in 0..vector.len() {
             let value = vector[i];
             let stats = vector_stats.as_ref().map(|stats| &stats.elements_stats[i]);
             let (b1, b2) = Self::encode_two_bits_value(value, stats);
-            Self::set_bit(encoded_vector, i, b1);
-            Self::set_bit(encoded_vector, vector.len() + i, b2);
+            Self::set_bit(encoded_bytes, i, b1);
+            Self::set_bit(encoded_bytes, vector.len() + i, b2);
         }
     }
 
@@ -148,12 +169,13 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
         // Example 2:
         // `Value1` has `[0,0]` 2bits encoding, value `Value2` has `[1,0]` 2bits encoding.
         // The resulting 1.5bit encoding will be `[value1[0], value2[0], value1[1] | value2[1]] = [0, 1, 0]`.
+        let encoded_bytes: &mut [u8] = bytemuck::cast_slice_mut(encoded_vector);
         for i in 0..vector.len() {
             let value = vector[i];
             let stats = vector_stats.as_ref().map(|stats| &stats.elements_stats[i]);
             let (b1, b2) = Self::encode_two_bits_value(value, stats);
-            Self::set_bit(encoded_vector, i, b1);
-            Self::set_bit(encoded_vector, vector.len() + i / 2, b2);
+            Self::set_bit(encoded_bytes, i, b1);
+            Self::set_bit(encoded_bytes, vector.len() + i / 2, b2);
         }
     }
 
@@ -301,7 +323,6 @@ pub trait BitsStoreType:
     + std::ops::Shr<usize, Output = Self>
     + std::ops::BitAnd<Output = Self>
     + num_traits::identities::One
-    + From<bool>
     + num_traits::cast::FromPrimitive
     + num_traits::cast::ToPrimitive
     + bytemuck::Pod
