@@ -9,9 +9,7 @@ use super::score_multi;
 use crate::common::operation_error::OperationResult;
 use crate::data_types::named_vectors::CowMultiVector;
 use crate::data_types::primitive::PrimitiveVectorElement;
-use crate::data_types::vectors::{
-    DenseVector, MultiDenseVectorInternal, TypedMultiDenseVector, TypedMultiDenseVectorRef,
-};
+use crate::data_types::vectors::{DenseVector, MultiDenseVectorInternal, TypedMultiDenseVectorRef};
 use crate::spaces::metric::Metric;
 use crate::vector_storage::MultiVectorStorageRead;
 use crate::vector_storage::query_scorer::QueryScorer;
@@ -24,7 +22,7 @@ pub struct MultiMetricQueryScorer<
 > {
     hw: HwScale,
     vector_storage: &'a TVectorStorage,
-    query: TypedMultiDenseVector<TElement>,
+    query: CowMultiVector<'a, TElement>,
     metric: PhantomData<TMetric>,
 }
 
@@ -41,17 +39,30 @@ impl<
             preprocessed.extend_from_slice(&TMetric::preprocess(slice.to_vec()));
         }
         let preprocessed = MultiDenseVectorInternal::new(preprocessed, query.dim);
+        let query = TElement::from_float_multivector(CowMultiVector::Owned(preprocessed));
+        Self::with_query(query, vector_storage)
+    }
 
+    /// Scores the stored multivector of `point_id` against the others using its stored lanes
+    /// directly, matching [`Self::score_internal`] under `OrderedFloat` equality without re-running
+    /// `TMetric::preprocess`.
+    pub fn stored(point_id: PointOffsetType, vector_storage: &'a TVectorStorage) -> Self {
+        let query = vector_storage.get_multi::<Random>(point_id);
+        Self::with_query(query, vector_storage)
+    }
+
+    fn with_query(query: CowMultiVector<'a, TElement>, vector_storage: &'a TVectorStorage) -> Self {
+        let dim = query.as_ref().dim;
         Self {
             hw: HwScale {
-                cpu: query.dim * size_of::<TElement>(),
+                cpu: dim * size_of::<TElement>(),
                 vector_io_read: if vector_storage.is_cold() {
-                    query.dim * size_of::<TElement>()
+                    dim * size_of::<TElement>()
                 } else {
                     0
                 },
             },
-            query: TElement::from_float_multivector(CowMultiVector::Owned(preprocessed)).to_owned(),
+            query,
             vector_storage,
             metric: PhantomData,
         }
@@ -74,7 +85,7 @@ impl<
     }
 
     fn score_ref(&self, v2: TypedMultiDenseVectorRef<TElement>) -> ScoreType {
-        self.score_multi(TypedMultiDenseVectorRef::from(&self.query), v2)
+        self.score_multi(self.query.as_ref(), v2)
     }
 }
 

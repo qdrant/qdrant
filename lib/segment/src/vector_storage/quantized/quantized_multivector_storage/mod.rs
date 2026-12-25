@@ -401,6 +401,8 @@ where
 {
     // TODO(colbert): refactor `EncodedVectors` to support multi vector storage after quantization migration
     type EncodedQuery = Vec<QuantizedStorage::EncodedQuery>;
+    const INTERNAL_SCORER_MATCHES_PAIR_SCORE: bool =
+        QuantizedStorage::INTERNAL_SCORER_MATCHES_PAIR_SCORE;
 
     fn is_in_ram_or_mmap() -> bool {
         QuantizedStorage::is_in_ram_or_mmap()
