@@ -84,6 +84,20 @@ impl From<GroupId> for PseudoId {
     }
 }
 
+impl PseudoId {
+    /// Normalize string values that are valid UUIDs to their lowercase
+    /// hyphenated form, so lookups are case-insensitive for UUID keys.
+    pub fn normalized(self) -> Self {
+        match self {
+            PseudoId::String(s) => match Uuid::try_parse(&s) {
+                Ok(uuid) => PseudoId::String(uuid.to_string()),
+                Err(_) => PseudoId::String(s),
+            },
+            other => other,
+        }
+    }
+}
+
 impl From<PseudoId> for GroupId {
     fn from(id: PseudoId) -> Self {
         match id {
@@ -146,5 +160,29 @@ impl From<String> for PseudoId {
 impl From<&str> for PseudoId {
     fn from(id: &str) -> Self {
         PseudoId::String(id.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_lowercases_uuid_string() {
+        let upper = PseudoId::String("550E8400-E29B-41D4-A716-446655440000".into());
+        let lower = PseudoId::String("550e8400-e29b-41d4-a716-446655440000".into());
+        assert_eq!(upper.normalized(), lower);
+    }
+
+    #[test]
+    fn normalized_preserves_non_uuid_string() {
+        let plain = PseudoId::String("not-a-uuid".into());
+        assert_eq!(plain.clone().normalized(), plain);
+    }
+
+    #[test]
+    fn normalized_preserves_numbers() {
+        let num = PseudoId::NumberU64(42);
+        assert_eq!(num.clone().normalized(), num);
     }
 }

@@ -132,10 +132,13 @@ where
                 .await?
             };
 
-            // Put the lookups in their respective groups
+            // Put the lookups in their respective groups.
+            // Normalize the group key so that UUID strings match regardless of
+            // case — the lookup map is keyed by the lowercase form produced by
+            // PointIdType → PseudoId conversion.
             groups.iter_mut().for_each(|group| {
                 group.lookup = lookups
-                    .remove(&PseudoId::from(group.id.clone()))
+                    .remove(&PseudoId::from(group.id.clone()).normalized())
                     .map(api::rest::Record::from);
             });
         }
