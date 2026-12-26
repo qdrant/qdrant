@@ -238,7 +238,7 @@ where
             .deleted_points()
             .unwrap_or_else(|| self.id_tracker.deleted_point_bitslice());
         let oversampled_top = get_oversampled_top(self.quantized_vectors, params, top);
-        construct_batch_searcher(
+        let mut searcher = construct_batch_searcher(
             query_vectors,
             self.vector_storage,
             self.quantized_vectors,
@@ -246,7 +246,11 @@ where
             deleted_points,
             params,
             None,
-        )
+        )?;
+        if params.is_some_and(|p| p.exact) {
+            searcher = searcher.with_exact_id_tracker(self.id_tracker);
+        }
+        Ok(searcher)
     }
 
     fn postprocess_plain_batch(

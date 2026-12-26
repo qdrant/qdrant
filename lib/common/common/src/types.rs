@@ -20,7 +20,9 @@ impl Eq for ScoredPointOffset {}
 
 impl Ord for ScoredPointOffset {
     fn cmp(&self, other: &Self) -> Ordering {
-        OrderedFloat(self.score).cmp(&OrderedFloat(other.score))
+        OrderedFloat(self.score)
+            .cmp(&OrderedFloat(other.score))
+            .then_with(|| other.idx.cmp(&self.idx))
     }
 }
 

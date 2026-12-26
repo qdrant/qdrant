@@ -264,3 +264,144 @@ fn dummy_request_shard_transfer() -> RequestShardTransfer {
 fn dummy_abort_shard_transfer() -> AbortShardTransfer {
     Arc::new(|_transfer, _reason| {})
 }
+
+/// Exact-search offset pagination must be consistent with a single-query
+/// ranking when multiple points have identical scores.
+///
+/// Regression test for <https://github.com/qdrant/qdrant/issues/12095>.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exact_search_offset_pagination_with_tied_scores() {
+    use segment::types::SearchParams;
+
+    const TIE_DIM: u64 = 8;
+    const N_POINTS: usize = 20;
+
+    let wal_config = WalConfig {
+        wal_capacity_mb: 1,
+        wal_segments_ahead: 0,
+        wal_retain_closed: 1,
+    };
+    let collection_params = CollectionParams {
+        vectors: VectorsConfig::Single(VectorParamsBuilder::new(TIE_DIM, Distance::Cosine).build()),
+        shard_number: NonZeroU32::new(SHARD_COUNT).unwrap(),
+        replication_factor: NonZeroU32::new(1).unwrap(),
+        write_consistency_factor: NonZeroU32::new(1).unwrap(),
+        ..CollectionParams::empty()
+    };
+    let config = CollectionConfigInternal {
+        params: collection_params,
+        optimizer_config: OptimizersConfig::fixture(),
+        wal_config,
+        hnsw_config: Default::default(),
+        quantization_config: Default::default(),
+        strict_mode_config: Default::default(),
+        uuid: None,
+        metadata: None,
+        created_at: None,
+    };
+
+    let collection_dir = Builder::new().prefix("test_tie_col").tempdir().unwrap();
+    let snapshots_path = Builder::new().prefix("test_tie_snap").tempdir().unwrap();
+    let shards: AHashMap<ShardId, HashSet<PeerId>> = (0..SHARD_COUNT)
+        .map(|i| (i, HashSet::from([PEER_ID])))
+        .collect();
+
+    let collection = Collection::new(
+        "test_tie".to_string(),
+        PEER_ID,
+        collection_dir.path(),
+        snapshots_path.path(),
+        &config,
+        Arc::new(SharedStorageConfig::default()),
+        CollectionShardDistribution { shards },
+        None,
+        ChannelService::default(),
+        dummy_on_replica_failure(),
+        dummy_request_shard_transfer(),
+        dummy_abort_shard_transfer(),
+        None,
+        None,
+        ResourceBudget::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    for shard_id in 0..SHARD_COUNT {
+        collection
+            .set_shard_replica_state(shard_id, PEER_ID, ReplicaState::Active, None)
+            .await
+            .unwrap();
+    }
+
+    let base_vectors = [
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ];
+    let points = (0..N_POINTS)
+        .map(|i| PointStructPersisted {
+            id: ExtendedPointId::from(i as u64),
+            vector: VectorStructPersisted::Single(base_vectors[i % base_vectors.len()].clone()),
+            payload: None,
+        })
+        .collect();
+
+    collection
+        .update_from_client(
+            CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+                PointInsertOperationsInternal::PointsList(points),
+            )),
+            WaitUntil::from(true),
+            None,
+            WriteOrdering::Weak,
+            None,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    let do_query = async |offset, limit| {
+        collection
+            .query(
+                ShardQueryRequest {
+                    query: Some(ScoringQuery::Vector(QueryEnum::Nearest(
+                        NamedQuery::default_dense(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ))),
+                    prefetches: vec![],
+                    filter: None,
+                    params: Some(SearchParams {
+                        exact: true,
+                        ..Default::default()
+                    }),
+                    offset,
+                    limit,
+                    with_payload: WithPayloadInterface::Bool(false),
+                    with_vector: WithVector::Bool(false),
+                    score_threshold: None,
+                    with_prefetch_scores: WithPrefetchScores::DISABLED,
+                },
+                None,
+                None,
+                ShardSelectorInternal::All,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+    };
+
+    let single = do_query(0, N_POINTS).await;
+    assert_eq!(single.len(), N_POINTS);
+
+    for page_size in [2, 4, 5] {
+        let mut paged = Vec::with_capacity(N_POINTS);
+        for offset in (0..N_POINTS).step_by(page_size) {
+            paged.extend(do_query(offset, page_size).await);
+        }
+        assert_eq!(paged, single, "page_size={page_size}");
+    }
+}

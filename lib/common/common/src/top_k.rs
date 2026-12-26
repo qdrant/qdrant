@@ -92,7 +92,7 @@ impl TopK {
 
 #[inline(always)]
 fn descending(a: &ScoredPointOffset, b: &ScoredPointOffset) -> std::cmp::Ordering {
-    b.score.total_cmp(&a.score)
+    b.score.total_cmp(&a.score).then_with(|| a.idx.cmp(&b.idx))
 }
 
 #[cfg(test)]

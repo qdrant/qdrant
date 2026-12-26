@@ -83,7 +83,7 @@ where
             .then_some(self.quantized_vectors)
             .flatten();
         let oversampled_top = get_oversampled_top(self.quantized_vectors, params, top);
-        let batch_searcher = BatchFilteredSearcher::new(
+        let mut batch_searcher = BatchFilteredSearcher::new(
             query_vectors,
             self.vector_storage,
             quantized_vectors,
@@ -91,6 +91,9 @@ where
             oversampled_top,
             deleted_points,
         )?;
+        if params.is_some_and(|p| p.exact) {
+            batch_searcher = batch_searcher.with_exact_id_tracker(self.id_tracker);
+        }
 
         let mut search_results = match filter {
             Some(filter) => {
