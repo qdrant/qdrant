@@ -136,7 +136,8 @@ pub(super) struct LoadedMappings {
 /// Load point mappings from the given file.
 /// Returns loaded point mappings and the number of bytes read from the file.
 ///
-/// If the file ends with an incomplete entry, it is truncated from the file.
+/// If the file ends with an unfinished flush, it is truncated from the file: an incomplete entry,
+/// zeros, or both. See [`read_mappings_iter`] and [`is_torn_insert`].
 pub(super) fn load_mappings(
     mappings_path: &Path,
     deferred_internal_id: Option<PointOffsetType>,
@@ -146,19 +147,22 @@ pub(super) fn load_mappings(
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
 
-    let (mappings, abandoned_relocations) =
-        replay_mappings(&mut reader, deferred_internal_id, has_version)?;
+    let ReplayedMappings {
+        mappings,
+        abandoned_relocations,
+        torn_bytes,
+    } = replay_mappings(&mut reader, deferred_internal_id, has_version)?;
 
-    let read_to = reader.stream_position()?;
+    let read_to = reader.stream_position()? - torn_bytes;
     reader.into_inner().drop_cache()?;
 
-    // If reader is not fully exhausted, there's an incomplete entry at the end, truncate the file
+    // If reader is not fully exhausted, there's an unfinished flush at the end, truncate the file
     // It can happen on crash while flushing. We must truncate the file here to not corrupt new
     // entries we append to the file
     debug_assert!(read_to <= file_len, "cannot read past the end of the file");
     if read_to < file_len {
         log::warn!(
-            "Mutable ID tracker mappings file ends with incomplete entry, removing last {} bytes and assuming automatic recovery by WAL",
+            "Mutable ID tracker mappings file ends with an unfinished flush, removing last {} bytes and assuming automatic recovery by WAL",
             file_len - read_to,
         );
         let file = File::options()
@@ -180,7 +184,10 @@ pub(super) fn load_mappings(
 ///
 /// Each non-errorous item is a tuple of the mapping change and the number of bytes read so far.
 ///
-/// The iterator ends when the end of the file is reached, or when an error occurred.
+/// The iterator ends when the end of the file is reached, or when an error occurred. An incomplete
+/// entry and a tail of only zeros both count as the end of the file, and the reader is left at the
+/// start of them. Zeros are what a power loss leaves if the new file size reached the disk but the
+/// new contents did not. No entry starts with a zero byte.
 ///
 /// ## Error
 ///
@@ -208,11 +215,51 @@ where
                 Err(err) => Some(Err(err.into())),
             }
         }
-        // Propagate deserialization error
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            match seek_to_zero_tail(&mut reader, position) {
+                Ok(true) => None,
+                // Propagate deserialization error
+                Ok(false) => Some(Err(err.into())),
+                Err(err) => Some(Err(err.into())),
+            }
+        }
         Err(err) => Some(Err(err.into())),
     })
     // Can't read any more data reliably after first error
     .take_while_inclusive(|item| item.is_ok())
+}
+
+/// Whether there are only zeros from `position` to the end of the file. If so, the reader is left at
+/// `position`.
+fn seek_to_zero_tail<R: Read + Seek>(reader: &mut R, position: u64) -> io::Result<bool> {
+    reader.seek(io::SeekFrom::Start(position))?;
+
+    for byte in BufReader::new(&mut *reader).bytes() {
+        if byte? != 0 {
+            return Ok(false);
+        }
+    }
+
+    reader.seek(io::SeekFrom::Start(position))?;
+    Ok(true)
+}
+
+/// Whether `change`, the last entry in the log, is an insert of which only the first part was
+/// written, the rest reading as zeros.
+///
+/// Such an entry parses, but names a lower slot than was written, and maybe another point. Slots are
+/// handed out in order and never reused, so an insert either claims a slot above all slots before
+/// it, or relinks a point to a slot it already holds. Anything else was not written completely.
+///
+/// A torn delete can't be recognized, as it names no slot.
+fn is_torn_insert(mappings: &PointMappings, change: MappingChange) -> bool {
+    match change {
+        MappingChange::Insert(external_id, internal_id) => {
+            (internal_id as usize) < mappings.total_point_count()
+                && !mappings.heads(&external_id).contains(&internal_id)
+        }
+        MappingChange::Delete(_) | MappingChange::DeleteVersioned(_, _) => false,
+    }
 }
 
 /// Read point mappings from the given reader
@@ -227,7 +274,17 @@ pub(super) fn read_mappings<R>(
 where
     R: Read + Seek,
 {
-    Ok(replay_mappings(reader, deferred_internal_id, has_version)?.0)
+    Ok(replay_mappings(reader, deferred_internal_id, has_version)?.mappings)
+}
+
+/// Result of [`replay_mappings`].
+struct ReplayedMappings {
+    mappings: PointMappings,
+    /// See [`LoadedMappings::abandoned_relocations`].
+    abandoned_relocations: Vec<PointIdType>,
+    /// Size of the last entry if it was not applied because it is torn, see [`is_torn_insert`].
+    /// The reader is left after this entry.
+    torn_bytes: u64,
 }
 
 /// Replay the mappings log from the given reader.
@@ -254,7 +311,7 @@ fn replay_mappings<R>(
     reader: R,
     deferred_internal_id: Option<PointOffsetType>,
     has_version: impl Fn(PointOffsetType) -> bool,
-) -> OperationResult<(PointMappings, Vec<PointIdType>)>
+) -> OperationResult<ReplayedMappings>
 where
     R: Read + Seek,
 {
@@ -279,8 +336,18 @@ where
     // Points whose last insert so far was abandoned while they stayed on their previous copy
     let mut abandoned = HashSet::new();
 
-    for change in read_mappings_iter(reader) {
-        match change? {
+    let mut torn_bytes = 0;
+
+    let mut changes = read_mappings_iter(reader).peekable();
+    while let Some(change) = changes.next() {
+        let change = change?;
+
+        if changes.peek().is_none() && is_torn_insert(&mappings, change) {
+            torn_bytes = change.operation_size() as u64;
+            break;
+        }
+
+        match change {
             MappingChange::Insert(external_id, internal_id)
                 if !has_version(internal_id) && mappings.heads(&external_id).next().is_some() =>
             {
@@ -299,10 +366,14 @@ where
         }
     }
 
-    let mut abandoned = abandoned.into_iter().collect_vec();
-    abandoned.sort_unstable();
+    let mut abandoned_relocations = abandoned.into_iter().collect_vec();
+    abandoned_relocations.sort_unstable();
 
-    Ok((mappings, abandoned))
+    Ok(ReplayedMappings {
+        mappings,
+        abandoned_relocations,
+        torn_bytes,
+    })
 }
 
 pub(super) fn reconcile_persisted_mapping_changes(

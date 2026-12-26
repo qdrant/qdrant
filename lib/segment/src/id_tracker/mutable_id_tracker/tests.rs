@@ -332,8 +332,17 @@ fn test_point_mappings_deserializing_special() {
         0
     );
 
-    // Corrupt if reading invalid type byte
+    // Empty if there are only zeros, the contents did not reach the disk
     let buf = Cursor::new(b"\x00");
+    assert_eq!(
+        read_mappings(buf, None, |_| true)
+            .unwrap()
+            .total_point_count(),
+        0
+    );
+
+    // Corrupt if reading invalid type byte
+    let buf = Cursor::new(b"\x00\x01");
     assert!(
         read_mappings(buf, None, |_| true)
             .unwrap_err()
@@ -496,7 +505,7 @@ fn test_point_mappings_truncation() {
     // Two entries and an incomplete third one, file must be truncated
     fs::write(
         &mappings_path,
-        b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00",
+        b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x02\x00",
     ).unwrap();
     assert_eq!(fs::metadata(&mappings_path).unwrap().len(), 28);
     assert_eq!(
@@ -510,6 +519,76 @@ fn test_point_mappings_truncation() {
         Some(2)
     );
     assert_eq!(fs::metadata(&mappings_path).unwrap().len(), 26);
+}
+
+/// After a power loss the end of the file can read as zeros, starting anywhere in the last flush.
+///
+/// Whatever the position, loading must recover all entries before it and nothing else, and leave a
+/// log that can be appended to.
+#[test]
+fn test_point_mappings_zeroed_tail() {
+    const FLUSHED: PointOffsetType = 300;
+
+    let uuid = |n: u128| PointIdType::Uuid(Uuid::from_u128(u128::MAX - n));
+    let load = |path: &Path| load_mappings(path, None, |_| true).unwrap();
+
+    // Points of a completed flush, ids don't match slots
+    let mut flushed = Vec::new();
+    for slot in 0..FLUSHED {
+        let id = PointIdType::NumId(u64::from(slot) + 1000);
+        write_entry(&mut flushed, MappingChange::Insert(id, slot)).unwrap();
+    }
+
+    // The interrupted flush: new points, and an update of a flushed one
+    let unfinished = [
+        MappingChange::Insert(PointIdType::NumId(0x0102_0304_0506_0708), FLUSHED),
+        MappingChange::Insert(uuid(1), FLUSHED + 1),
+        MappingChange::Insert(PointIdType::NumId(1007), FLUSHED + 2),
+        MappingChange::Insert(uuid(2), FLUSHED + 3),
+    ];
+    let mut full = flushed.clone();
+    let mut entry_ends = vec![full.len()];
+    for change in unfinished {
+        write_entry(&mut full, change).unwrap();
+        entry_ends.push(full.len());
+    }
+
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let path = mappings_path(segment_dir.path());
+
+    for zeros_from in flushed.len()..=full.len() {
+        for extra_zeros in [0, 1, 13, 5000] {
+            let mut torn = full.clone();
+            torn[zeros_from..].fill(0);
+            // Entries whose zeroed bytes were zeros anyway are complete
+            let complete = entry_ends
+                .iter()
+                .rposition(|&end| torn[..end] == full[..end])
+                .unwrap();
+            torn.resize(full.len() + extra_zeros, 0);
+            fs::write(&path, &torn).unwrap();
+
+            let loaded = load(&path);
+            let context = format!("zeros from {zeros_from}, {extra_zeros} extra");
+            assert_eq!(loaded.read_to, entry_ends[complete] as u64, "{context}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                full[..entry_ends[complete]],
+                "{context}",
+            );
+
+            fs::write(&path, &full[..entry_ends[complete]]).unwrap();
+            assert_eq!(loaded.mappings, load(&path).mappings, "{context}");
+        }
+    }
+
+    // Zeros followed by anything else are not an unfinished flush, and must not be dropped
+    let mut corrupted = flushed.clone();
+    corrupted.extend_from_slice(&[0; 5000]);
+    corrupted.extend_from_slice(&full[flushed.len()..]);
+    fs::write(&path, &corrupted).unwrap();
+    assert!(load_mappings(&path, None, |_| true).is_err());
+    assert_eq!(fs::read(&path).unwrap(), corrupted);
 }
 
 fn make_in_memory_tracker_from_memory() -> InMemoryIdTracker {
@@ -939,4 +1018,13 @@ fn relocation_without_persisted_version_keeps_previous_copy() {
     assert_eq!(id_tracker.available_point_count(), 2);
     assert!(id_tracker.is_deleted_point(2));
     assert!(id_tracker.is_deleted_point(3));
+
+    // The log now ends with the relink to the old slot, which must not be taken for a torn insert
+    id_tracker.mapping_flusher()().unwrap();
+    drop(id_tracker);
+    let path = mappings_path(segment_dir.path());
+    let len = fs::metadata(&path).unwrap().len();
+    let loaded = load_mappings(&path, None, |internal_id| internal_id < 2).unwrap();
+    assert_eq!(loaded.read_to, len);
+    assert_eq!(loaded.mappings.heads(&relocated).collect_vec(), vec![0]);
 }
