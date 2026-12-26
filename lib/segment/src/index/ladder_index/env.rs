@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use parking_lot::RwLock;
 
-use super::search::REQUEST_BYTES;
+use super::limits::REQUEST_BYTES;
 
 /// A ladder index is built where the segment config asks for HNSW, unless this is set to `0`
 /// or `false`.

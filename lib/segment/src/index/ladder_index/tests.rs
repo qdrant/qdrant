@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::config::LadderConfig;
 use super::env::{LadderFilterKnobs, filter_knobs, set_filter_knobs_for_test, with_ladder_enabled};
-use super::search::{FilterPlanKind, filter_plan_counts};
+use super::plan_kinds::{FilterPlanKind, filter_plan_counts};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, VectorInternal};

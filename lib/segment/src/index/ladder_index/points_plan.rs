@@ -8,11 +8,13 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UniversalRead};
 
+use super::candidates::{Arena, Candidates, LeafChoice, LeafFilter};
 use super::cells::{Budget, Listed};
 use super::data::LadderData;
 use super::env::LadderSearchKnobs;
+use super::limits::{Limits, REQUEST_BYTES};
 use super::matching::Ask;
-use super::search::{Arena, Candidates, FilterPlanKind, LeafChoice, LeafFilter, REQUEST_BYTES};
+use super::plan_kinds::FilterPlanKind;
 use crate::common::operation_error::{OperationError, OperationResult};
 
 /// The stage codes of so few points are read by offset if that takes at most [`FEW_REQUESTS`] times
@@ -51,30 +53,6 @@ pub(super) struct ListedRecords {
     /// Points of the filter whose chances are estimated.
     pub(super) pool: usize,
     pub(super) budget: Budget,
-}
-
-/// What a search may read.
-pub(super) struct Limits {
-    /// Points of the index, and of a leaf on average.
-    pub(super) indexed: usize,
-    pub(super) leaf_points_mean: usize,
-    /// Leaves probed without a filter, and the most under one.
-    pub(super) base_probe: usize,
-    pub(super) most_leaves: usize,
-    /// Bytes to read for a leaf, counting its request as so many too.
-    pub(super) leaf_price: usize,
-    /// Points whose stage codes fit the budget of the leaves.
-    pub(super) by_codes: usize,
-    /// The budget of a search among listed points.
-    pub(super) listed: Budget,
-}
-
-impl Limits {
-    /// Leaves to probe under a filter that leaves `points`: as many more as it thins them out.
-    pub(super) fn wanted_leaves(&self, points: usize) -> usize {
-        self.base_probe
-            .saturating_mul(self.indexed.div_ceil(points.max(1)))
-    }
 }
 
 impl<S: UniversalRead> LadderData<S> {
