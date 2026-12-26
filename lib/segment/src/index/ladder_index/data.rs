@@ -12,12 +12,13 @@ use common::universal_io::{
 use super::cells::{CellPoints, CellTable, Shape, cell_dirs};
 use super::codes::Coder;
 use super::config::{
-    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
-    LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
-    LadderConfig, PointMap,
+    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE,
+    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig, PointMap,
 };
 use super::env::FinalNesting;
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
+use super::final_order::{FinalOrder, SortedBlocks};
 use super::router::Router;
 use crate::common::operation_error::{OperationError, OperationResult};
 
@@ -34,7 +35,7 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) cells: Option<CellTable<S>>,
     /// Stage records by leaf.
     pub(super) records: S,
-    /// Stage codes by point offset.
+    /// Stage codes by point offset, after the place of the final record.
     pub(super) point_codes: S,
     /// The place of every point offset as [`LadderConfig::point_map`] says, and the same in RAM
     /// once a search needed it.
@@ -42,8 +43,10 @@ pub struct LadderData<S: UniversalRead> {
     point_map: OnceLock<Vec<u32>>,
     /// The points by cell, once a search needed them.
     cell_points: OnceLock<CellPoints>,
-    /// Final records by point offset.
+    /// Final records, by place.
     pub(super) finals: S,
+    /// Where these places are not the offsets of the points.
+    pub(super) sorted_blocks: SortedBlocks,
 }
 
 impl<S: UniversalRead> fmt::Debug for LadderData<S> {
@@ -61,6 +64,7 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             point_map: _,
             cell_points: _,
             finals: _,
+            sorted_blocks: _,
         } = self;
         f.debug_struct("LadderData")
             .field("config", config)
@@ -104,7 +108,8 @@ impl<S: UniversalRead> LadderData<S> {
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
         CellTable::preopen(fs, &path.join(LADDER_CELLS_FILE))?;
-        // One of the maps of points is there: which one the config tells
+        // Which of these files are there the config tells
+        fs.schedule_open(&path.join(LADDER_FINAL_BLOCKS_FILE), None, None);
         for file in [
             LADDER_RECORDS_FILE,
             LADDER_POINT_CODES_FILE,
@@ -143,6 +148,7 @@ impl<S: UniversalRead> LadderData<S> {
             final_slots,
             cell_count,
             point_map,
+            final_order,
         } = config;
 
         let corrupted = |file: &str| {
@@ -238,6 +244,15 @@ impl<S: UniversalRead> LadderData<S> {
         )?;
         let point_map_file = open(point_map.file(), final_slots * size_of::<u32>())?;
         let finals = open(LADDER_FINAL_FILE, final_slots * config.final_record_bytes())?;
+        let sorted_blocks = match final_order {
+            FinalOrder::Offsets => SortedBlocks::default(),
+            FinalOrder::Places => {
+                read_whole_via(fs, path.join(LADDER_FINAL_BLOCKS_FILE), |bytes| {
+                    Ok(SortedBlocks::from_bytes(&bytes, final_slots))
+                })?
+                .ok_or_else(|| corrupted(LADDER_FINAL_BLOCKS_FILE))?
+            }
+        };
 
         Ok(Self {
             config,
@@ -252,6 +267,7 @@ impl<S: UniversalRead> LadderData<S> {
             point_map: OnceLock::new(),
             cell_points: OnceLock::new(),
             finals,
+            sorted_blocks,
         })
     }
 
@@ -359,5 +375,6 @@ impl<S: UniversalRead> LadderData<S> {
             + self.cells.as_ref().map_or(0, CellTable::ram_bytes)
             + self.point_map.get().map_or(0, Vec::len) * size_of::<u32>()
             + self.cell_points.get().map_or(0, CellPoints::ram_bytes)
+            + self.sorted_blocks.ram_bytes()
     }
 }

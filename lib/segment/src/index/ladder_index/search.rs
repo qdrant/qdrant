@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,17 +11,18 @@ use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
 use super::cells::{Budget, CellQuery, Chosen, Passes, Passing};
-use super::config::RECORD_ID_BYTES;
+use super::config::{PLACE_BYTES, RECORD_ID_BYTES};
 use super::coverage::coverage_for;
 use super::data::LadderData;
 use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
 use super::estimates::Estimates;
 use super::final_code::read_tail;
+use super::final_order::FinalOrder;
 use super::matching::{
     Answers, Ask, Looks, expected_to_ask, first_matching, look_until_enough, pick_finals,
 };
 use super::pca::dot;
-use super::points_plan::{Limits, ListedRecords, PointsPlan, runs};
+use super::points_plan::{Limits, ListedRecords, PointsPlan, offsets, spans};
 use super::split::{DeletedPoints, Known, Split, SplitFilter, has_conditions, split_filter};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::operation_time_statistics::{
@@ -65,14 +67,19 @@ pub(super) enum IdSource {
     Index,
 }
 
+/// For a point without a record in [`Candidates::arena`].
+pub(super) const NO_RECORD: u32 = u32::MAX;
+
 /// What the first read round leaves for the second.
 pub(super) struct Candidates {
     /// The records read: of the probed leaves, or the stage codes of the points of a filter.
     pub(super) arena: Rc<Vec<u8>>,
-    /// Bytes of a record in `arena` and where its stage codes start.
+    /// Bytes of a record in `arena` and where its stage codes start. Before them is the place of the
+    /// final record, if that is not the offset of the point.
     pub(super) stride: usize,
     pub(super) skip: usize,
-    /// Point offset and the place of one of its records in `arena`, in no order.
+    /// Point offset and the index of one of its records in `arena`, in no order. [`NO_RECORD`] for a
+    /// point whose final record is at its offset.
     pub(super) picked: Vec<(PointOffsetType, u32)>,
     /// The share of the best candidates that pass a filter that was asked about them.
     pub(super) passing: Option<f64>,
@@ -210,7 +217,7 @@ impl<S: UniversalRead> LadderData<S> {
             return Ok(Candidates {
                 arena: Rc::default(),
                 stride: self.config.record_bytes(),
-                skip: RECORD_ID_BYTES,
+                skip: RECORD_ID_BYTES + self.config.place_bytes(),
                 picked: Vec::new(),
                 passing: None,
             });
@@ -280,6 +287,7 @@ impl<S: UniversalRead> LadderData<S> {
 
         // Neighboring records in one range
         let record_bytes = self.config.record_bytes();
+        let skip = RECORD_ID_BYTES + self.config.place_bytes();
         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(read.len());
         for (start, end) in read {
             if start == end {
@@ -312,8 +320,8 @@ impl<S: UniversalRead> LadderData<S> {
         let codes = self.coder.query(query, &dots);
         let mut first: Vec<(f32, PointOffsetType, u32)> = Vec::with_capacity(total_records);
         for (index, record) in arena.chunks_exact(record_bytes).enumerate() {
-            let (id, stages) = record.split_at(RECORD_ID_BYTES);
-            let id = PointOffsetType::from_le_bytes([id[0], id[1], id[2], id[3]]);
+            let (head, stages) = record.split_at(skip);
+            let id = PointOffsetType::from_le_bytes([head[0], head[1], head[2], head[3]]);
             if !may_return(id) {
                 continue;
             }
@@ -341,8 +349,8 @@ impl<S: UniversalRead> LadderData<S> {
         let second: Vec<(f32, PointOffsetType, u32)> = first
             .iter()
             .map(|&(_, id, index)| {
-                let stages = &arena[index as usize * record_bytes + RECORD_ID_BYTES..]
-                    [..stage0_bytes + stage1_bytes];
+                let stages =
+                    &arena[index as usize * record_bytes + skip..][..stage0_bytes + stage1_bytes];
                 let (stage0, stage1) = stages.split_at(stage0_bytes);
                 let estimate = second_stage.estimate(stage0, stage1);
                 (estimate, id, index)
@@ -356,7 +364,7 @@ impl<S: UniversalRead> LadderData<S> {
         Ok(Candidates {
             arena: Rc::new(arena),
             stride: record_bytes,
-            skip: RECORD_ID_BYTES,
+            skip,
             picked,
             passing,
         })
@@ -436,8 +444,8 @@ impl<S: UniversalRead> LadderData<S> {
         )
     }
 
-    /// Scores the points `picked` from their final records. One read round: a range per run of
-    /// consecutive point offsets.
+    /// Scores the points `picked` from their final records. One read round: the records between two
+    /// of them are read along when they take less than another request.
     ///
     /// With nested final codes, a point comes with the place of its stage codes among the
     /// records already read: they hold the top bits of its final codes.
@@ -456,26 +464,58 @@ impl<S: UniversalRead> LadderData<S> {
         picked.retain(|&(id, _)| (id as usize) < self.config.final_slots);
         picked.sort_unstable();
         picked.dedup_by_key(|&mut (id, _)| id);
-        let offsets: Vec<PointOffsetType> = picked.iter().map(|&(id, _)| id).collect();
-        let runs = runs(&offsets);
+        // The place of the final record, the point, and its record in the arena
+        let mut placed: Vec<(u32, PointOffsetType, u32)> = match self.config.final_order {
+            FinalOrder::Offsets => picked
+                .into_iter()
+                .map(|(id, index)| (id, id, index))
+                .collect(),
+            FinalOrder::Places => picked
+                .into_iter()
+                .map(|(id, index)| {
+                    let place = if index == NO_RECORD {
+                        id
+                    } else {
+                        let at = index as usize * stride + skip - PLACE_BYTES;
+                        let place = arena.get(at..).and_then(|rest| rest.first_chunk());
+                        place.map_or(u32::MAX, |place| u32::from_le_bytes(*place))
+                    };
+                    (place, id, index)
+                })
+                .collect(),
+        };
+        placed.sort_unstable();
+        let places: Vec<u32> = placed.iter().map(|&(place, _, _)| place).collect();
+        if let Some(&last) = places.last()
+            && last as usize >= self.config.final_slots
+        {
+            return Err(OperationError::service_error(format!(
+                "ladder index has no final record at place {last}"
+            )));
+        }
         let mut prefixes = match self.config.final_nesting {
             FinalNesting::InStageRecords => vec![0u8; self.coder.coded()],
             FinalNesting::SelfContained => Vec::new(),
         };
-        let mut found = Vec::with_capacity(picked.len());
+        let mut found = Vec::with_capacity(placed.len());
         self.finals
-            .read_batch::<Random, u8, (usize, usize), OperationError>(
-                runs.iter().map(|&(start, count)| {
-                    let range = ReadRange::new(
-                        u64::from(picked[start].0) * record_bytes as u64,
-                        (count * record_bytes) as u64,
-                    );
-                    ((start, count), range)
-                }),
+            .read_batch::<Random, u8, Range<usize>, OperationError>(
+                spans(&places, REQUEST_BYTES / record_bytes)
+                    .into_iter()
+                    .map(|span| {
+                        let places = offsets(&places[span.clone()]);
+                        let range = ReadRange::new(
+                            (places.start * record_bytes) as u64,
+                            (places.len() * record_bytes) as u64,
+                        );
+                        (span, range)
+                    }),
                 Random,
-                |(start, count), records| {
-                    let points = &picked[start..start + count];
-                    for (record, &(idx, index)) in records.chunks_exact(record_bytes).zip(points) {
+                |span, records| {
+                    let first = places[span.start];
+                    for &(place, idx, index) in &placed[span] {
+                        let record =
+                            &records[(place - first) as usize * record_bytes..][..record_bytes];
                         match self.config.final_nesting {
                             FinalNesting::InStageRecords => {
                                 let stages = arena
@@ -492,8 +532,8 @@ impl<S: UniversalRead> LadderData<S> {
                             FinalNesting::SelfContained => {}
                         }
                         let (codes, tail) = record.split_at(code_bytes);
-                        // A leaf record or a payload index points at an offset without a
-                        // point only if the files disagree
+                        // A leaf record or a payload index leads to a place without a point only if
+                        // the files disagree
                         let point = read_tail(tail).ok_or_else(|| {
                             OperationError::service_error(format!(
                                 "ladder index has no final record for point offset {idx}"

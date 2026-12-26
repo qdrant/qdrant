@@ -79,6 +79,8 @@ static ENABLED: LazyLock<bool> = LazyLock::new(|| {
 thread_local! {
     /// Set while [`with_ladder_enabled`] or [`with_ladder_disabled`] runs on this thread.
     static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Set while [`with_kept_block_bytes`] runs on this thread.
+    static FORCED_KEPT_BLOCK_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 static KNOBS: LazyLock<RwLock<LadderSearchKnobs>> = LazyLock::new(|| {
@@ -147,9 +149,11 @@ const NARROW_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_NARROW_BYTES";
 const FILTER_LEAF_BYTES_ENV: &str = "QDRANT_LADDER_FILTER_LEAF_BYTES";
 const WIDE_ANSWERS_ENV: &str = "QDRANT_LADDER_FILTER_WIDE_ANSWERS";
 
+const NARROW_BYTES: usize = 4 << 20;
+
 static FILTER_KNOBS: LazyLock<RwLock<LadderFilterKnobs>> = LazyLock::new(|| {
     RwLock::new(LadderFilterKnobs {
-        narrow_bytes: env_usize(NARROW_BYTES_ENV, 4 << 20),
+        narrow_bytes: env_usize(NARROW_BYTES_ENV, NARROW_BYTES),
         leaf_bytes: env_usize(FILTER_LEAF_BYTES_ENV, 32 << 20),
         point_requests: env_usize(POINT_REQUESTS_ENV, 2048),
         coverage: env_usize(FILTER_COVERAGE_ENV, 990),
@@ -265,6 +269,31 @@ static CELL_RECORDS: LazyLock<usize> =
 /// Records of a cell in the leaves a build writes; `None` for leaves without cells.
 pub fn cell_records() -> Option<usize> {
     Some(*CELL_RECORDS).filter(|&records| records > 0)
+}
+
+/// The final records of a tenant that take at most this many bytes stay at the offsets of its points,
+/// in an index built from now on. As many as a search with a narrow filter reads at most, see
+/// [`LadderFilterKnobs::narrow_bytes`]: of such a tenant it reads all in one request.
+const KEPT_BLOCK_BYTES_ENV: &str = "QDRANT_LADDER_KEPT_BLOCK_BYTES";
+
+static KEPT_BLOCK_BYTES: LazyLock<usize> =
+    LazyLock::new(|| env_usize(KEPT_BLOCK_BYTES_ENV, NARROW_BYTES));
+
+pub fn kept_block_bytes() -> usize {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(bytes) = FORCED_KEPT_BLOCK_BYTES.get() {
+        return bytes;
+    }
+    *KEPT_BLOCK_BYTES
+}
+
+/// Index builds started by `f` on this thread sort the blocks of more than `bytes` of final records.
+#[cfg(any(test, feature = "testing"))]
+pub fn with_kept_block_bytes<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    let before = FORCED_KEPT_BLOCK_BYTES.replace(Some(bytes));
+    let result = f();
+    FORCED_KEPT_BLOCK_BYTES.set(before);
+    result
 }
 
 /// Bits of a direction in the final codes a build writes.

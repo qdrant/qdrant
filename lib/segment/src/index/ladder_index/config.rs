@@ -5,6 +5,7 @@ use common::universal_io::{OkNotFound, UniversalReadFs, read_json_via};
 use serde::{Deserialize, Serialize};
 
 use super::env::FinalNesting;
+use super::final_order::FinalOrder;
 use crate::common::operation_error::OperationResult;
 
 /// Written last by a build, so its presence marks a complete ladder index.
@@ -31,8 +32,12 @@ pub const LADDER_POINT_RECORDS_FILE: &str = "ladder_point_records.bin";
 /// Table of the cells inside the leaves: an unfiltered search picks what it reads by them. Read
 /// whole at open. Absent when the index was built without cells.
 pub const LADDER_CELLS_FILE: &str = "ladder_cells.bin";
-/// Final codes, external id and version by point offset. Read by point at search.
+/// Final codes, external id and version of the points, in the order [`FinalOrder`] tells. Read by point
+/// at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
+/// The blocks of point offsets whose final records are not at them, in an index with
+/// [`FinalOrder::Places`]. Read whole at open.
+pub const LADDER_FINAL_BLOCKS_FILE: &str = "ladder_final_blocks.bin";
 
 pub const LADDER_FORMAT_VERSION: u32 = 7;
 
@@ -40,6 +45,8 @@ pub const LADDER_FORMAT_VERSION: u32 = 7;
 pub const RECORD_STAGES: usize = 2;
 /// Bytes of the point offset a record starts with.
 pub const RECORD_ID_BYTES: usize = size_of::<u32>();
+/// Bytes of the place of a final record, before the stage codes of its point.
+pub const PLACE_BYTES: usize = size_of::<u32>();
 /// Bytes after the codes of a final record: the kind of the external id, the id, the version.
 pub const FINAL_TAIL_BYTES: usize = 1 + size_of::<u128>() + size_of::<u64>();
 
@@ -89,6 +96,8 @@ pub struct LadderConfig {
     pub cell_count: usize,
     #[serde(default)]
     pub point_map: PointMap,
+    #[serde(default)]
+    pub final_order: FinalOrder,
 }
 
 impl LadderConfig {
@@ -97,12 +106,21 @@ impl LadderConfig {
     }
 
     pub fn record_bytes(&self) -> usize {
-        RECORD_ID_BYTES + self.stage_bytes.iter().sum::<usize>()
+        RECORD_ID_BYTES + self.point_code_bytes()
     }
 
-    /// Bytes of the stage codes of a point.
+    /// Bytes of the stage codes of a point, with the place of its final record before them if it has
+    /// one.
     pub fn point_code_bytes(&self) -> usize {
-        self.stage_bytes.iter().sum::<usize>()
+        self.place_bytes() + self.stage_bytes.iter().sum::<usize>()
+    }
+
+    /// Bytes before the stage codes of a point in the file of these.
+    pub fn place_bytes(&self) -> usize {
+        match self.final_order {
+            FinalOrder::Offsets => 0,
+            FinalOrder::Places => PLACE_BYTES,
+        }
     }
 
     pub fn final_record_bytes(&self) -> usize {
@@ -136,6 +154,10 @@ pub fn ladder_files(path: &Path, config: &LadderConfig) -> Vec<PathBuf> {
     ];
     if config.cell_count > 0 {
         files.push(path.join(LADDER_CELLS_FILE));
+    }
+    match config.final_order {
+        FinalOrder::Offsets => (),
+        FinalOrder::Places => files.push(path.join(LADDER_FINAL_BLOCKS_FILE)),
     }
     files
 }

@@ -53,6 +53,8 @@ const NO_SCORE: usize = 13;
 /// The knobs are those of the process: held by a test that sets them.
 static KNOBS: Mutex<()> = Mutex::new(());
 
+mod places;
+
 /// Points around `CENTERS` random centers.
 fn clustered(rng: &mut StdRng, count: usize, centers: &[Vec<f32>]) -> Vec<Vec<f32>> {
     (0..count)
@@ -67,6 +69,26 @@ fn clustered(rng: &mut StdRng, count: usize, centers: &[Vec<f32>]) -> Vec<Vec<f3
 }
 
 fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
+    build_with(vectors, segments_path, Tenants::None)
+}
+
+/// Whether the `owner` of a point is a tenant.
+enum Tenants {
+    None,
+    /// Its points are stored together, as the optimizer does.
+    Owners,
+}
+
+/// Two thirds of the points have one owner, ten others share the rest.
+fn owner(row: usize) -> String {
+    if row.is_multiple_of(3) {
+        format!("o{}", row % 30)
+    } else {
+        "large".to_owned()
+    }
+}
+
+fn build_with(vectors: &[Vec<f32>], segments_path: &Path, tenants: Tenants) -> Segment {
     let segment_config = |storage_type, index| SegmentConfig {
         vector_data: HashMap::from([(
             DEFAULT_VECTOR_NAME.to_owned(),
@@ -103,6 +125,7 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             "place": {"lon": longitude(row), "lat": 0.0},
             "parts": [{"kind": row % KINDS}, {"kind": KINDS + row % 2}],
             "color": row % 7,
+            "owner": owner(row),
         });
         let mut payload: Payload = serde_json::from_value(payload).unwrap();
         if row != NO_SCORE {
@@ -142,6 +165,19 @@ fn build(vectors: &[Vec<f32>], segments_path: &Path) -> Segment {
             JsonPath::new(field),
             PayloadFieldSchema::FieldParams(serde_json::from_value(schema).unwrap()),
         );
+    }
+    match tenants {
+        Tenants::None => (),
+        Tenants::Owners => {
+            let field = JsonPath::new("owner");
+            let schema = json!({"type": "keyword", "is_tenant": true, "memory": "cold"});
+            let schema = PayloadFieldSchema::FieldParams(serde_json::from_value(schema).unwrap());
+            source
+                .create_field_index(vectors.len() as u64 + 1, &field, Some(&schema))
+                .unwrap();
+            builder.add_indexed_field(field.clone(), schema);
+            builder.set_defragment_keys(vec![field]);
+        }
     }
     builder.update(&[&source], &AtomicBool::new(false)).unwrap();
     let segment = builder.build_for_test(segments_path);

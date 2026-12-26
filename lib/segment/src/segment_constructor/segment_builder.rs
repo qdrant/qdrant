@@ -226,7 +226,7 @@ impl SegmentBuilder {
     ///
     /// Note: This value doesn't guarantee strict ordering in ambiguous cases.
     ///       It should only be used in optimization purposes, not for correctness.
-    fn _get_ordering_value(
+    pub(crate) fn ordering_value(
         internal_id: PointOffsetType,
         indices: &[FieldIndex],
     ) -> OperationResult<u64> {
@@ -354,7 +354,7 @@ impl SegmentBuilder {
                     continue;
                 };
 
-                point_data.ordering = point_data.ordering.wrapping_add(Self::_get_ordering_value(
+                point_data.ordering = point_data.ordering.wrapping_add(Self::ordering_value(
                     point_data.internal_id,
                     payload_indices,
                 )?);

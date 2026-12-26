@@ -15,7 +15,7 @@ use super::data::LadderData;
 use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
 use super::matching::{Ask, pick_finals};
 use super::pca::dot;
-use super::search::{Candidates, FilterPlanKind, LeafChoice, LeafFilter, REQUEST_BYTES};
+use super::search::{Candidates, FilterPlanKind, LeafChoice, LeafFilter, NO_RECORD, REQUEST_BYTES};
 use crate::common::operation_error::{OperationError, OperationResult};
 
 /// The final records of all points are read if that takes at most this many times the requests for
@@ -31,11 +31,11 @@ const POOL_PER_WANTED: usize = 4;
 
 /// How a search among listed points goes.
 pub(super) enum PointsPlan {
-    /// The points are few, or a few runs of them: their final records are read, whatever their
-    /// leaves.
+    /// The points are few, or a few runs of them, and their final records are at their offsets: these
+    /// are read, whatever their leaves.
     Finals(Vec<PointOffsetType>),
-    /// The points lie in fewer runs of offsets than there are leaves to probe, or near each other:
-    /// their stage codes are read by offset, then the final records of the best.
+    /// The points are few, or lie in fewer runs of offsets than there are leaves to probe, or near each
+    /// other: their stage codes are read by offset, then the final records of the best.
     Codes(ListedCodes),
     /// The points are scattered, and their records are known. Every query reads the records of the
     /// points that are likely near it.
@@ -141,7 +141,15 @@ impl<S: UniversalRead> LadderData<S> {
             FinalNesting::InStageRecords => false,
         };
         if narrow {
-            return Ok(PointsPlan::Finals(points));
+            return Ok(if self.sorted_blocks.leave_out(&points) {
+                PointsPlan::Finals(points)
+            } else {
+                // The places of their final records are with their stage codes
+                PointsPlan::Codes(ListedCodes {
+                    points,
+                    codes: OnceCell::new(),
+                })
+            });
         }
         let matches = ((points.len() as f64 * passing) as usize).max(1);
         let probe = limits.wanted_leaves(matches).min(limits.most_leaves);
@@ -232,7 +240,7 @@ impl<S: UniversalRead> LadderData<S> {
             PointsPlan::Finals(points) => {
                 let points = points
                     .iter()
-                    .map(|&id| (0.0, id, u32::MAX))
+                    .map(|&id| (0.0, id, NO_RECORD))
                     .collect::<Vec<_>>();
                 let count = points.len();
                 let (picked, passing) = pick_finals(points, count, ask)?;
@@ -420,6 +428,7 @@ impl<S: UniversalRead> LadderData<S> {
         ask: Option<Ask<'_>>,
     ) -> OperationResult<Candidates> {
         let stride = self.config.point_code_bytes();
+        let skip = self.config.place_bytes();
         let [stage0_bytes, _] = self.config.stage_bytes;
         let dots = self.coder.dots(query, self.coder.coded());
         let codes = self.coder.query(query, &dots);
@@ -428,7 +437,13 @@ impl<S: UniversalRead> LadderData<S> {
             .chunks_exact(stride)
             .zip(points)
             .enumerate()
-            .map(|(index, (stages, &id))| (codes.est1(&stages[..stage0_bytes]), id, index as u32))
+            .map(|(index, (record, &id))| {
+                (
+                    codes.est1(&record[skip..][..stage0_bytes]),
+                    id,
+                    index as u32,
+                )
+            })
             .collect();
         let thinned = ask.as_ref().map_or(1.0, |ask| 1.0 / ask.passing);
         let second_count = (knobs.second_count(top) as f64 * thinned).ceil() as usize;
@@ -440,7 +455,7 @@ impl<S: UniversalRead> LadderData<S> {
         let scored: Vec<(f32, PointOffsetType, u32)> = first
             .into_iter()
             .map(|(_, id, index)| {
-                let stages = &arena[index as usize * stride..][..stride];
+                let stages = &arena[index as usize * stride..][skip..stride];
                 let (stage0, stage1) = stages.split_at(stage0_bytes);
                 let estimate = second_stage.estimate(stage0, stage1);
                 (estimate, id, index)
@@ -451,16 +466,16 @@ impl<S: UniversalRead> LadderData<S> {
         Ok(Candidates {
             arena,
             stride,
-            skip: 0,
+            skip,
             picked,
             passing,
         })
     }
 }
 
-/// Places of the ascending `points` in groups: from one point to the next in a group there are at most
+/// Indexes of the ascending `points` in groups: from one point to the next in a group there are at most
 /// `most_between` others.
-fn spans(points: &[PointOffsetType], most_between: usize) -> Vec<Range<usize>> {
+pub(super) fn spans(points: &[PointOffsetType], most_between: usize) -> Vec<Range<usize>> {
     let mut spans: Vec<Range<usize>> = Vec::new();
     for (place, &id) in points.iter().enumerate() {
         match spans.last_mut() {
@@ -474,7 +489,7 @@ fn spans(points: &[PointOffsetType], most_between: usize) -> Vec<Range<usize>> {
 }
 
 /// The offsets from the first to the last of the ascending `points`.
-fn offsets(points: &[PointOffsetType]) -> Range<usize> {
+pub(super) fn offsets(points: &[PointOffsetType]) -> Range<usize> {
     match points {
         [] => 0..0,
         [first, .., last] => *first as usize..*last as usize + 1,

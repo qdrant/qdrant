@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -12,13 +13,15 @@ use rayon::prelude::*;
 use super::cells::{Divided, divide};
 use super::codes::Coder;
 use super::config::{
-    LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE,
-    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
-    LADDER_ROUTER_FILE, LadderConfig, PointMap, RECORD_ID_BYTES, RECORD_STAGES,
+    FINAL_TAIL_BYTES, LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE,
+    LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
+    LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES,
+    PointMap, RECORD_ID_BYTES, RECORD_STAGES,
 };
 use super::encode::Encoder;
 use super::env::{FinalNesting, cell_records, final_bits, final_nested};
 use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
+use super::final_order::{FinalOrder, Places};
 use super::leaves::{Leaves, lay_out};
 use super::pca::pca;
 use super::points::StoragePoints;
@@ -41,10 +44,15 @@ const WRITE_LEAVES: usize = 1024;
 
 /// Builds the ladder index of the vectors of `vector_storage` that are not deleted into the
 /// directory `path`. Runs on the current rayon pool; the files do not depend on its size.
+///
+/// The final records of the points of each of the `blocks` of offsets stay together: these are ascending
+/// and take in all offsets.
 pub(super) fn build_ladder<V, I>(
     path: &Path,
     vector_storage: &V,
     id_tracker: &I,
+    blocks: &[Range<PointOffsetType>],
+    kept_block_bytes: usize,
     stopped: &AtomicBool,
 ) -> OperationResult<LadderConfig>
 where
@@ -203,11 +211,21 @@ where
         }
         Ok(())
     })?;
+    // Final codes, external id and version of the points. A search reads them instead of the vector
+    // storage and the id tracker.
+    let final_record_bytes = final_coder.code_bytes() + FINAL_TAIL_BYTES;
+    let places = Places::new(
+        &record_of_slot,
+        blocks,
+        kept_block_bytes / final_record_bytes,
+    );
     drop(record_of_slot);
+    if let Some(places) = &places {
+        atomic_save(&path.join(LADDER_FINAL_BLOCKS_FILE), |writer| {
+            writer.write_all(&places.sorted.to_bytes())
+        })?;
+    }
     check_process_stopped(stopped)?;
-
-    // Final codes, external id and version of every point offset. A search reads them instead
-    // of the vector storage and the id tracker.
     let encoder = Encoder {
         vector_storage,
         id_tracker,
@@ -216,19 +234,41 @@ where
         final_coder: &final_coder,
         projection: Projection::new(&pca.dirs, dim),
         stage_bytes,
+        offsets: places.as_ref().map(|places| places.offsets.as_slice()),
     };
     let mut codes = Vec::new();
     atomic_save(&path.join(LADDER_FINAL_FILE), |writer| -> io::Result<()> {
         codes = encoder.write_finals(writer)?;
         Ok(())
     })?;
+    let final_order = match &places {
+        Some(_) => FinalOrder::Places,
+        None => FinalOrder::Offsets,
+    };
+    let places = places.map(|places| places.of_offsets);
     check_process_stopped(stopped)?;
 
-    // The stage codes by point offset, and in the records of the leaves
+    // The stage codes by point offset, and in the records of the leaves. The place of the final record
+    // comes before them
     let code_bytes: usize = stage_bytes.iter().sum();
-    atomic_save(&path.join(LADDER_POINT_CODES_FILE), |writer| {
-        writer.write_all(&codes)
-    })?;
+    let push_codes = |slot: usize, out: &mut Vec<u8>| {
+        if let Some(places) = &places {
+            out.extend_from_slice(&places[slot].to_le_bytes());
+        }
+        out.extend_from_slice(&codes[slot * code_bytes..][..code_bytes]);
+    };
+    atomic_save(
+        &path.join(LADDER_POINT_CODES_FILE),
+        |writer| -> io::Result<()> {
+            let mut out = Vec::with_capacity(PLACE_BYTES + code_bytes);
+            for slot in 0..final_slots {
+                out.clear();
+                push_codes(slot, &mut out);
+                writer.write_all(&out)?;
+            }
+            Ok(())
+        },
+    )?;
     atomic_save(
         &path.join(LADDER_RECORDS_FILE),
         |writer| -> io::Result<()> {
@@ -236,13 +276,12 @@ where
                 let bytes: Vec<Vec<u8>> = leaves
                     .par_iter()
                     .map(|leaf| {
-                        let mut out =
-                            Vec::with_capacity(leaf.len() * (RECORD_ID_BYTES + code_bytes));
+                        let record_bytes = RECORD_ID_BYTES + PLACE_BYTES + code_bytes;
+                        let mut out = Vec::with_capacity(leaf.len() * record_bytes);
                         for &point in leaf {
                             let slot = ids[point as usize];
                             out.extend_from_slice(&slot.to_le_bytes());
-                            let codes = &codes[slot as usize * code_bytes..][..code_bytes];
-                            out.extend_from_slice(codes);
+                            push_codes(slot as usize, &mut out);
                         }
                         out
                     })
@@ -277,6 +316,7 @@ where
         final_slots,
         cell_count: cells.as_ref().map_or(0, |(cells, _)| cells.count()),
         point_map,
+        final_order,
     };
     config.save(&LadderConfig::get_config_path(path))?;
     log::info!(
