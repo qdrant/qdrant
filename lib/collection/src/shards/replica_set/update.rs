@@ -352,14 +352,20 @@ impl ShardReplicaSet {
         // would deadlock with `add_remote`'s `remotes.write()` on the consensus
         // apply path (e.g. when starting a shard transfer concurrently with a
         // wait=true update that's parked on a deferred-points wait).
-        let (updatable_remote_shards, total_remotes) = {
+        let (updatable_remote_shards, total_remotes, mut skips_disabled_peer) = {
             let remotes = self.remotes.read().await;
+            let mut skips_disabled_peer = false;
             let updatable: Vec<RemoteShard> = remotes
                 .iter()
-                .filter(|rs| self.is_peer_updatable(rs.peer_id))
+                .filter(|rs| {
+                    let (is_updatable, is_skipped_as_disabled) =
+                        self.peer_update_selection(rs.peer_id);
+                    skips_disabled_peer |= is_skipped_as_disabled;
+                    is_updatable
+                })
                 .cloned()
                 .collect();
-            (updatable, remotes.len())
+            (updatable, remotes.len(), skips_disabled_peer)
         };
 
         let local = self.local.read().await;
@@ -368,7 +374,11 @@ impl ShardReplicaSet {
         let this_peer_id = self.this_peer_id();
 
         // Local is defined and can receive updates
-        let local_is_updatable = local.is_some() && self.is_peer_updatable(this_peer_id);
+        let (local_is_updatable, local_is_skipped_as_disabled) = if local.is_some() {
+            self.peer_update_selection(this_peer_id)
+        } else {
+            (false, false)
+        };
 
         // A resource quota describes this node, not the operation, so it only
         // disqualifies the local replica from taking the write. The other
@@ -377,6 +387,10 @@ impl ShardReplicaSet {
             .then(|| shard::quota::global().check_update().err())
             .flatten();
         let local_is_updatable = local_is_updatable && local_quota_failure.is_none();
+
+        // A locally disabled local replica that is over quota would miss this update anyway
+        skips_disabled_peer |= local_is_skipped_as_disabled
+            && !(operation.consumes_quota() && shard::quota::global().check_update().is_err());
 
         if updatable_remote_shards.is_empty() && !local_is_updatable {
             // With nowhere else for the write to land, the quota is the answer
@@ -389,6 +403,20 @@ impl ShardReplicaSet {
                 "The replica set for shard {} on peer {this_peer_id} has no active replica",
                 self.shard_id,
             )));
+        }
+
+        // Locally disabled peers miss this update, persist them before sending it.
+        // Done after the remote and local replicas were picked, to cover every skipped peer.
+        // Only refuse the update when it skips a peer because that peer is locally disabled.
+        if let Err(err) = self.save_locally_disabled() {
+            if skips_disabled_peer {
+                return Err(err);
+            }
+            log::error!(
+                "Failed to save locally disabled peers of shard {}:{}: {err}",
+                self.collection_id,
+                self.shard_id,
+            );
         }
 
         let current_clock_tick = clock.tick_once();
@@ -622,6 +650,14 @@ impl ShardReplicaSet {
                     update_only_existing,
                 );
 
+                if let Err(err) = self.save_locally_disabled() {
+                    log::error!(
+                        "Failed to save locally disabled peers of shard {}:{}: {err}",
+                        self.collection_id,
+                        self.shard_id,
+                    );
+                }
+
                 // Wait for replica failures to be accepted, otherwise return consistency error
                 if wait.needs_callback() && wait_for_deactivation {
                     // ToDo: allow timeout configuration in API
@@ -751,12 +787,20 @@ impl ShardReplicaSet {
     /// Whether to send updates to the given peer
     ///
     /// A peer in dead state, or a locally disabled peer, will not accept updates.
-    fn is_peer_updatable(&self, peer_id: PeerId) -> bool {
+    ///
+    /// Returns whether the peer can receive updates, and whether it is skipped
+    /// only because it is locally disabled.
+    fn peer_update_selection(&self, peer_id: PeerId) -> (bool, bool) {
         let Some(state) = self.peer_state(peer_id) else {
-            return false;
+            return (false, false);
         };
 
-        state.is_updatable() && !self.is_locally_disabled(peer_id)
+        let is_updatable_state = state.is_updatable();
+        let is_disabled = self.is_locally_disabled(peer_id);
+        (
+            is_updatable_state && !is_disabled,
+            is_updatable_state && is_disabled,
+        )
     }
 
     fn peer_is_resharding(&self, peer_id: PeerId) -> bool {
@@ -1096,6 +1140,90 @@ mod tests {
 
         assert_eq!(rs.highest_replica_peer_id(), Some(5));
         assert_eq!(rs.highest_alive_replica_peer_id(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn test_locally_disabled_peer_is_reported_after_restart() {
+        check_locally_disabled_peer_is_reported_after_restart(
+            ReplicaState::Active,
+            Some(ReplicaState::Active),
+        )
+        .await;
+    }
+
+    /// `ReshardingScaleDown` peers are deactivated without `from_state`
+    #[tokio::test]
+    async fn test_locally_disabled_scale_down_peer_is_reported_after_restart() {
+        check_locally_disabled_peer_is_reported_after_restart(
+            ReplicaState::ReshardingScaleDown,
+            None,
+        )
+        .await;
+    }
+
+    async fn check_locally_disabled_peer_is_reported_after_restart(
+        peer_state: ReplicaState,
+        from_state: Option<ReplicaState>,
+    ) {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let rs = new_shard_replica_set(&collection_dir).await;
+
+        rs.set_replica_state(2, peer_state).await.unwrap();
+        rs.set_replica_state(3, ReplicaState::Active).await.unwrap();
+
+        // Peer 2 failed an earlier update, its deactivation is not committed in consensus
+        rs.add_locally_disabled(None, 2, from_state);
+        assert!(rs.is_locally_disabled(2));
+
+        // This update skips peer 2
+        let operation = CollectionUpdateOperations::PointOperation(
+            crate::operations::point_ops::PointOperations::DeletePoints {
+                ids: vec![1.into()],
+            },
+        );
+        let _ = rs.update(operation, WaitUntil::Wal, None, false).await;
+
+        // Restart before consensus deactivated peer 2
+        let shard_path = rs.shard_path.clone();
+        let collection_config = rs.collection_config.clone();
+        let optimizers_config = rs.optimizers_config.clone();
+        let shared_storage_config = rs.shared_storage_config.clone();
+        let payload_index_schema = rs.payload_index_schema.clone();
+        drop(rs);
+
+        let notified = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let on_peer_failure: ChangePeerFromState = {
+            let notified = notified.clone();
+            Arc::new(move |peer_id, _shard_id, from_state| {
+                notified.lock().push((peer_id, from_state));
+            })
+        };
+
+        let rs = ShardReplicaSet::load(
+            1,
+            None,
+            "test_collection".to_string(),
+            &shard_path,
+            false,
+            collection_config,
+            optimizers_config,
+            shared_storage_config,
+            payload_index_schema,
+            Default::default(),
+            on_peer_failure,
+            dummy_abort_shard_transfer(),
+            1,
+            Handle::current(),
+            AdaptiveSearchHandle::current_for_tests(),
+            ResourceBudget::default(),
+        )
+        .await;
+
+        assert_eq!(rs.peer_state(2), Some(peer_state));
+        assert!(rs.is_locally_disabled(2));
+
+        rs.sync_local_state(|_, _| Vec::new()).unwrap();
+        assert!(notified.lock().contains(&(2, from_state)));
     }
 
     const TEST_OPTIMIZERS_CONFIG: OptimizersConfig = OptimizersConfig {

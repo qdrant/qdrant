@@ -18,19 +18,46 @@ pub struct ReplicaSetState {
     pub is_local: bool,
     pub this_peer_id: PeerId,
     peers: HashMap<PeerId, ReplicaState>,
+    /// Locally disabled peers, which may not be deactivated in consensus yet.
+    /// Kept on disk, so they are reported to consensus again after a restart.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pending_deactivations: HashMap<PeerId, PendingDeactivation>,
+}
+
+/// A locally disabled peer, which may not be deactivated in consensus yet
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+pub struct PendingDeactivation {
+    /// Consensus state of the peer when it was disabled
+    pub state: ReplicaState,
+    /// State expected by the deactivation proposal, if any
+    pub from_state: Option<ReplicaState>,
 }
 
 impl ReplicaSetState {
+    pub fn pending_deactivations(&self) -> &HashMap<PeerId, PendingDeactivation> {
+        &self.pending_deactivations
+    }
+
+    pub fn set_pending_deactivations(
+        &mut self,
+        pending_deactivations: HashMap<PeerId, PendingDeactivation>,
+    ) {
+        self.pending_deactivations = pending_deactivations;
+    }
+
     pub fn get_peer_state(&self, peer_id: PeerId) -> Option<ReplicaState> {
         self.peers.get(&peer_id).copied()
     }
 
     /// Returns previous state if any
     pub fn set_peer_state(&mut self, peer_id: PeerId, state: ReplicaState) -> Option<ReplicaState> {
+        // A state change from consensus resolves a pending deactivation in the same write
+        self.pending_deactivations.remove(&peer_id);
         self.peers.insert(peer_id, state)
     }
 
     pub fn remove_peer_state(&mut self, peer_id: PeerId) -> Option<ReplicaState> {
+        self.pending_deactivations.remove(&peer_id);
         self.peers.remove(&peer_id)
     }
 
@@ -73,6 +100,7 @@ impl ReplicaSetState {
     }
 
     pub fn set_peers(&mut self, peers: HashMap<PeerId, ReplicaState>) {
+        self.pending_deactivations.clear();
         self.peers = peers;
     }
 
