@@ -977,6 +977,71 @@ fn test_torn_tail_truncation_sweep() {
     }
 }
 
+/// Every zero-extended tail of the log (as left on ext4 when a power loss commits the grown file
+/// size before the appended data blocks hit disk) must recover the complete entries before the
+/// zeroed suffix and truncate the rest away, while mid-file zero corruption still fails.
+#[test]
+fn test_zero_extended_tail_truncation_sweep() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let mut pending_changes = PendingChanges::new(dir.path(), 0).unwrap();
+    for point_id in 1..=4u64 {
+        pending_changes.register_delete_point(
+            point_id.into(),
+            ProxyDeletedPoint {
+                local_version: point_id,
+                operation_version: 10 + point_id,
+            },
+        );
+    }
+    pending_changes.flusher(14, None).unwrap()().unwrap();
+    let log_path = pending_changes.log_path().to_path_buf();
+    let pristine = fs::read(&log_path).unwrap();
+    drop(pending_changes);
+
+    let mut boundaries = Vec::new();
+    let mut offset = 0;
+    while offset < pristine.len() {
+        let entry_len = u32::from_le_bytes(pristine[offset..offset + 4].try_into().unwrap());
+        offset += size_of::<u32>() + entry_len as usize;
+        boundaries.push(offset);
+    }
+    assert_eq!(boundaries.len(), 4);
+
+    for prefix_len in 0..=pristine.len() {
+        let mut zero_extended = pristine[..prefix_len].to_vec();
+        zero_extended.resize(pristine.len(), 0);
+        fs::write(&log_path, &zero_extended).unwrap();
+
+        let expected_entries = boundaries.iter().filter(|end| **end <= prefix_len).count();
+        let expected_len = boundaries
+            .iter()
+            .rfind(|end| **end <= prefix_len)
+            .copied()
+            .unwrap_or(0);
+
+        let loaded = PendingChanges::load(&log_path).unwrap_or_else(|err| {
+            panic!("zero-extended tail after {prefix_len} bytes must load: {err}")
+        });
+        assert_eq!(
+            loaded.deleted_points().len(),
+            expected_entries,
+            "zero-extended tail after {prefix_len} bytes",
+        );
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            expected_len as u64,
+            "zero-extended tail must be truncated after {prefix_len} bytes",
+        );
+    }
+
+    // A zero-length entry followed by non-zero data is mid-file corruption, not a power-loss tail
+    let mut mid_zero = vec![0u8; size_of::<u32>()];
+    mid_zero.extend_from_slice(&pristine);
+    fs::write(&log_path, &mid_zero).unwrap();
+    assert!(PendingChanges::load(&log_path).is_err());
+}
+
 fn deleted(version: SeqNumberType) -> ProxyDeletedPoint {
     ProxyDeletedPoint {
         local_version: version,
