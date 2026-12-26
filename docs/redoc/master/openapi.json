@@ -9627,7 +9627,8 @@
             "format": "double",
             "nullable": true
           }
-        }
+        },
+        "additionalProperties": false
       },
       "DatetimeRange": {
         "description": "Range filter request",
@@ -9657,7 +9658,8 @@
             "format": "date-time",
             "nullable": true
           }
-        }
+        },
+        "additionalProperties": false
       },
       "GeoBoundingBox": {
         "description": "Geo filter request\n\nMatches coordinates inside the rectangle, described by coordinates of lop-left and bottom-right edges",
