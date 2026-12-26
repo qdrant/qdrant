@@ -587,7 +587,12 @@ def test_snapshot_upload_is_stored(collection_name):
     assert uploaded == snapshot
 
 
-@pytest.mark.parametrize("sparse_vectors", [None, {"other": {}}, {"sparse-text": {"modifier": "idf"}}])
+@pytest.mark.parametrize("sparse_vectors", [
+    None,
+    {"other": {}},
+    {"sparse-text": {"modifier": "idf"}},
+    {"sparse-text": {"index": {"datatype": "float16"}}},
+])
 def test_snapshot_upload_rejects_incompatible_sparse_vectors(collection_name, on_disk_vectors, sparse_vectors):
     snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
 
@@ -609,6 +614,75 @@ def test_snapshot_upload_rejects_incompatible_sparse_vectors(collection_name, on
     assert 'Snapshot is not compatible with existing collection' in response.text
     assert 'sparse vectors' in response.text
     assert 'incompatible.snapshot' not in _list_snapshots(collection_name)
+
+
+@pytest.mark.parametrize("sparse_params", [
+    {"index": {"on_disk": True}},
+    {"index": {"memory": "cold"}},
+    {"index": {"full_scan_threshold": 1}},
+    # Same as the omitted values in the snapshot
+    {"modifier": "none", "index": {"datatype": "float32"}},
+])
+def test_snapshot_upload_accepts_changed_sparse_tuning(collection_name, sparse_params):
+    def get_collection():
+        response = request_with_validation(
+            api='/collections/{collection_name}',
+            method="GET",
+            path_params={'collection_name': collection_name},
+        )
+        assert response.ok
+        return response.json()['result']
+
+    def scroll():
+        response = request_with_validation(
+            api='/collections/{collection_name}/points/scroll',
+            method="POST",
+            path_params={'collection_name': collection_name},
+            body={"limit": 100, "with_vector": True},
+        )
+        assert response.ok
+        return response.json()['result']['points']
+
+    points = scroll()
+    query = next(p['vector']['sparse-text'] for p in points if 'sparse-text' in p['vector'])
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+
+    response = request_with_validation(
+        api='/collections/{collection_name}',
+        method="PATCH",
+        path_params={'collection_name': collection_name},
+        body={"sparse_vectors": {"sparse-text": sparse_params}},
+    )
+    assert response.ok
+    sparse_config = get_collection()['config']['params']['sparse_vectors']
+    assert sparse_config == {"sparse-text": sparse_params}
+
+    # Remove all points, so that they can only come back from the snapshot.
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/delete',
+        method="POST",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={"filter": {}},
+    )
+    assert response.ok
+    assert scroll() == []
+
+    response = _upload_snapshot(collection_name, snapshot, 'tuned.snapshot', priority='snapshot')
+    assert response.status_code == 200, response.text
+
+    # The points are restored, and the collection keeps its current config.
+    assert scroll() == points
+    assert get_collection()['config']['params']['sparse_vectors'] == sparse_config
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/query',
+        method="POST",
+        path_params={'collection_name': collection_name},
+        body={"query": query, "using": "sparse-text", "limit": 100},
+    )
+    assert response.ok
+    assert len(response.json()['result']['points']) > 0
 
 
 def test_upload_snapshot_with_invalid_config_is_bad_request(collection_name):

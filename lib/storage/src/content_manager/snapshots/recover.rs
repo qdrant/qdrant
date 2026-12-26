@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use collection::collection::Collection;
 use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
 use collection::config::CollectionConfigInternal;
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
+use collection::operations::types::{Datatype, SparseIndexParams, SparseVectorParams};
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::check_shard_path;
 use collection::shards::replica_set::replica_set_state::{
@@ -14,6 +15,8 @@ use collection::shards::shard::{PeerId, ShardId};
 use common::ambient::AmbientFutureExt;
 use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
+use segment::data_types::modifier::Modifier;
+use segment::types::VectorNameBuf;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
@@ -158,6 +161,43 @@ async fn _do_recover_from_snapshot(
     .await
 }
 
+/// Check that sparse vectors have the same names, modifiers and index datatypes.
+///
+/// Index tuning params are ignored, so that a snapshot taken before they were changed can still be
+/// restored. A missing config is the same as an empty one, and an omitted modifier or datatype is
+/// the same as its default.
+fn sparse_vectors_compatible(
+    snapshot: Option<&BTreeMap<VectorNameBuf, SparseVectorParams>>,
+    collection: Option<&BTreeMap<VectorNameBuf, SparseVectorParams>>,
+) -> bool {
+    let schema = |(name, params)| (name, sparse_vector_schema(params));
+
+    // `BTreeMap` iterates in key order, so equal maps yield equal sequences
+    snapshot
+        .into_iter()
+        .flatten()
+        .map(schema)
+        .eq(collection.into_iter().flatten().map(schema))
+}
+
+/// The part of sparse vector params that a snapshot must share with the collection.
+fn sparse_vector_schema(params: &SparseVectorParams) -> (Modifier, Datatype) {
+    let SparseVectorParams { index, modifier } = params;
+
+    let datatype = index.and_then(|index| {
+        #[expect(deprecated, reason = "`on_disk` must be listed to match all fields")]
+        let SparseIndexParams {
+            full_scan_threshold: _,
+            on_disk: _,
+            memory: _,
+            datatype,
+        } = index;
+        datatype
+    });
+
+    (modifier.unwrap_or_default(), datatype.unwrap_or_default())
+}
+
 /// Recover a collection from a snapshot that is already on this node.
 ///
 /// # Cancel safety
@@ -270,14 +310,10 @@ pub(super) async fn recover_from_snapshot_data(
             state.config.params.vectors, snapshot_config.params.vectors
         )));
     }
-    // Compare the ordered entries so an omitted sparse config and an empty map agree.
+    // Check sparse vectors config
     let snapshot_sparse = &snapshot_config.params.sparse_vectors;
     let collection_sparse = &state.config.params.sparse_vectors;
-    if snapshot_sparse
-        .iter()
-        .flatten()
-        .ne(collection_sparse.iter().flatten())
-    {
+    if !sparse_vectors_compatible(snapshot_sparse.as_ref(), collection_sparse.as_ref()) {
         return Err(StorageError::bad_input(format!(
             "Snapshot is not compatible with existing collection: Collection sparse vectors: {collection_sparse:?} Snapshot sparse vectors: {snapshot_sparse:?}"
         )));
