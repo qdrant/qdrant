@@ -3743,14 +3743,9 @@ impl<'de> serde::Deserialize<'de> for RangeInterface {
             }
         }
 
-        // Fallback to existing untagged behavior
-        let parsed = serde_json::from_value::<RangeInterfaceUntagged>(value)
-            .map_err(serde::de::Error::custom)?;
-
-        Ok(match parsed {
-            RangeInterfaceUntagged::Float(r) => RangeInterface::Float(r),
-            RangeInterfaceUntagged::DateTime(r) => RangeInterface::DateTime(r),
-        })
+        serde_json::from_value::<Range<OrderedFloatPayloadType>>(value)
+            .map(RangeInterface::Float)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -3760,7 +3755,7 @@ type OrderedFloatPayloadType = OrderedFloat<FloatPayloadType>;
 #[macro_rules_attribute::macro_rules_derive(crate::common::macros::schemars_rename_generics)]
 #[derive_args(< OrderedFloatPayloadType > => "Range", < DateTimePayloadType > => "DatetimeRange")]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct Range<T> {
     /// point.key < range.lt
     pub lt: Option<T>,
@@ -6049,7 +6044,26 @@ mod tests {
          "#;
         let filter: Result<Filter, _> = serde_json::from_str(query1);
 
-        assert!(filter.is_err())
+        assert!(filter.is_err());
+
+        for (range, bad_key) in [
+            (r#"{"gte": 30, "lte": 40}"#, None),
+            (r#"{"gte": "2024-01-01T00:00:00Z"}"#, None),
+            (r#"{"ge": 30}"#, Some("ge")),
+            (r#"{"gte": 30, "le": 20}"#, Some("le")),
+            (r#"{"ge": "2024-01-01T00:00:00Z"}"#, Some("ge")),
+            (r#"{"gte": "2024-01-01", "le": "2024-12-31"}"#, Some("le")),
+        ] {
+            let json = format!(r#"{{"must": [{{"key": "f", "range": {range}}}]}}"#);
+            let res = serde_json::from_str::<Filter>(&json);
+            if let Some(k) = bad_key {
+                let err = res.unwrap_err().to_string();
+                let exp = format!("unknown field `{k}`, expected one of `lt`, `gt`, `gte`, `lte`");
+                assert!(err.contains(&exp), "{err}");
+            } else {
+                assert!(res.is_ok(), "{range}: {res:?}");
+            }
+        }
     }
 
     #[test]
