@@ -742,6 +742,11 @@ impl Validate for grpc::points_update_operation::Operation {
     }
 }
 
+/// Reject a NaN or negative geo radius. Infinity is valid, it matches every point.
+pub fn validate_geo_radius_meters(radius: f32) -> Result<(), ValidationError> {
+    segment::types::validate_geo_radius_meters(f64::from(radius))
+}
+
 /// Reject NaN. The `range` validator lets it through, because every comparison with NaN is false.
 pub fn validate_not_nan(value: &f64) -> Result<(), ValidationError> {
     if value.is_nan() {
@@ -939,6 +944,33 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_polygon.validate().is_err());
+    }
+
+    #[test]
+    fn test_geo_radius_rejects_invalid_radius() {
+        let condition = |lat: f64, radius: f32| FieldCondition {
+            geo_radius: Some(GeoRadius {
+                center: Some(GeoPoint { lat, lon: 13.4 }),
+                radius,
+            }),
+            ..Default::default()
+        };
+
+        for radius in [0.0, 1000.0, f32::INFINITY] {
+            assert!(condition(52.5, radius).validate().is_ok(), "{radius}");
+        }
+        for radius in [-1.0, f32::NAN, f32::NEG_INFINITY] {
+            let err = condition(52.5, radius).validate().unwrap_err().to_string();
+            assert!(err.contains("geo_radius.radius"), "{err}");
+            assert!(err.contains("must be a non-negative number"), "{err}");
+        }
+
+        // An invalid center and an invalid radius are reported together, without a panic
+        for radius in [-1.0, f32::NAN] {
+            let err = condition(200.0, radius).validate().unwrap_err().to_string();
+            assert!(err.contains("geo_radius.center"), "{err}");
+            assert!(err.contains("geo_radius.radius"), "{err}");
+        }
     }
 
     #[test]

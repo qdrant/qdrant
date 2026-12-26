@@ -4279,11 +4279,27 @@ impl FieldCondition {
 
 pub fn validate_field_condition(field_condition: &FieldCondition) -> Result<(), ValidationError> {
     if field_condition.all_fields_none() {
-        Err(ValidationError::new(
+        return Err(ValidationError::new(
             "At least one field condition must be specified",
-        ))
-    } else {
+        ));
+    }
+    if let Some(geo_radius) = &field_condition.geo_radius {
+        validate_geo_radius_meters(geo_radius.radius.0)?;
+    }
+    Ok(())
+}
+
+/// Reject a NaN or negative geo radius. Without a geo index it matches nothing, but with one
+/// the query may fail. Infinity is valid, it matches every point.
+pub fn validate_geo_radius_meters(radius: FloatPayloadType) -> Result<(), ValidationError> {
+    if radius >= 0.0 {
         Ok(())
+    } else {
+        Err(
+            ValidationError::new("geo_radius").with_message(Cow::Owned(format!(
+                "geo radius must be a non-negative number of meters, got {radius}"
+            ))),
+        )
     }
 }
 
@@ -6531,6 +6547,43 @@ mod tests {
             min_count: 1,
         });
         assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn test_geo_radius_rejects_invalid_radius() {
+        // REST JSON cannot carry NaN or infinity, but gRPC and the internal `Filter` type can.
+        let filter_with_radius = |radius: f64| {
+            Filter::new_must(Condition::Field(FieldCondition::new_geo_radius(
+                JsonPath::new("geo_field"),
+                GeoRadius {
+                    center: GeoPoint::new_unchecked(13.4, 52.5),
+                    radius: OrderedFloat(radius),
+                },
+            )))
+        };
+
+        assert!(filter_with_radius(1000.0).validate().is_ok());
+        assert!(filter_with_radius(0.0).validate().is_ok());
+        assert!(filter_with_radius(-1.0).validate().is_err());
+        assert!(filter_with_radius(f64::NAN).validate().is_err());
+        assert!(filter_with_radius(f64::INFINITY).validate().is_ok());
+        assert!(filter_with_radius(f64::NEG_INFINITY).validate().is_err());
+
+        // REST can send a negative radius in JSON; it must fail validation
+        // rather than being accepted and then diverging by index presence.
+        let parsed: Filter = serde_json::from_str(
+            r#"{
+                "must": [{
+                    "key": "geo_field",
+                    "geo_radius": {
+                        "center": {"lon": 13.4, "lat": 52.5},
+                        "radius": -1.0
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(parsed.validate().is_err());
     }
 
     #[test]
