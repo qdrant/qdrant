@@ -528,6 +528,30 @@ fn test_live_reload_ignores_partial_trailing_mapping_entry() {
     }
 }
 
+/// Zeros at the end of the mappings log, left by a power loss, must not be consumed or fail the open.
+#[test]
+fn test_open_ignores_zeroed_mappings_tail() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let mut mutable = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+    insert(&mut mutable, 100.into(), 0, 10);
+    insert(&mut mutable, 200.into(), 1, 11);
+    flush(&mutable);
+
+    let mappings_file_path = mappings_path(segment_dir.path());
+    let complete_len = fs::metadata(&mappings_file_path).unwrap().len();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&mappings_file_path)
+        .unwrap()
+        .write_all(&[0; 100])
+        .unwrap();
+
+    let read_only = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+    assert_eq!(read_only.mappings_read_to, complete_len);
+    assert_in_sync(&read_only, &mutable);
+}
+
 /// A partially-written trailing versions entry (a u64 that isn't fully flushed) must be ignored
 /// rather than producing a corrupt version or an error.
 #[test]
