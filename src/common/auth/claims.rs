@@ -14,7 +14,8 @@ pub struct Claims {
     pub exp: Option<u64>,
 
     /// Access level of the token.
-    /// Without it the token gets manage access, unless `service.jwt_require_access_claim` is set.
+    /// Without it the token is rejected, unless `service.jwt_require_access_claim` is disabled.
+    /// Then it gets manage access.
     #[serde(
         default,
         deserialize_with = "deserialize_present_access",
