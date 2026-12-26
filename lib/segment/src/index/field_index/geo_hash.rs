@@ -377,6 +377,7 @@ impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
         } = bounding_box.bottom_right;
 
         // The encoder wraps longitude 180 into the cells at -180, which cuts the cover short.
+        // Boxes and polygons don't match points on this edge anyway, and circles that reach it wrap.
         let inside = |lon: f64| {
             if lon == LON_RANGE.end {
                 lon - COORD_EPS
