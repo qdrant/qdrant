@@ -8,6 +8,10 @@ use crate::shards::telemetry::ReplicaSetTelemetry;
 /// Segment telemetry of a collection, summed over all segments and vector names on this node.
 #[derive(Serialize, Clone, Debug, Default, JsonSchema, Anonymize)]
 pub struct CollectionWorkloadTelemetry {
+    /// Segments that exist now, not the configured target. Includes temporary segments of running
+    /// optimizations.
+    #[anonymize(false)]
+    pub num_segments: usize,
     #[anonymize(with = round_size)]
     pub num_vectors: usize,
     /// The part of `num_vectors` that is in an HNSW or a sparse index.
@@ -40,6 +44,7 @@ impl CollectionWorkloadTelemetry {
             .values()
             .map(|vector| vector.num_indexed_vectors.min(vector.num_vectors))
             .sum();
+        self.num_segments += 1;
         // Proxy segments subtract their pending deletes from the total only, not per vector name
         self.num_vectors += info.num_vectors;
         self.num_indexed_vectors += num_indexed_vectors.min(info.num_vectors);

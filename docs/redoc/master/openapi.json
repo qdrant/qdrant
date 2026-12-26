@@ -13968,10 +13968,17 @@
         "type": "object",
         "required": [
           "num_indexed_vectors",
+          "num_segments",
           "num_vectors",
           "searches"
         ],
         "properties": {
+          "num_segments": {
+            "description": "Segments that exist now, not the configured target. Includes temporary segments of running optimizations.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
           "num_vectors": {
             "type": "integer",
             "format": "uint",

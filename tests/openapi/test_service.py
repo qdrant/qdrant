@@ -175,6 +175,7 @@ def test_telemetry_detail(level: int):
             assert set(segment.keys()) == {'info', 'config', 'vector_index_searches', 'payload_field_indices'}
 
             segments = [s for shard in collection['shards'] for s in shard['local']['segments']]
+            assert collection['workload']['num_segments'] == len(segments)
             assert collection['workload']['num_vectors'] == sum(s['info']['num_vectors'] for s in segments) > 0
 
 
