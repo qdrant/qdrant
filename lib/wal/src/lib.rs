@@ -262,6 +262,17 @@ impl Wal {
         Ok(wal)
     }
 
+    /// Returns an error if any flush has failed. The WAL has to be reopened after that.
+    fn check_flush_failed(&self) -> Result<()> {
+        let mut closed_segments = self.closed_segments.iter();
+        if self.open_segment.segment.flush_failed()
+            || closed_segments.any(|closed| closed.segment.flush_failed())
+        {
+            return Err(Error::other("WAL can't be used after a failed flush"));
+        }
+        Ok(())
+    }
+
     fn retire_open_segment(&mut self) -> Result<()> {
         trace!("{self:?}: retiring open segment");
         let mut segment = self.creator.next()?;
@@ -296,6 +307,7 @@ impl Wal {
         T: ops::Deref<Target = [u8]>,
     {
         trace!("{:?}: appending entry of length {}", self, entry.len());
+        self.check_flush_failed()?;
         if !self.open_segment.segment.sufficient_capacity(entry.len()) {
             if !self.open_segment.segment.is_empty() {
                 self.retire_open_segment()?;
@@ -309,12 +321,16 @@ impl Wal {
 
     pub fn flush_open_segment(&mut self) -> Result<()> {
         trace!("{self:?}: flushing open segments");
+        self.check_flush_failed()?;
         self.open_segment.segment.flush()?;
         Ok(())
     }
 
     pub fn flush_open_segment_async(&mut self) -> thread::JoinHandle<Result<()>> {
         trace!("{self:?}: flushing open segments");
+        if let Err(err) = self.check_flush_failed() {
+            return thread::spawn(move || Err(err));
+        }
         self.open_segment.segment.flush_async()
     }
 
@@ -1106,6 +1122,40 @@ mod test {
         run_test_with_retain_closed(1);
         run_test_with_retain_closed(2);
         run_test_with_retain_closed(3);
+    }
+
+    #[test]
+    fn test_refuse_writes_after_failed_flush() {
+        let options = WalOptions {
+            segment_capacity: 4096,
+            ..WalOptions::default()
+        };
+        let entry = &[42u8; 2000][..];
+
+        for fail_closed in [false, true] {
+            let dir = Builder::new().prefix("wal").tempdir().unwrap();
+            let mut wal = Wal::with_options(dir.path(), &options).unwrap();
+            // Two entries per segment
+            for _ in 0..3 {
+                wal.append(&entry).unwrap();
+            }
+            wal.flush_open_segment().unwrap();
+
+            if fail_closed {
+                wal.closed_segments[0].segment.fail_flush();
+            } else {
+                wal.open_segment.segment.fail_flush();
+            }
+
+            wal.append(&entry).unwrap_err();
+            wal.flush_open_segment().unwrap_err();
+            wal.flush_open_segment_async().join().unwrap().unwrap_err();
+
+            // Can be used again once reopened
+            drop(wal);
+            let mut wal = Wal::with_options(dir.path(), &options).unwrap();
+            assert_eq!(wal.append(&entry).unwrap(), 3);
+        }
     }
 
     #[test]
