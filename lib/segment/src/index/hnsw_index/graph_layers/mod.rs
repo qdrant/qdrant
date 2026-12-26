@@ -46,8 +46,8 @@ use super::graph_links::{
     GraphLinks, GraphLinksFormat, GraphLinksResidency, UpperReindexFile, upper_reindex_path,
 };
 use super::{GraphWithVectorsScorers, HnswM};
-use crate::common::operation_error::OperationResult;
-use crate::index::hnsw_index::point_scorer::FilteredScorer;
+use crate::common::operation_error::{OperationError, OperationResult};
+use crate::index::hnsw_index::point_scorer::{FilteredScorer, ScorerFilters};
 use crate::index::visited_pool::{VisitedListHandle, VisitedPool};
 
 pub const HNSW_GRAPH_FILE: &str = "graph.bin";
@@ -81,6 +81,69 @@ pub struct GraphLayers {
 pub enum SearchAlgorithm {
     Hnsw,
     Acorn,
+}
+
+/// Graph traversal may ask its caller to use a sequential search instead.
+#[derive(Debug)]
+pub enum GraphSearchError {
+    Operation(OperationError),
+    AcornTraversalLimit,
+}
+
+impl From<OperationError> for GraphSearchError {
+    fn from(error: OperationError) -> Self {
+        Self::Operation(error)
+    }
+}
+
+/// Bound deletion-induced queues and link scans across an unfiltered search.
+/// Live first-hop neighbors and filtered ACORN retain their existing limits.
+pub(super) struct AcornTraversalBudget {
+    deleted_nodes: Option<usize>,
+    links: Option<usize>,
+    exhausted: bool,
+}
+
+impl AcornTraversalBudget {
+    pub(super) fn new(ef: usize, m: usize, filters: &ScorerFilters<'_>) -> Self {
+        let deleted_nodes = (!filters.has_payload_filter())
+            .then(|| ef.saturating_mul(m.max(1)).saturating_mul(m.max(1)));
+        Self {
+            deleted_nodes,
+            links: deleted_nodes.map(|nodes| nodes.saturating_mul(m.max(1))),
+            exhausted: false,
+        }
+    }
+
+    fn consume(remaining: &mut Option<usize>) -> bool {
+        if let Some(remaining) = remaining {
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+        }
+        true
+    }
+
+    pub(super) fn visit_deleted(&mut self) -> bool {
+        let within_budget = Self::consume(&mut self.deleted_nodes);
+        self.exhausted |= !within_budget;
+        within_budget
+    }
+
+    pub(super) fn visit_link(&mut self) -> bool {
+        let within_budget = Self::consume(&mut self.links);
+        self.exhausted |= !within_budget;
+        within_budget
+    }
+
+    pub(super) fn check(&self) -> Result<(), GraphSearchError> {
+        if self.exhausted {
+            Err(GraphSearchError::AcornTraversalLimit)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Where a search enters the graph.
@@ -161,7 +224,7 @@ impl GraphLayers {
         points_scorer: &mut FilteredScorer,
         entry: &SearchEntry,
         is_stopped: &AtomicBool,
-    ) -> OperationResult<Vec<ScoredPointOffset>> {
+    ) -> Result<Vec<ScoredPointOffset>, GraphSearchError> {
         let level_entries: &[_] = match entry {
             SearchEntry::Point(entry_point) => &[self.search_entry(
                 entry_point.point_id,
@@ -175,12 +238,12 @@ impl GraphLayers {
         let ef = max(ef, top);
         let nearest = match algorithm {
             SearchAlgorithm::Hnsw => {
-                self.search_on_level(level_entries, 0, ef, points_scorer, is_stopped)
+                self.search_on_level(level_entries, 0, ef, points_scorer, is_stopped)?
             }
             SearchAlgorithm::Acorn => {
-                self.search_on_level_acorn(level_entries, 0, ef, points_scorer, is_stopped)
+                self.search_on_level_acorn(level_entries, 0, ef, points_scorer, is_stopped)?
             }
-        }?;
+        };
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
 

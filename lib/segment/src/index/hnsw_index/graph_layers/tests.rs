@@ -118,6 +118,157 @@ fn search_in_graph(
 const M: usize = 8;
 
 #[rstest]
+#[case::deleted_chain(254, 1, 129)]
+#[case::wide_live_boundary(1, 1024, 514)]
+fn unfiltered_acorn_bounds_graph_reads_through_deleted_region(
+    #[case] deleted_bridges: u64,
+    #[case] live_boundary: u64,
+    #[case] max_reads: usize,
+) {
+    use std::cell::Cell;
+
+    use crate::data_types::vectors::only_default_vector;
+    use crate::entry::entry_point::{NonAppendableSegmentEntry, SegmentEntry};
+    use crate::id_tracker::IdTrackerRead;
+    use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
+
+    struct CountingGraph<'a> {
+        graph: &'a GraphLayers,
+        reads: Cell<usize>,
+    }
+
+    impl GraphLayersBase for CountingGraph<'_> {
+        fn get_visited_list_from_pool(&self) -> VisitedListHandle<'_> {
+            self.graph.get_visited_list_from_pool()
+        }
+
+        fn for_each_link<F>(&self, point: PointOffsetType, level: usize, mut f: F)
+        where
+            F: FnMut(PointOffsetType),
+        {
+            self.graph.for_each_link(point, level, |link| {
+                self.reads.set(self.reads.get() + 1);
+                f(link);
+            });
+        }
+
+        fn try_for_each_link<F>(
+            &self,
+            point: PointOffsetType,
+            level: usize,
+            mut f: F,
+        ) -> ControlFlow<(), ()>
+        where
+            F: FnMut(PointOffsetType) -> ControlFlow<(), ()>,
+        {
+            self.graph.try_for_each_link(point, level, |link| {
+                self.reads.set(self.reads.get() + 1);
+                f(link)
+            })
+        }
+
+        fn get_m(&self, level: usize) -> usize {
+            self.graph.get_m(level)
+        }
+    }
+
+    let _scope = ambient::test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let count = 1 + deleted_bridges + live_boundary;
+    for point in 0..count {
+        segment
+            .upsert_point(point, point.into(), only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        if point != 0 && point <= deleted_bridges {
+            segment.delete_point(point, point.into()).unwrap();
+        }
+    }
+    let hnsw_m = HnswM::new2(2);
+    let links = (0..count)
+        .map(|point| {
+            vec![if point < deleted_bridges {
+                vec![(point + 1) as PointOffsetType]
+            } else if point == deleted_bridges {
+                (point + 1..count).map(|id| id as PointOffsetType).collect()
+            } else {
+                vec![]
+            }]
+        })
+        .collect();
+    let graph = GraphLayers {
+        hnsw_m,
+        links: GraphLinks::new_from_edges(links, GraphLinksFormatParam::Compressed, hnsw_m)
+            .unwrap(),
+        entry_points: EntryPoints::new(1),
+        visited_pool: VisitedPool::new(),
+        residency: GraphLinksResidency::Pinned,
+        upper_reindex_file: UpperReindexFile::Absent,
+    };
+    let counted = CountingGraph {
+        graph: &graph,
+        reads: Cell::new(0),
+    };
+    let storage = segment.vector_data[crate::data_types::vectors::DEFAULT_VECTOR_NAME]
+        .vector_storage
+        .borrow();
+    let ids = segment.id_tracker.borrow();
+    let mut scorer = FilteredScorer::new_for_test(
+        vec![1.0, 0.0].into(),
+        &storage,
+        ids.deleted_point_bitslice(),
+    );
+    let ef = 8;
+    let result = counted.search_on_level_acorn(
+        &[ScoredPointOffset { idx: 0, score: 1.0 }],
+        0,
+        ef,
+        &mut scorer,
+        &DEFAULT_STOPPED,
+    );
+    assert!(
+        counted.reads.get() <= max_reads,
+        "read {} graph links before scoring live vectors",
+        counted.reads.get()
+    );
+    assert!(matches!(result, Err(GraphSearchError::AcornTraversalLimit)));
+
+    common::fs::atomic_save_bin(
+        &GraphLayers::get_path(dir.path()),
+        &GraphLayerData {
+            m: hnsw_m.m,
+            m0: hnsw_m.m0,
+            ef_construct: ef,
+            entry_points: Cow::Borrowed(&graph.entry_points),
+        },
+    )
+    .unwrap();
+    fs_err::write(
+        GraphLayers::get_links_path(dir.path(), graph.links.format()),
+        graph.links.as_bytes().unwrap(),
+    )
+    .unwrap();
+    let batched = crate::index::hnsw_index::graph_layers_batched::GraphLayersBatched::open(
+        &MmapFs,
+        dir.path(),
+        GraphLinksResidency::Cold,
+    )
+    .unwrap();
+    assert!(matches!(
+        batched.search(
+            1,
+            ef,
+            SearchAlgorithm::Acorn,
+            &mut scorer,
+            &SearchEntry::Seeds(vec![ScoredPointOffset { idx: 0, score: 1.0 }]),
+            4,
+            &DEFAULT_STOPPED,
+        ),
+        Err(GraphSearchError::AcornTraversalLimit)
+    ));
+}
+
+#[rstest]
 #[case::uncompressed(GraphLinksFormat::Plain)]
 #[case::compressed(GraphLinksFormat::Compressed)]
 #[case::compressed_with_vectors(GraphLinksFormat::CompressedWithVectors)]
