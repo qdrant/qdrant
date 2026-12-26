@@ -138,7 +138,6 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &StoredGeoIndexStat {
                 points_values_count: dynamic_index.points_values_count,
                 max_values_per_point: dynamic_index.max_values_per_point,
-                clamped_latitude: true,
             },
         )?;
 
@@ -284,7 +283,6 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             },
             points_values_count: stats.points_values_count,
             max_values_per_point: stats.max_values_per_point,
-            clamped_latitude: stats.clamped_latitude,
             compact_deleted_mask,
             cold: memory.is_cold(),
         }))
@@ -658,7 +656,6 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             points_values_count: _,
             max_values_per_point: _,
             compact_deleted_mask,
-            clamped_latitude: _,
             cold: _,
         } = self;
         let Storage {

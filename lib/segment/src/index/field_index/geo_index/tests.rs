@@ -19,13 +19,13 @@ use serde_json::json;
 use tempfile::{Builder, TempDir};
 
 use super::builders::{GeoIndexGridstoreBuilder, GeoIndexMmapBuilder};
-use super::on_disk_geo_index::{OnDiskGeoIndex, STATS_PATH};
+use super::on_disk_geo_index::OnDiskGeoIndex;
 use super::read_only::ReadOnlyGeoIndex;
 use super::read_ops::GeoIndexRead;
 use super::{GEO_QUERY_MAX_REGION, GeoIndex};
 use crate::fixtures::payload_fixtures::random_geo_payload;
 use crate::index::field_index::geo_hash::{
-    GeoHash, circle_hashes, encode_max_precision, encode_max_precision_unclamped, polygon_hashes,
+    GeoHash, circle_hashes, encode_max_precision, polygon_hashes,
 };
 use crate::index::field_index::tests::flaky_source::{FlakyLocalSource, assert_injected};
 use crate::index::field_index::{
@@ -792,60 +792,6 @@ fn query_points_at_north_pole(#[case] index_type: IndexType) {
     index.remove_point(0).unwrap();
     assert_eq!(filtered_points(&index, &near_pole(89.9)), vec![1]);
     assert_eq!(filtered_points(&index, &near_pole(-89.9)), vec![2]);
-}
-
-/// Indexes built before latitude was clamped store latitude 90 under south pole hashes.
-/// Removing such points must update the entries they are actually stored in.
-#[rstest]
-fn remove_north_pole_point_from_old_index(#[values(false, true)] deleted_before_load: bool) {
-    let _scope = ambient::test_guard();
-    let (mut builder, temp_dir, _db) = create_builder(IndexType::Immutable);
-
-    // Old hashes of latitude 90 are the same as hashes of latitude -90. So to get an old index,
-    // build it with -90, then replace the coordinate and drop the flag from the stats.
-    let south_pole = GeoPoint::new_unchecked(0.0, -90.0);
-    let near_north_pole = GeoPoint::new_unchecked(0.0, 90.0 - 1e-10);
-    assert_eq!(
-        encode_max_precision_unclamped(0.0, 90.0).unwrap(),
-        encode_max_precision(0.0, -90.0).unwrap(),
-    );
-    builder.add_point(0, &[&json!([south_pole])]).unwrap();
-    builder.add_point(1, &[&json!([near_north_pole])]).unwrap();
-    drop(builder.finalize().unwrap());
-
-    let values_path = temp_dir.path().join("point_to_values.bin");
-    let mut values = fs_err::read(&values_path).unwrap();
-    let old_value = (-90.0f64).to_ne_bytes();
-    let positions = (0..=values.len() - old_value.len())
-        .filter(|&i| values[i..].starts_with(&old_value))
-        .collect_vec();
-    assert_eq!(positions.len(), 1);
-    values[positions[0]..][..old_value.len()].copy_from_slice(&90.0f64.to_ne_bytes());
-    fs_err::write(&values_path, values).unwrap();
-
-    let stats_path = temp_dir.path().join(STATS_PATH);
-    let mut stats: serde_json::Value =
-        serde_json::from_slice(&fs_err::read(&stats_path).unwrap()).unwrap();
-    let flag = stats.as_object_mut().unwrap().remove("clamped_latitude");
-    assert_eq!(flag, Some(json!(true)));
-    fs_err::write(&stats_path, serde_json::to_vec(&stats).unwrap()).unwrap();
-
-    let deleted = if deleted_before_load {
-        deleted_with(&[0])
-    } else {
-        empty_deleted()
-    };
-    let mut index = reload_index(IndexType::Immutable, &temp_dir, &deleted);
-    if !deleted_before_load {
-        index.remove_point(0).unwrap();
-    }
-
-    let south_hash = encode_max_precision(0.0, -90.0).unwrap();
-    let north_hash = encode_max_precision(0.0, 90.0).unwrap();
-    assert_eq!(index.points_of_hash(south_hash).unwrap(), 0);
-    assert_eq!(index.values_of_hash(south_hash).unwrap(), 0);
-    assert_eq!(index.points_of_hash(north_hash).unwrap(), 1);
-    assert_eq!(index.values_of_hash(north_hash).unwrap(), 1);
 }
 
 /// Removing a point with duplicate geo values in a multi-value geo field

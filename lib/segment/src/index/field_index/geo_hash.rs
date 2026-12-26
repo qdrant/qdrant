@@ -272,13 +272,6 @@ pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError>
     } else {
         lat
     };
-    encode_max_precision_unclamped(lon, lat)
-}
-
-/// Same as [`encode_max_precision`], but latitude 90 ends up at the south pole.
-///
-/// Only for on-disk indexes built before latitude was clamped, to find the hashes they contain.
-pub fn encode_max_precision_unclamped(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
 }
