@@ -29,6 +29,7 @@ use crate::collection_manager::optimizers::TrackerLog;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::common::memory_reporter::CollectionMemoryReport;
 use crate::hash_ring::HashRingRouter;
+use crate::operations::payload_ops::PayloadOps;
 use crate::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, PointStructRawPersisted,
     PointSyncOperation, PointSyncRawOperation,
@@ -38,6 +39,7 @@ use crate::operations::types::{
     PointRequestInternal, UpdateResult, UpdateStatus,
 };
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
+use crate::operations::vector_ops::VectorOperations;
 use crate::operations::{
     CollectionUpdateOperations, CreateIndex, FieldIndexOperations, OperationToShard,
     OperationWithClockTag, SplitByShard as _,
@@ -727,6 +729,72 @@ impl ForwardProxyShard {
     pub async fn memory_report(&self) -> CollectionResult<CollectionMemoryReport> {
         self.wrapped_shard.memory_report().await
     }
+
+    /// IDs of local points matching `filter`, up to `limit`
+    async fn points_matching_filter(
+        &self,
+        filter: &Filter,
+        limit: usize,
+    ) -> CollectionResult<HashSet<PointIdType>> {
+        let points = self
+            .wrapped_shard
+            .local_scroll_by_id(
+                None,
+                limit,
+                &WithPayloadInterface::Bool(false),
+                &WithVector::Bool(false),
+                Some(filter),
+                &self.wrapped_shard.search_runtime,
+                None, // No timeout
+                DeferredBehavior::WithDeferred,
+            )
+            .unmeasured(reason(
+                "Internal operation, no need to measure hardware here?",
+            ))
+            .await?
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        Ok(points)
+    }
+}
+
+/// Filter selecting the points matching `filter` that `operation` may change, and their limit
+///
+/// Returns `None` if the operation deletes points or doesn't change any point.
+fn affected_points_filter(
+    filter: &Filter,
+    operation: &CollectionUpdateOperations,
+) -> Option<(Filter, usize)> {
+    if operation.is_delete_points() {
+        return None;
+    }
+
+    if let Some(point_ids) = operation.point_ids() {
+        let limit = point_ids.len();
+        return Some((filter.clone().with_point_ids(point_ids), limit));
+    }
+
+    let operation_filter = match operation {
+        CollectionUpdateOperations::PayloadOperation(op) => match op {
+            PayloadOps::SetPayload(op) | PayloadOps::OverwritePayload(op) => op.filter.as_ref(),
+            PayloadOps::DeletePayload(op) => op.filter.as_ref(),
+            PayloadOps::ClearPayloadByFilter(filter) => Some(filter),
+            PayloadOps::ClearPayload { .. } => None,
+        },
+        CollectionUpdateOperations::VectorOperation(VectorOperations::DeleteVectorsByFilter(
+            filter,
+            _,
+        )) => Some(filter),
+        _ => None,
+    }?;
+
+    let filter = filter
+        .clone()
+        .merge_owned(Filter::new_must(Condition::Filter(
+            operation_filter.clone(),
+        )));
+    Some((filter, usize::MAX))
 }
 
 /// Decode the payloads of raw points read for a transfer, unless raw payloads may be transferred
@@ -765,6 +833,20 @@ impl ShardOperation for ForwardProxyShard {
 
         // Shard update is within a write lock scope, because we need a way to block the shard updates
         // during the transfer restart and finalization.
+
+        // Points matching the filter before the update may have been transferred already, so the
+        // ones that stop matching must be deleted on the remote shard
+        let points_matched_filter = match &self.filter {
+            Some(filter) if self.resharding_hash_ring.is_none() => {
+                match affected_points_filter(filter, &operation.operation) {
+                    Some((affected_filter, limit)) => {
+                        self.points_matching_filter(&affected_filter, limit).await?
+                    }
+                    None => HashSet::default(),
+                }
+            }
+            _ => HashSet::default(),
+        };
 
         // We always have to wait for the operation to be written to segments, because after we
         // release the lock, the transfer needs to have access to the latest version of points.
@@ -860,6 +942,39 @@ impl ShardOperation for ForwardProxyShard {
             .update(operation, WaitUntil::Wal, None)
             .await
             .map_err(|err| CollectionError::forward_proxy_error(self.remote_shard.peer_id, err))?;
+
+        // Look for points that stopped matching only after forwarding, so a failed lookup never
+        // keeps the original operation from reaching the remote shard
+        let points_stopped_matching_filter: Vec<_> = match &self.filter {
+            Some(filter) if !points_matched_filter.is_empty() => {
+                let filter = filter.clone().with_point_ids(points_matched_filter.clone());
+                let points_still_matching = self
+                    .points_matching_filter(&filter, points_matched_filter.len())
+                    .await?;
+                points_matched_filter
+                    .into_iter()
+                    .filter(|point_id| !points_still_matching.contains(point_id))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        if !points_stopped_matching_filter.is_empty() {
+            self.remote_shard
+                .update(
+                    OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
+                        PointOperations::DeletePoints {
+                            ids: points_stopped_matching_filter,
+                        },
+                    )),
+                    WaitUntil::Wal,
+                    None,
+                )
+                .await
+                .map_err(|err| {
+                    CollectionError::forward_proxy_error(self.remote_shard.peer_id, err)
+                })?;
+        }
 
         // Merge `result` and `remote_result`:
         //

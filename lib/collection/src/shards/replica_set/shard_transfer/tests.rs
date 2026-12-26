@@ -12,7 +12,9 @@ use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use rstest::rstest;
-use segment::types::Distance;
+use segment::json_path::JsonPath;
+use segment::payload_json;
+use segment::types::{Condition, Distance, FieldCondition, Filter};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
@@ -230,6 +232,21 @@ struct RecordingRemote {
     write_on_wait: Option<(Arc<ShardReplicaSet>, usize)>,
     /// For every waited request, whether the writes went through or were blocked
     writes_done: Arc<Mutex<Vec<bool>>>,
+    /// Point IDs of every delete request it receives
+    deletes: Arc<Mutex<Vec<Vec<grpc::PointId>>>>,
+}
+
+fn completed_response() -> Response<grpc::PointsOperationResponseInternal> {
+    Response::new(grpc::PointsOperationResponseInternal {
+        result: Some(grpc::UpdateResultInternal {
+            operation_id: Some(0),
+            status: grpc::UpdateStatus::Completed as i32,
+            clock_tag: None,
+        }),
+        time: 0.0,
+        hardware_usage: None,
+        inference_usage: None,
+    })
 }
 
 #[tonic::async_trait]
@@ -284,7 +301,7 @@ impl PointsInternal for RecordingRemote {
         &self,
         _request: Request<grpc::UpsertPointsInternal>,
     ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        Ok(completed_response())
     }
     async fn sync(
         &self,
@@ -294,9 +311,19 @@ impl PointsInternal for RecordingRemote {
     }
     async fn delete(
         &self,
-        _request: Request<grpc::DeletePointsInternal>,
+        request: Request<grpc::DeletePointsInternal>,
     ) -> Result<Response<grpc::PointsOperationResponseInternal>, Status> {
-        Err(Status::unimplemented("not used by this test"))
+        let selector = request
+            .into_inner()
+            .delete_points
+            .and_then(|delete| delete.points)
+            .and_then(|points| points.points_selector_one_of);
+        let ids = match selector {
+            Some(grpc::points_selector::PointsSelectorOneOf::Points(list)) => list.ids,
+            other => panic!("unexpected delete: {other:?}"),
+        };
+        self.deletes.lock().push(ids);
+        Ok(completed_response())
     }
     async fn update_vectors(
         &self,
@@ -486,6 +513,68 @@ async fn test_queue_proxy_sends_large_tail_unlocked() {
     assert_eq!(*remote.writes_done.lock(), expected_writes);
 
     replica_set.revert_queue_proxy_local().await;
+}
+
+/// During filtered point replication, a point updated so it no longer matches the filter must be
+/// deleted on the remote, which may already hold its old matching copy. Points that never matched
+/// must not be deleted.
+#[tokio::test]
+async fn test_forward_proxy_deletes_points_no_longer_matching_filter() {
+    let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+    let replica_set = new_shard_replica_set(&collection_dir).await;
+
+    upsert_point_with_payload(&replica_set, 1, true).await;
+
+    let remote = RecordingRemote::default();
+    let (remote_shard, _server) = serve_recording_remote(&remote).await;
+    let remote_shard = RemoteShard::new(
+        TEST_SHARD_ID + 1,
+        TEST_COLLECTION_ID.to_string(),
+        TEST_REMOTE_PEER_ID,
+        remote_shard.channel_service.clone(),
+    );
+
+    let filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("matches"),
+        true.into(),
+    )));
+    replica_set
+        .proxify_local(remote_shard, None, Some(filter))
+        .await
+        .unwrap();
+
+    // Point 2 never matched the filter, so it was never transferred and must not be deleted
+    upsert_point_with_payload(&replica_set, 2, false).await;
+
+    // Point 1 may have been transferred already, then stops matching the filter
+    upsert_point_with_payload(&replica_set, 1, false).await;
+
+    assert_eq!(
+        *remote.deletes.lock(),
+        vec![vec![grpc::PointId::from(PointIdType::NumId(1))]],
+    );
+
+    replica_set.un_proxify_local().await.unwrap();
+    replica_set.stop_gracefully().await;
+}
+
+async fn upsert_point_with_payload(replica_set: &ShardReplicaSet, id: u64, matches: bool) {
+    let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
+        PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![
+            PointStructPersisted {
+                id: id.into(),
+                vector: VectorStructPersisted::Single(vec![0.1, 0.2, 0.3, 0.4]),
+                payload: Some(payload_json! { "matches": matches }),
+            },
+        ])),
+    ));
+
+    replica_set
+        .update_local(operation, WaitUntil::Visible, None, false)
+        .measured(AmbientContext::new())
+        .await
+        .expect("failed to upsert point")
+        .expect("local shard must be present");
 }
 
 /// Serve `remote` on a local port, and return a remote shard that sends to it
