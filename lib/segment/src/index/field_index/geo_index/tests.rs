@@ -794,6 +794,26 @@ fn query_points_at_north_pole(#[case] index_type: IndexType) {
     assert_eq!(filtered_points(&index, &near_pole(-89.9)), vec![2]);
 }
 
+/// Removing a multi-value point at latitude 90 from an immutable index built before latitude was
+/// clamped can leave fewer values than points for a hash. Estimation must not panic on that.
+#[test]
+fn match_cardinality_with_fewer_values_than_points() {
+    let _scope = ambient::test_guard();
+    let (mut builder, _temp_dir, _db) = create_builder(IndexType::Immutable);
+    builder.add_point(0, &[&json!([BERLIN])]).unwrap();
+    builder.add_point(1, &[&json!([POTSDAM])]).unwrap();
+    let mut index = builder.finalize().unwrap();
+
+    let GeoIndex::Immutable(immutable_index) = &mut index else {
+        panic!("expected an immutable index");
+    };
+    for counts in &mut immutable_index.counts_per_hash {
+        counts.values -= 1;
+    }
+
+    assert_radius_cardinality(&index, BERLIN, 50_000.0, 2);
+}
+
 /// Removing a point with duplicate geo values in a multi-value geo field
 /// must not produce spurious "no points for hash X was found" warnings.
 #[rstest]
