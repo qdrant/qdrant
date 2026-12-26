@@ -65,6 +65,9 @@ fn supported_kernels<S: BytesSimilarity>() -> Vec<(&'static str, PassKernel<Vect
         if std::arch::is_aarch64_feature_detected!("neon") {
             kernels.push(("neon", neon::similarity_bytes_blocked_neon::<S>));
         }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            kernels.push(("neon_udot", neon::similarity_bytes_blocked_neon_udot::<S>));
+        }
     }
     kernels
 }
