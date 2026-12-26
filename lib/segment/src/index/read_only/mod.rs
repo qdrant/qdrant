@@ -105,7 +105,8 @@ impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
             Indexes::Hnsw(hnsw_config) => {
                 // A ladder index is built where the config asks for HNSW, see `open`
                 if ReadOnlyLadderIndex::<S>::exists(fs, path)? {
-                    ReadOnlyLadderIndex::<S>::preopen(fs, path)
+                    ReadOnlyLadderIndex::<S>::preopen(fs, path);
+                    Ok(())
                 } else {
                     ReadOnlyHNSWIndex::<S>::preopen(fs, path, hnsw_config, populate_override)
                 }

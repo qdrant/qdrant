@@ -89,7 +89,7 @@ pub fn divide(
     by: &Divided<'_>,
     seed: u64,
     stopped: &AtomicBool,
-) -> OperationResult<(Cells, Vec<u8>)> {
+) -> OperationResult<Cells> {
     let dim = points.dim();
     let dirs = cell_dirs(by.coded);
     let queries = Queries::sample(points, records, by, seed);
@@ -155,8 +155,8 @@ pub fn divide(
     for group in groups {
         centers.extend_from_slice(&group.centers);
     }
-    let CellCodes { scales, data } = CellCodes::build(&centers, &counts, dirs, by.tree);
-    Ok((Cells::new(&cells, counts, scales, spread), data))
+    let codes = CellCodes::build(&centers, &counts, dirs, by.tree);
+    Ok(Cells::new(&cells, counts, codes, spread))
 }
 
 impl Queries {

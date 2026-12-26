@@ -44,11 +44,8 @@ impl<S: UniversalReadExt> ReadOnlyLadderIndex<S> {
     }
 
     /// Schedule background prefetch of the files [`Self::open`] will read.
-    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) -> OperationResult<()>
-    where
-        S: 'static,
-    {
-        LadderData::<S>::preopen(fs, path)
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) {
+        LadderData::<S>::preopen(fs, path);
     }
 
     /// Read-only mirror of `LadderIndex::open`: reads the coder and the leaf table through `fs`
@@ -76,7 +73,7 @@ impl<S: UniversalReadExt> ReadOnlyLadderIndex<S> {
     }
 }
 
-impl<S: UniversalReadExt + 'static> VectorIndexRead for ReadOnlyLadderIndex<S> {
+impl<S: UniversalReadExt> VectorIndexRead for ReadOnlyLadderIndex<S> {
     fn search(
         &self,
         vectors: &[&QueryVector],

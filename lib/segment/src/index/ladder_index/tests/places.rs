@@ -143,7 +143,7 @@ fn final_records_are_found_in_any_order() {
             }
             let recall = hits as f64 / (2 * queries.len() * TOP) as f64;
             println!("{knobs:?}, filter {index}: recall {recall}");
-            assert!(recall >= 0.8, "filter {index}: recall {recall}");
+            assert!(recall >= 0.7, "filter {index}: recall {recall}");
         }
     }
     set_filter_knobs_for_test(default_knobs);

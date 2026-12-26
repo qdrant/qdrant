@@ -9,9 +9,9 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UniversalRead};
 
-use super::cells::{Budget, Listed};
+use super::cells::{Budget, Cells, Listed};
 use super::config::PointMap;
-use super::data::{LadderData, RecordsOfPoints};
+use super::data::LadderData;
 use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
 use super::matching::{Ask, pick_finals};
 use super::pca::dot;
@@ -30,7 +30,7 @@ const MOST_CODES_PER_POINT: usize = 4;
 const POOL_PER_WANTED: usize = 4;
 
 /// How a search among listed points goes.
-pub(super) enum PointsPlan {
+pub(super) enum PointsPlan<'a> {
     /// The points are few, or a few runs of them, and their final records are at their offsets: these
     /// are read, whatever their leaves.
     Finals(Vec<PointOffsetType>),
@@ -39,7 +39,7 @@ pub(super) enum PointsPlan {
     Codes(ListedCodes),
     /// The points are scattered, and their records are known. Every query reads the records of the
     /// points that are likely near it.
-    Records(ListedRecords),
+    Records(ListedRecords<'a>),
     /// As the one before, in an index that does not know the records. Every query probes the
     /// leaves that hold the points, or reads the stage codes of the points of the best leaves by
     /// offset.
@@ -53,26 +53,13 @@ pub(super) struct ListedCodes {
     codes: OnceCell<Rc<Vec<u8>>>,
 }
 
-/// What is known of the records of the points of a filter.
-pub(super) enum KnownRecords {
-    All(Listed),
-    /// Every query finds those near it in the points of the leaves.
-    ByLeaf {
-        /// How many points there are.
-        count: usize,
-        /// All of the records, once a query needed them.
-        all: OnceCell<Listed>,
-    },
-}
-
 /// The points of a filter, and where their records are.
-pub(super) struct ListedRecords {
-    pub(super) records: KnownRecords,
+pub(super) struct ListedRecords<'a> {
+    pub(super) cells: &'a Cells,
+    pub(super) listed: Listed,
     /// The points by offset.
-    pub(super) bits: BitVec,
-    /// Leaves with points of the filter that a query looks at first.
-    pub(super) first_leaves: usize,
-    /// Points of the filter whose chances are estimated at most.
+    bits: BitVec,
+    /// Points of the filter whose chances are estimated.
     pub(super) pool: usize,
     pub(super) budget: Budget,
 }
@@ -129,14 +116,10 @@ impl<S: UniversalRead> LadderData<S> {
         knobs: &LadderSearchKnobs,
         filter_knobs: &LadderFilterKnobs,
         limits: &Limits,
-    ) -> OperationResult<PointsPlan> {
+    ) -> OperationResult<PointsPlan<'_>> {
         // What picks the records to read, in an index that knows those of the points
         let cells = match self.config.point_map {
-            PointMap::Records => self
-                .cells
-                .as_ref()
-                .filter(|_| knobs.cell_pool > 0)
-                .map(|table| &table.cells),
+            PointMap::Records => self.cells.as_ref().filter(|_| knobs.cell_pool > 0),
             PointMap::Leaves => None,
         };
         let candidates = (top as f64 / passing).ceil() as usize;
@@ -186,27 +169,19 @@ impl<S: UniversalRead> LadderData<S> {
             codes <= limits.by_codes.min(points.len() * MOST_CODES_PER_POINT)
                 && price <= probe * limits.leaf_price / 2
         };
-        // The records take a look at a map of all points, or at the points of the leaves: not for a few
-        // runs of them, whose stage codes take as few requests
+        // The records are looked up in a map of all points: not for a few runs of them, whose stage
+        // codes take as few requests
         if let Some(cells) = cells
             && !few_runs(limits.base_probe)
             && !are_near()
             && let Some(records) = self.records_of_points(&points)?
         {
             return Ok(PointsPlan::Records(ListedRecords {
-                records: match records {
-                    RecordsOfPoints::Known(records) => {
-                        KnownRecords::All(Listed::new(records, cells))
-                    }
-                    RecordsOfPoints::ByLeaf => KnownRecords::ByLeaf {
-                        count: points.len(),
-                        all: OnceCell::new(),
-                    },
-                },
+                cells,
+                listed: Listed::new(records, cells),
                 bits: bits_of(&points),
-                // As a search without a filter
-                first_leaves: limits.base_probe.saturating_mul(knobs.cell_pool),
-                // As many as the first look of such a search is at
+                // Of the points of the filter as many as the first look of a search without one is
+                // at
                 pool: limits
                     .base_probe
                     .saturating_mul(limits.leaf_points_mean)
@@ -248,7 +223,7 @@ impl<S: UniversalRead> LadderData<S> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn listed_candidates(
         &self,
-        plan: &PointsPlan,
+        plan: &PointsPlan<'_>,
         query: &[f32],
         top: usize,
         knobs: &LadderSearchKnobs,

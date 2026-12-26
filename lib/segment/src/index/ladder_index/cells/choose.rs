@@ -1,18 +1,14 @@
-use common::universal_io::UniversalRead;
-
 use super::super::tree::Tree;
 use super::chances::{Floor, Groups, Scorer};
-use super::column::read_planned;
-use super::open::CellTable;
 use super::passing::Passing;
 use super::stop::{Budget, Reads, stop};
-use crate::common::operation_error::OperationResult;
+use super::table::Cells;
 
 /// Of the records a query is ready to miss, the share the last leaves scored may hold.
 const LAST_LEAVES_SHARE: f64 = 0.1;
 
 /// The leaves scored hold at least this many times the records wanted.
-pub(super) const HELD_PER_WANTED: f64 = 2.0;
+const HELD_PER_WANTED: f64 = 2.0;
 
 /// The part of the records it is otherwise ready to miss that a query misses when none of those
 /// around it pass its filter.
@@ -35,7 +31,7 @@ pub struct CellQuery<'a> {
 }
 
 /// What a query reads.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Chosen {
     /// Records `(first, end)`, ascending. Empty when the scores say nothing (a query of zeros, for
     /// one).
@@ -53,7 +49,7 @@ struct Scored {
     first: usize,
 }
 
-impl<S: UniversalRead> CellTable<S> {
+impl Cells {
     /// The records to read, `(first, end)` ascending: at most one range of cells of every leaf, and
     /// what lies between two close ones. The cells of the `first_leaves` best leaves are scored, and
     /// of twice as many until the last ones hardly hold any of the wanted records.
@@ -66,27 +62,14 @@ impl<S: UniversalRead> CellTable<S> {
     /// With `passing`, only the records that pass count as wanted ones and are among those
     /// `budget` wants. They are paid for with the others of their cells. The fewer of the records
     /// around the query pass, next to all others, the more of the wanted ones it covers.
-    ///
-    /// Codes and points of the leaves that are not in RAM are read, in a round for the first leaves and
-    /// one for every time as many more are scored.
     pub fn choose(
         &self,
         query: &CellQuery<'_>,
         first_leaves: usize,
         mut budget: Budget,
-        passing: Option<&Passing<'_, S>>,
-    ) -> OperationResult<Chosen> {
-        let Self {
-            cells: table,
-            codes,
-        } = self;
-        codes.will_be_needed();
-        let mut codes = codes.for_search();
-        let mut points = passing.map(|passing| {
-            passing.points.will_be_needed();
-            (passing, passing.points.words.for_search())
-        });
-        let leaves = table.leaves();
+        passing: Option<&Passing<'_>>,
+    ) -> Chosen {
+        let leaves = self.leaves();
         let mut ranked: Vec<u32> = (0..leaves as u32).collect();
         let best_first = |a: &u32, b: &u32| {
             query.leaf_scores[*b as usize]
@@ -94,15 +77,13 @@ impl<S: UniversalRead> CellTable<S> {
                 .then(a.cmp(b))
         };
         // The chances of the cells of as many of the best leaves as matter
-        let scorer = Scorer::new(table, query);
+        let scorer = Scorer::new(self, query);
         let mut groups = Groups::default();
         let mut scored: Vec<Scored> = Vec::new();
         let mut next = first_leaves.clamp(1, leaves);
         // All records of every scored cell; `groups` counts those that pass
         let mut sizes: Vec<f32> = Vec::new();
         let everywhere = passing.map_or(1.0, |passing| passing.everywhere);
-        // The first of `ranked` are the best leaves: those the codes are at hand of
-        let mut at_hand = 0;
         // Leaves looked at, and the records of those that have no chance
         let mut looked = 0;
         let mut far = 0f64;
@@ -110,34 +91,9 @@ impl<S: UniversalRead> CellTable<S> {
         let mut care = 1.0;
         let mut floor = Floor::default();
         let mut scores = Vec::new();
-        // How many own records are before each cell of a leaf
-        let mut own_before = Vec::new();
         let chances = loop {
             let before = groups.len();
-            if at_hand < next {
-                let of_points = points.as_ref().map(|(_, words)| words);
-                let ahead = codes
-                    .leaves_to_read(next, leaves)
-                    .or_else(|| of_points?.leaves_to_read(next, leaves));
-                let more = ahead.unwrap_or(leaves) - at_hand;
-                let rest = &mut ranked[at_hand..];
-                if more < rest.len() {
-                    rest.select_nth_unstable_by(more - 1, best_first);
-                }
-                let more = &mut rest[..more];
-                more.sort_unstable();
-                let of_cells = more.iter().map(|&leaf| table.cells_of(leaf as usize));
-                let points = match &mut points {
-                    Some((passing, words)) => {
-                        let of_leaves = more.iter().map(|&l| passing.points.words_of(l as usize));
-                        words.plan(of_leaves)?
-                    }
-                    None => None,
-                };
-                read_planned([codes.plan(of_cells)?, points])?;
-                at_hand += more.len();
-            }
-            let rest = &mut ranked[looked..at_hand];
+            let rest = &mut ranked[looked..];
             let more = next - looked;
             looked = next;
             if more < rest.len() {
@@ -147,31 +103,17 @@ impl<S: UniversalRead> CellTable<S> {
             rest[..more].sort_unstable();
             for &leaf in &rest[..more] {
                 let leaf = leaf as usize;
-                let cells = table.cells_of(leaf);
+                let cells = self.first_cell[leaf] as usize..self.first_cell[leaf + 1] as usize;
                 let from = groups.len();
                 let first = cells.start;
                 let mut may = false;
-                let first_record = table.first_record[first];
-                let in_leaf = |cell: usize| (table.first_record[cell] - first_record) as usize;
-                let own = match &points {
-                    Some((passing, words)) => {
-                        let records = table.records_of(leaf) as usize;
-                        let own = passing.points.of(words, leaf, records)?;
-                        own.count_before((first..=cells.end).map(in_leaf), &mut own_before);
-                        Some((&passing.passes, own))
-                    }
-                    None => None,
-                };
-                scorer.scores(leaf, codes.of(cells.clone())?, &mut scores);
+                scorer.scores(leaf, cells.clone(), &mut scores);
                 for (cell, &score) in cells.zip(&scores) {
-                    let records = (in_leaf(cell + 1) - in_leaf(cell)) as f32;
+                    let records = (self.first_record[cell + 1] - self.first_record[cell]) as f32;
                     // What passes of a cell without a chance does not matter
                     let mut share = everywhere;
                     may |= scorer.push_within(score, cell, &floor, &mut groups, || {
-                        share = own.map_or(1.0, |(passes, own)| {
-                            let at = cell - first;
-                            passes.share(own.of(own_before[at]..own_before[at + 1]))
-                        });
+                        share = passing.map_or(1.0, |passing| passing.share(cell));
                         records * share
                     });
                     sizes.push(records);
@@ -192,7 +134,7 @@ impl<S: UniversalRead> CellTable<S> {
                 });
             }
             let Some(chances) = groups.chances(budget.wanted, &mut floor) else {
-                return Ok(Chosen::default());
+                return Chosen::default();
             };
             if before == 0
                 && let Some(passing) = passing
@@ -235,8 +177,8 @@ impl<S: UniversalRead> CellTable<S> {
                     continue;
                 }
                 let range = (
-                    table.first_record[leaf.first + from],
-                    table.first_record[leaf.first + to],
+                    self.first_record[leaf.first + from],
+                    self.first_record[leaf.first + to],
                 );
                 let records = f64::from(range.1 - range.0);
                 reads.cost += records + budget.request;
@@ -251,10 +193,10 @@ impl<S: UniversalRead> CellTable<S> {
             .found
             .ranges;
         found.sort_unstable();
-        Ok(Chosen {
+        Chosen {
             ranges: join_near(&found, budget.request),
             care,
-        })
+        }
     }
 }
 
