@@ -19,6 +19,7 @@ use api::grpc::qdrant::{
     ScrollPointsInternal, SearchBatchResponse, ShardSnapshotLocation,
     UpdateShardCutoffPointRequest, WaitForShardStateRequest,
 };
+use api::grpc::tracked_channel::TrackedChannel;
 use api::grpc::transport_channel_pool::{MAX_GRPC_CHANNEL_TIMEOUT, PoolInterceptor};
 use api::grpc::update_operation::Update;
 use api::grpc::{UpdateBatchInternal, UpdateOperation, WithPayloadSelector};
@@ -44,7 +45,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 use tonic::client::Grpc;
 use tonic::codegen::InterceptedService;
-use tonic::transport::{Channel, Uri};
+use tonic::transport::Uri;
 use url::Url;
 
 use super::conversions::{
@@ -145,7 +146,7 @@ impl RemoteShard {
 
     async fn with_points_client<T, O: Future<Output = Result<T, Status>>>(
         &self,
-        f: impl Fn(PointsInternalClient<InterceptedService<Channel, PoolInterceptor>>) -> O,
+        f: impl Fn(PointsInternalClient<InterceptedService<TrackedChannel, PoolInterceptor>>) -> O,
     ) -> CollectionResult<T> {
         let current_address = self.current_address()?;
         self.channel_service
@@ -163,7 +164,7 @@ impl RemoteShard {
     /// for calls they cannot express. See [`update_batch_pre_encoded`].
     async fn with_grpc<T, O: Future<Output = Result<T, Status>>>(
         &self,
-        f: impl Fn(Grpc<InterceptedService<Channel, PoolInterceptor>>) -> O,
+        f: impl Fn(Grpc<InterceptedService<TrackedChannel, PoolInterceptor>>) -> O,
     ) -> CollectionResult<T> {
         let current_address = self.current_address()?;
         self.channel_service
@@ -178,7 +179,7 @@ impl RemoteShard {
 
     async fn with_collections_client<T, O: Future<Output = Result<T, Status>>>(
         &self,
-        f: impl Fn(CollectionsInternalClient<InterceptedService<Channel, PoolInterceptor>>) -> O,
+        f: impl Fn(CollectionsInternalClient<InterceptedService<TrackedChannel, PoolInterceptor>>) -> O,
     ) -> CollectionResult<T> {
         let current_address = self.current_address()?;
         self.channel_service
@@ -194,7 +195,7 @@ impl RemoteShard {
 
     async fn with_shard_snapshots_client_timeout<T, O: Future<Output = Result<T, Status>>>(
         &self,
-        f: impl Fn(ShardSnapshotsClient<InterceptedService<Channel, PoolInterceptor>>) -> O,
+        f: impl Fn(ShardSnapshotsClient<InterceptedService<TrackedChannel, PoolInterceptor>>) -> O,
         timeout: Option<Duration>,
         retries: usize,
     ) -> CollectionResult<T> {
@@ -217,7 +218,7 @@ impl RemoteShard {
 
     async fn with_qdrant_client<T, Fut: Future<Output = Result<T, Status>>>(
         &self,
-        f: impl Fn(QdrantClient<InterceptedService<Channel, PoolInterceptor>>) -> Fut,
+        f: impl Fn(QdrantClient<InterceptedService<TrackedChannel, PoolInterceptor>>) -> Fut,
     ) -> CollectionResult<T> {
         let current_address = self.current_address()?;
         self.channel_service
