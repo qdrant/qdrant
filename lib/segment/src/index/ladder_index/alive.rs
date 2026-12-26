@@ -46,8 +46,8 @@ impl Alive {
     }
 
     /// How many of `ids` there are.
-    pub fn count(&self, ids: &[PointOffsetType]) -> usize {
-        ids.iter().map(|&id| usize::from(self.has(id))).sum()
+    pub fn count(&self, ids: impl Iterator<Item = PointOffsetType>) -> usize {
+        ids.map(|id| usize::from(self.has(id))).sum()
     }
 }
 
@@ -103,7 +103,7 @@ mod tests {
                 assert_eq!(alive.has(id), expected(id), "{id}, flags {from} + {len}");
             }
             assert_eq!(
-                alive.count(&ids),
+                alive.count(ids.iter().copied()),
                 ids.iter().filter(|&&id| expected(id)).count()
             );
         }

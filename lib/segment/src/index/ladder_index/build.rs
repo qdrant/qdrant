@@ -10,13 +10,13 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use rayon::prelude::*;
 
-use super::cells::{Divided, divide};
+use super::cells::{Divided, LeafPointsWriter, divide};
 use super::codes::Coder;
 use super::config::{
     FINAL_TAIL_BYTES, LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE,
-    LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES,
-    PointMap, RECORD_ID_BYTES, RECORD_STAGES,
+    LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAF_POINTS_FILE,
+    LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE,
+    LadderConfig, PLACE_BYTES, PointMap, PointsByLeaf, RECORD_ID_BYTES, RECORD_STAGES,
 };
 use super::encode::Encoder;
 use super::env::{FinalNesting, cell_records, final_bits, final_nested};
@@ -171,15 +171,6 @@ where
         write_f32s(writer, &pca.mean)?;
         write_f32s(writer, &pca.dirs)
     })?;
-    atomic_save(&path.join(LADDER_LEAVES_FILE), |writer| -> io::Result<()> {
-        let mut offset = 0u32;
-        writer.write_all(&offset.to_le_bytes())?;
-        for leaf in &records {
-            offset += leaf.len() as u32;
-            writer.write_all(&offset.to_le_bytes())?;
-        }
-        Ok(())
-    })?;
     atomic_save(&path.join(LADDER_ROUTER_FILE), |writer| {
         writer.write_all(&router.to_hot_bytes())
     })?;
@@ -203,7 +194,45 @@ where
             record += 1;
         }
     }
+    // The same by leaf, where there are cells to look at the points of
+    let points_by_leaf =
+        match &cells {
+            Some(_) => {
+                let mut writer = LeafPointsWriter::with_capacity(leaf_count, count, record_count);
+                for (leaf, points) in (0u32..).zip(&records) {
+                    writer.push_leaf(points.iter().map(|&point| {
+                        (own_leaf[point as usize] == leaf).then(|| ids[point as usize])
+                    }));
+                }
+                Some(writer)
+            }
+            None => None,
+        };
     drop(own_leaf);
+    atomic_save(&path.join(LADDER_LEAVES_FILE), |writer| -> io::Result<()> {
+        let mut offset = 0u32;
+        writer.write_all(&offset.to_le_bytes())?;
+        for leaf in &records {
+            offset += leaf.len() as u32;
+            writer.write_all(&offset.to_le_bytes())?;
+        }
+        for word in points_by_leaf.iter().flat_map(|points| &points.first_word) {
+            writer.write_all(&word.to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    let points_by_leaf = match points_by_leaf {
+        Some(LeafPointsWriter {
+            first_word: _,
+            words,
+        }) => {
+            atomic_save(&path.join(LADDER_LEAF_POINTS_FILE), |writer| {
+                writer.write_all(&words)
+            })?;
+            PointsByLeaf::File
+        }
+        None => PointsByLeaf::PointMap,
+    };
     let point_map = PointMap::Records;
     atomic_save(&path.join(point_map.file()), |writer| -> io::Result<()> {
         for record in &record_of_slot {
@@ -316,6 +345,7 @@ where
         final_slots,
         cell_count: cells.as_ref().map_or(0, |(cells, _)| cells.count()),
         point_map,
+        points_by_leaf,
         final_order,
     };
     config.save(&LadderConfig::get_config_path(path))?;

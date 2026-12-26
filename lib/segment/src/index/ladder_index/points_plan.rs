@@ -11,7 +11,7 @@ use common::universal_io::{ReadRange, UniversalRead};
 
 use super::cells::{Budget, Listed};
 use super::config::PointMap;
-use super::data::LadderData;
+use super::data::{LadderData, RecordsOfPoints};
 use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
 use super::matching::{Ask, pick_finals};
 use super::pca::dot;
@@ -53,11 +53,23 @@ pub(super) struct ListedCodes {
     codes: OnceCell<Rc<Vec<u8>>>,
 }
 
+/// What is known of the records of the points of a filter.
+pub(super) enum KnownRecords {
+    All(Listed),
+    /// Every query finds those near it in the points of the leaves.
+    ByLeaf {
+        /// How many points there are.
+        count: usize,
+        /// All of the records, once a query needed them.
+        all: OnceCell<Listed>,
+    },
+}
+
 /// The points of a filter, and where their records are.
 pub(super) struct ListedRecords {
-    pub(super) listed: Listed,
+    pub(super) records: KnownRecords,
     /// The points by offset.
-    bits: BitVec,
+    pub(super) bits: BitVec,
     /// Leaves with points of the filter that a query looks at first.
     pub(super) first_leaves: usize,
     /// Points of the filter whose chances are estimated at most.
@@ -174,15 +186,23 @@ impl<S: UniversalRead> LadderData<S> {
             codes <= limits.by_codes.min(points.len() * MOST_CODES_PER_POINT)
                 && price <= probe * limits.leaf_price / 2
         };
-        // The records are looked up in a map of all points: not for a few runs of them, whose stage
-        // codes take as few requests
+        // The records take a look at a map of all points, or at the points of the leaves: not for a few
+        // runs of them, whose stage codes take as few requests
         if let Some(cells) = cells
             && !few_runs(limits.base_probe)
             && !are_near()
             && let Some(records) = self.records_of_points(&points)?
         {
             return Ok(PointsPlan::Records(ListedRecords {
-                listed: Listed::new(records, cells),
+                records: match records {
+                    RecordsOfPoints::Known(records) => {
+                        KnownRecords::All(Listed::new(records, cells))
+                    }
+                    RecordsOfPoints::ByLeaf => KnownRecords::ByLeaf {
+                        count: points.len(),
+                        all: OnceCell::new(),
+                    },
+                },
                 bits: bits_of(&points),
                 // As a search without a filter
                 first_leaves: limits.base_probe.saturating_mul(knobs.cell_pool),

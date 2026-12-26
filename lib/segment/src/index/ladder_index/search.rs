@@ -10,7 +10,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
-use super::cells::{Budget, CellQuery, Chosen, Passes, Passing};
+use super::cells::{Budget, CellQuery, Chosen, Listed, ListedPoints, Passes, Passing};
 use super::config::{PLACE_BYTES, RECORD_ID_BYTES};
 use super::coverage::coverage_for;
 use super::data::LadderData;
@@ -22,7 +22,7 @@ use super::matching::{
     Answers, Ask, Looks, expected_to_ask, first_matching, look_until_enough, pick_finals,
 };
 use super::pca::dot;
-use super::points_plan::{Limits, ListedRecords, PointsPlan, offsets, spans};
+use super::points_plan::{KnownRecords, Limits, ListedRecords, PointsPlan, offsets, spans};
 use super::split::{DeletedPoints, Known, Split, SplitFilter, has_conditions, split_filter};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::operation_time_statistics::{
@@ -262,7 +262,7 @@ impl<S: UniversalRead> LadderData<S> {
             } => {
                 // Where the filter can be checked in RAM, how much of each cell passes is known
                 let points = match &filter {
-                    LeafFilter::Known(_) if first_leaves > 0 => self.cell_points()?,
+                    LeafFilter::Known(_) if first_leaves > 0 => self.leaf_points()?,
                     LeafFilter::Known(_) | LeafFilter::Everything | LeafFilter::Points(_) => None,
                 };
                 let passing_points = points.map(|points| Passing {
@@ -390,7 +390,7 @@ impl<S: UniversalRead> LadderData<S> {
         dots: &[f32],
         first_leaves: usize,
         budget: Budget,
-        passing: Option<&Passing<'_>>,
+        passing: Option<&Passing<'_, S>>,
     ) -> OperationResult<Chosen> {
         let Some(cells) = &self.cells else {
             return Ok(Chosen::default());
@@ -424,6 +424,30 @@ impl<S: UniversalRead> LadderData<S> {
         let Some(cells) = &self.cells else {
             return Ok(Chosen::default());
         };
+        let learn_all;
+        let points = match &listed.records {
+            KnownRecords::All(records) => ListedPoints::Records(records),
+            KnownRecords::ByLeaf { count, all } => match all.get() {
+                Some(records) => ListedPoints::Records(records),
+                None => {
+                    learn_all = || {
+                        let points = listed.bits.iter_ones().map(|id| id as PointOffsetType);
+                        let records = self.all_records_of(points)?;
+                        Ok(all.get_or_init(|| Listed::new(records, &cells.cells)))
+                    };
+                    ListedPoints::InLeaves {
+                        of_leaves: self.leaf_points()?.ok_or_else(|| {
+                            OperationError::service_error(
+                                "a ladder index without the points of its leaves",
+                            )
+                        })?,
+                        points: &listed.bits,
+                        count: *count,
+                        all: &learn_all,
+                    }
+                }
+            },
+        };
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
         cells.choose_listed(
             &CellQuery {
@@ -432,7 +456,7 @@ impl<S: UniversalRead> LadderData<S> {
                 leaf_scores: &leaf_scores,
                 tree: self.coder.tree(),
             },
-            &listed.listed,
+            &points,
             listed.first_leaves,
             listed.pool,
             Budget {

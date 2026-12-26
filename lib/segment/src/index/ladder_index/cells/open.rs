@@ -7,8 +7,9 @@ use common::universal_io::{
     UniversalReadFs, read_whole_via,
 };
 
-use super::super::env::{CellTableKnobs, RestOfCodes, cell_table_knobs};
-use super::source::CodeSource;
+use super::super::env::{CellTableKnobs, cell_table_knobs};
+use super::codes::code_bytes;
+use super::column::Column;
 use super::table::{Cells, Shape};
 use crate::common::operation_error::{OperationError, OperationResult};
 
@@ -23,7 +24,7 @@ const TAIL_BYTES: u64 = 4096;
 #[derive(Debug)]
 pub struct CellTable<S> {
     pub cells: Cells,
-    pub(super) codes: CodeSource<S>,
+    pub(super) codes: Column<S>,
 }
 
 /// When the codes of a table are read.
@@ -62,9 +63,10 @@ fn parts_open_options() -> OpenOptions {
 
 impl<S: UniversalRead> CellTable<S> {
     pub fn in_ram(cells: Cells, codes: Vec<u8>) -> Self {
+        let code_bytes = code_bytes(cells.scales.len());
         Self {
             cells,
-            codes: CodeSource::InRam(codes),
+            codes: Column::in_ram(codes, code_bytes),
         }
     }
 
@@ -139,21 +141,18 @@ impl<S: UniversalRead> CellTable<S> {
                 let cells = Cells::from_parts(&head, &wide, shape);
                 Ok(cells.map(|cells| Self {
                     cells,
-                    codes: CodeSource::stored(file, place, shape.dirs, knobs),
+                    codes: Column::stored(file, place, code_bytes(shape.dirs), knobs),
                 }))
             }
         }
     }
 
-    /// After a search: the codes it did not need are read in the background, for the next ones.
+    /// See [`Column::read_rest`].
     pub fn read_rest(&self)
     where
         S: 'static,
     {
-        match cell_table_knobs().rest {
-            RestOfCodes::InBackground => self.codes.read_rest(),
-            RestOfCodes::Never => {}
-        }
+        self.codes.read_rest();
     }
 
     /// Heap bytes.

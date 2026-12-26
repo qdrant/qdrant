@@ -12,7 +12,7 @@ const WIDE: u8 = u8::MAX;
 const VARIANCE_STEPS: f32 = 255.0;
 
 /// The cells of all leaves, as a search keeps them in RAM. Their codes are apart, see
-/// [`CodeSource`](super::source::CodeSource).
+/// [`CellTable`](super::CellTable).
 ///
 /// The file, little-endian: the header, the scale of every direction, the logarithms of the
 /// smallest and the largest variance, the factors of the groups (all `f32`), the cells of every

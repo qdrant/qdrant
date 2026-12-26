@@ -1,11 +1,14 @@
 use std::ops::Range;
 
+use common::bitvec::{BitSlice, BitSliceExt as _};
 use common::universal_io::UniversalRead;
 
 use super::chances::{Floor, Groups, Scorer};
 use super::choose::{CellQuery, Chosen, HELD_PER_WANTED, passing_around};
+use super::column::SearchColumn;
+use super::leaf_points::OwnPoints;
 use super::open::CellTable;
-use super::source::SearchCodes;
+use super::pool::{ListedPoints, Pool, PoolLeaf, best_first};
 use super::stop::{Budget, Reads, Stop, stop};
 use super::table::Cells;
 use crate::common::operation_error::OperationResult;
@@ -19,28 +22,28 @@ use crate::common::operation_error::OperationResult;
 const LAST_LEAVES_SHARE: f64 = 0.5;
 
 /// Records known by their places, those of the points of a filter, and the cells they are in.
-#[derive(Debug)]
+#[derive(Debug, Default, Clone)]
 pub struct Listed {
     /// Ascending.
-    records: Vec<u32>,
+    pub(super) records: Vec<u32>,
     cells: Vec<ListedCell>,
-    leaves: Vec<ListedLeaf>,
+    pub(super) leaves: Vec<ListedLeaf>,
 }
 
 /// A cell that holds some of the records.
-#[derive(Debug)]
-struct ListedCell {
+#[derive(Debug, Clone)]
+pub(super) struct ListedCell {
     cell: u32,
     /// How many of the records it holds.
     count: u32,
 }
 
 /// A leaf that holds some of the records.
-#[derive(Debug)]
-struct ListedLeaf {
+#[derive(Debug, Clone)]
+pub(super) struct ListedLeaf {
     leaf: u32,
     /// Places of its records and cells in the lists.
-    records: Range<u32>,
+    pub(super) records: Range<u32>,
     cells: Range<u32>,
 }
 
@@ -90,17 +93,69 @@ impl Listed {
         }
     }
 
+    /// Adds the records of leaf `leaf` whose points are among `points`. Returns how many there are.
+    pub(super) fn push_leaf(
+        &mut self,
+        leaf: usize,
+        own: OwnPoints<'_>,
+        points: &BitSlice,
+        cells: &Cells,
+    ) -> usize {
+        let Self {
+            records,
+            cells: by_cell,
+            leaves,
+        } = self;
+        let (records_from, cells_from) = (records.len(), by_cell.len());
+        let mut cell = cells.first_cell[leaf] as usize;
+        let first_record = cells.first_record[cell];
+        for (record, point) in own.records() {
+            if !points.get_bit(point as usize).unwrap_or(false) {
+                continue;
+            }
+            let record = first_record + record as u32;
+            records.push(record);
+            match by_cell[cells_from..].last_mut() {
+                Some(last) if record < cells.first_record[cell + 1] => last.count += 1,
+                Some(_) | None => {
+                    cell = place(&cells.first_record, cell, record);
+                    by_cell.push(ListedCell {
+                        cell: cell as u32,
+                        count: 1,
+                    });
+                }
+            }
+        }
+        let found = records.len() - records_from;
+        if found > 0 {
+            leaves.push(ListedLeaf {
+                leaf: leaf as u32,
+                records: records_from as u32..records.len() as u32,
+                cells: cells_from as u32..by_cell.len() as u32,
+            });
+        }
+        found
+    }
+
+    /// The place of `leaf` among [`Self::leaves`] of a list made by [`Self::new`].
+    pub(super) fn place_of(&self, leaf: u32) -> Option<u32> {
+        let place = self.leaves.binary_search_by_key(&leaf, |leaf| leaf.leaf);
+        place.ok().map(|place| place as u32)
+    }
+
     /// The best leaves that hold `count` of the records, or all. In no order.
-    fn best_leaves(&self, leaf_scores: &[f32], count: usize) -> Vec<&ListedLeaf> {
-        let mut best: Vec<&ListedLeaf> = self.leaves.iter().collect();
+    pub(super) fn best_leaves(&self, leaf_scores: &[f32], count: usize) -> Vec<PoolLeaf> {
+        let leaves = (0..).zip(&self.leaves);
+        let mut best: Vec<PoolLeaf> = leaves
+            .map(|(at, leaf)| PoolLeaf {
+                leaf: leaf.leaf,
+                at,
+            })
+            .collect();
         if self.records.len() <= count {
             return best;
         }
-        let best_first = |a: &&ListedLeaf, b: &&ListedLeaf| {
-            leaf_scores[b.leaf as usize]
-                .total_cmp(&leaf_scores[a.leaf as usize])
-                .then(a.leaf.cmp(&b.leaf))
-        };
+        let best_first = |a: &PoolLeaf, b: &PoolLeaf| best_first(leaf_scores, a.leaf, b.leaf);
         // Every leaf holds at least one
         let count = count.max(1);
         if count < best.len() {
@@ -113,7 +168,7 @@ impl Listed {
             .iter()
             .take_while(|leaf| {
                 let wants_more = held < count;
-                held += leaf.records.len();
+                held += self.leaves[leaf.at as usize].records.len();
                 wants_more
             })
             .count();
@@ -122,23 +177,16 @@ impl Listed {
     }
 
     /// The cells of `leaf` that hold some of the records.
-    fn cells_of(&self, leaf: &ListedLeaf) -> &[ListedCell] {
+    pub(super) fn cells_of(&self, leaf: &ListedLeaf) -> &[ListedCell] {
         &self.cells[leaf.cells.start as usize..leaf.cells.end as usize]
     }
-}
-
-/// A leaf a search has looked at.
-struct Looked<'a> {
-    leaf: &'a ListedLeaf,
-    /// Where the cells of the leaf that hold listed records begin among the groups.
-    first_group: usize,
 }
 
 /// The records around a query, whether listed or not.
 struct Around {
     /// How many: as many as hold the wanted ones of a list that has nothing to do with the query.
     records: f64,
-    /// The leaves that hold them, and as many more. In no order.
+    /// The leaves that hold them, and as many more. Ascending.
     leaves: Vec<u32>,
 }
 
@@ -155,12 +203,12 @@ impl<S: UniversalRead> CellTable<S> {
     /// the records around the query are listed, next to all others, the more of the wanted ones it
     /// covers.
     ///
-    /// Codes that are not in RAM are read, in a round for the first leaves and one for every time as
-    /// many more are looked at.
-    pub fn choose_listed(
-        &self,
+    /// Codes and points of the leaves that are not in RAM are read, in a round for the first leaves and
+    /// one for every time as many more are looked at.
+    pub fn choose_listed<'a>(
+        &'a self,
         query: &CellQuery<'_>,
-        listed: &Listed,
+        listed: &ListedPoints<'a, S>,
         first_leaves: usize,
         pool: usize,
         mut budget: Budget,
@@ -169,68 +217,70 @@ impl<S: UniversalRead> CellTable<S> {
             cells: table,
             codes,
         } = self;
-        let mut leaves = listed.best_leaves(query.leaf_scores, pool);
-        let in_pool: usize = leaves.iter().map(|leaf| leaf.records.len()).sum();
-        if in_pool == 0 {
+        let count = match listed {
+            ListedPoints::Records(listed) => listed.records.len(),
+            ListedPoints::InLeaves {
+                of_leaves: _,
+                points: _,
+                count,
+                all: _,
+            } => *count,
+        };
+        let mut pool = Pool::new(listed, query.leaf_scores, pool);
+        if pool.records == 0 {
             return Ok(Chosen::default());
         }
-        let best_first = |a: &&ListedLeaf, b: &&ListedLeaf| {
-            query.leaf_scores[b.leaf as usize]
-                .total_cmp(&query.leaf_scores[a.leaf as usize])
-                .then(a.leaf.cmp(&b.leaf))
-        };
+        let listed_share = table.share_of(count);
         let scorer = Scorer::new(table, query);
-        let mut codes = codes.for_search(table.scales.len());
-        let mut around = table.around(query, listed, budget.wanted);
+        codes.will_be_needed();
+        let mut codes = codes.for_search();
+        let mut around = table.around(query, listed_share, budget.wanted);
         // One if these are about all records
         let mut care = 1.0;
-        budget.wanted = budget.wanted.min(in_pool as f64);
+        budget.wanted = budget.wanted.min(pool.records as f64);
 
         let mut groups = Groups::default();
         let mut floor = Floor::default();
-        let mut looked: Vec<Looked<'_>> = Vec::new();
+        // Where the cells with listed records of every leaf looked at begin among the groups. These are
+        // the first leaves of the pool
+        let mut first_groups: Vec<usize> = Vec::new();
         let mut held = 0usize;
         let mut scores = Vec::new();
-        let mut next = first_leaves.clamp(1, leaves.len());
-        // The first of `leaves` are the best ones: those the codes are at hand of
-        let mut at_hand = 0;
+        let mut next = first_leaves.max(1);
         let chances = loop {
-            if at_hand < next {
-                let more = codes.leaves_to_read(next, leaves.len()) - at_hand;
-                let rest = &mut leaves[at_hand..];
-                if more < rest.len() {
-                    rest.select_nth_unstable_by(more - 1, best_first);
-                }
-                let mut to_read: Vec<u32> = rest[..more].iter().map(|leaf| leaf.leaf).collect();
+            if pool.at_hand < next {
                 // Read along with the first ones, and looked at once
                 let around = around.take();
-                to_read.extend(around.iter().flat_map(|around| &around.leaves));
-                to_read.sort_unstable();
-                to_read.dedup();
-                codes.read(to_read.iter().map(|&leaf| table.cells_of(leaf as usize)))?;
-                at_hand += more;
+                let leaves = around.as_ref().map_or(&[][..], |around| &around.leaves);
+                pool.read(next, leaves, table, &mut codes, query.leaf_scores)?;
+                next = next.min(pool.at_hand);
+                if pool.leaves.is_empty() {
+                    return Ok(Chosen::default());
+                }
                 if let Some(around) = around {
-                    care = budget.take_care(table.listed_around(&codes, &scorer, listed, &around)?);
+                    let listed = pool.listed_in(&around.leaves, table)?;
+                    let share = table.listed_around(&codes, &scorer, &listed, &around)?;
+                    care = budget.take_care(share / listed_share);
                 }
             }
-            let rest = &mut leaves[looked.len()..at_hand];
-            let more = next - looked.len();
+            let rest = &mut pool.leaves[first_groups.len()..pool.at_hand];
+            let more = next - first_groups.len();
             if more < rest.len() {
-                rest.select_nth_unstable_by(more - 1, best_first);
+                rest.select_nth_unstable_by(more - 1, |a, b| {
+                    best_first(query.leaf_scores, a.leaf, b.leaf)
+                });
             }
             // In the order of the table
             rest[..more].sort_unstable_by_key(|leaf| leaf.leaf);
             let before = groups.len();
             for &leaf in &rest[..more] {
-                looked.push(Looked {
-                    leaf,
-                    first_group: groups.len(),
-                });
-                held += leaf.records.len();
+                first_groups.push(groups.len());
                 let id = leaf.leaf as usize;
+                let leaf = &pool.listed.leaves[leaf.at as usize];
+                held += leaf.records.len();
                 let all = table.cells_of(id);
                 scorer.scores(id, codes.of(all.clone())?, &mut scores);
-                for cell in listed.cells_of(leaf) {
+                for cell in pool.listed.cells_of(leaf) {
                     let ListedCell { cell, count } = *cell;
                     let cell = cell as usize;
                     scorer.push(scores[cell - all.start], cell, count as f32, &mut groups);
@@ -248,17 +298,24 @@ impl<S: UniversalRead> CellTable<S> {
             };
             let hardly_any = LAST_LEAVES_SHARE * (1.0 - budget.coverage) * budget.wanted;
             let holds_enough = held as f64 >= HELD_PER_WANTED * budget.wanted;
-            if next == leaves.len() || (holds_enough && in_last <= hardly_any) {
+            if holds_enough && in_last <= hardly_any {
                 break chances;
             }
-            next = (2 * next).min(leaves.len());
+            if next == pool.at_hand && pool.is_known() {
+                break chances;
+            }
+            next *= 2;
         };
 
-        looked.sort_unstable_by_key(|looked| looked.leaf.leaf);
+        let listed = &*pool.listed;
+        let mut looked: Vec<(PoolLeaf, usize)> =
+            pool.leaves.iter().copied().zip(first_groups).collect();
+        looked.sort_unstable_by_key(|(leaf, _)| leaf.leaf);
         let mean_chance = budget.wanted / held as f64;
         let mut records: Vec<u32> = Vec::with_capacity(held);
         let mut by_record: Vec<f32> = Vec::with_capacity(held);
-        for Looked { leaf, first_group } in looked {
+        for (leaf, first_group) in looked {
+            let leaf = &listed.leaves[leaf.at as usize];
             let ListedLeaf {
                 leaf: _,
                 records: own_records,
@@ -290,18 +347,18 @@ impl<S: UniversalRead> CellTable<S> {
 }
 
 impl Cells {
-    /// The share of the records that `listed` holds.
-    fn listed_share(&self, listed: &Listed) -> f64 {
+    /// The share that `count` records are of all.
+    fn share_of(&self, count: usize) -> f64 {
         let records = f64::from(self.first_record.last().copied().unwrap_or(0));
-        listed.records.len() as f64 / records.max(1.0)
+        count as f64 / records.max(1.0)
     }
 
-    /// The records around `query` that tell how it goes with `listed`, of which `wanted` are looked
-    /// for. `None` if that is about all records.
-    fn around(&self, query: &CellQuery<'_>, listed: &Listed, wanted: f64) -> Option<Around> {
+    /// The records around `query` that tell how it goes with those listed, the share `listed` of all, of
+    /// which `wanted` are looked for. `None` if that is about all records.
+    fn around(&self, query: &CellQuery<'_>, listed: f64, wanted: f64) -> Option<Around> {
         let leaves = self.leaves();
         let records = f64::from(self.first_record.last().copied().unwrap_or(0));
-        let around = wanted / self.listed_share(listed).max(f64::MIN_POSITIVE);
+        let around = wanted / listed.max(f64::MIN_POSITIVE);
         let nearest = (2.0 * around / records.max(1.0) * leaves as f64).ceil();
         if nearest >= leaves as f64 {
             return None;
@@ -312,16 +369,17 @@ impl Cells {
             query.leaf_scores[b as usize].total_cmp(&query.leaf_scores[a as usize])
         });
         ranked.truncate(nearest);
+        ranked.sort_unstable();
         Some(Around {
             records: around,
             leaves: ranked,
         })
     }
 
-    /// How many times as often as elsewhere the records around the query are listed.
+    /// The share of the records around the query that is `listed`.
     fn listed_around<S: UniversalRead>(
         &self,
-        codes: &SearchCodes<'_, S>,
+        codes: &SearchColumn<'_, S>,
         scorer: &Scorer<'_>,
         listed: &Listed,
         around: &Around,
@@ -347,7 +405,7 @@ impl Cells {
                 sizes.push((end - self.first_record[cell]) as f32);
             }
         }
-        Ok(passing_around(&groups, &sizes, around.records) / self.listed_share(listed))
+        Ok(passing_around(&groups, &sizes, around.records))
     }
 }
 

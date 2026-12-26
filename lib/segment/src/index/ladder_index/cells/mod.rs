@@ -9,6 +9,8 @@
 //! - [`Cells`] is the table a search keeps in RAM, and its file, which holds the codes too.
 //! - [`CellTable`] is both of them. The codes of a small table are read at open. Those of a large one
 //!   are read by the searches, as far as they need them, and then in the background.
+//! - [`LeafPoints`] tells the points of the leaves, by which a search with a filter knows how much of a
+//!   cell passes. They are read as the codes of a large table are.
 //! - [`CellTable::choose`] picks the cells a query reads, [`CellTable::choose_listed`] the records of
 //!   the points of a filter.
 //!
@@ -18,22 +20,27 @@
 mod chances;
 mod choose;
 mod codes;
+mod column;
 mod divide;
+mod leaf_points;
 mod listed;
 mod open;
 mod passing;
+mod pool;
 mod scores;
-mod source;
 mod stop;
 mod strays;
 mod table;
 
 pub use self::choose::{CellQuery, Chosen};
 pub use self::codes::cell_dirs;
+pub use self::column::Column;
 pub use self::divide::{Divided, divide};
+pub use self::leaf_points::{LeafPoints, LeafPointsWriter};
 pub use self::listed::Listed;
 pub use self::open::CellTable;
-pub use self::passing::{CellPoints, Passes, Passing};
+pub use self::passing::{Passes, Passing};
+pub use self::pool::ListedPoints;
 pub use self::stop::Budget;
 pub use self::table::Shape;
 
@@ -65,9 +72,12 @@ pub struct Spread {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
 
-    use common::universal_io::{MmapFile, MmapFs};
+    use common::bitvec::BitVec;
+    use common::mmap::AdviceSetting;
+    use common::universal_io::{MmapFile, MmapFs, OpenOptions, Populate, UniversalReadFs as _};
     use tempfile::TempDir;
 
     use super::super::codes::Coder;
@@ -78,25 +88,52 @@ mod tests {
     use super::super::points::Matrix;
     use super::super::rng::Rng;
     use super::super::router::Router;
-    use super::source::CodeSource;
     use super::table::Cells;
     use super::*;
+
+    const READ_BY_LEAF: CellTableKnobs = CellTableKnobs {
+        at_open_bytes: 0,
+        gap_bytes: 0,
+        leaves_at_once: 1,
+        rest: RestOfCodes::Never,
+    };
+
+    /// The points by leaf in a file, read by every search leaf by leaf.
+    fn points_in_parts(records: &[u32], offsets: &[u32]) -> (TempDir, LeafPoints<MmapFile>) {
+        let count = *offsets.last().unwrap() as usize;
+        let mut owners = vec![None; count];
+        for (point, &record) in (0..).zip(records) {
+            owners[record as usize] = Some(point);
+        }
+        let mut writer = LeafPointsWriter::with_capacity(offsets.len() - 1, records.len(), count);
+        for ends in offsets.windows(2) {
+            writer.push_leaf(owners[ends[0] as usize..ends[1] as usize].iter().copied());
+        }
+        let LeafPointsWriter { first_word, words } = writer;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points");
+        fs_err::write(&path, &words).unwrap();
+        let options = OpenOptions {
+            writeable: false,
+            need_sequential: false,
+            populate: Populate::No,
+            advice: AdviceSetting::Global,
+        };
+        let file = MmapFs.open(&path, options, ()).unwrap();
+        let word = LeafPoints::<MmapFile>::word_bytes();
+        let words = Column::stored(file, 0..words.len(), word, &READ_BY_LEAF);
+        (dir, LeafPoints::new(first_word, words))
+    }
 
     /// The same table, its codes read by every search leaf by leaf.
     fn in_parts(cells: &Cells, codes: &[u8], shape: &Shape<'_>) -> (TempDir, CellTable<MmapFile>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cells");
         fs_err::write(&path, cells.to_bytes(codes)).unwrap();
-        let knobs = CellTableKnobs {
-            at_open_bytes: 0,
-            gap_bytes: 0,
-            leaves_at_once: 1,
-            rest: RestOfCodes::Never,
-        };
-        let table = CellTable::open_with(&MmapFs, &path, *shape, &knobs).unwrap();
+        let table = CellTable::open_with(&MmapFs, &path, *shape, &READ_BY_LEAF).unwrap();
         let table = table.expect("the table");
         assert!(table.cells == *cells);
-        assert!(matches!(table.codes, CodeSource::Stored(_)));
+        assert_eq!(table.codes.ram_bytes(), 0);
         (dir, table)
     }
 
@@ -256,7 +293,8 @@ mod tests {
                     }
                 }
             }
-            let cell_points = CellPoints::new(&own_records, &table.cells);
+            let in_ram = LeafPoints::from_records(own_records.iter().copied(), &offsets);
+            let (_points_dir, stored) = points_in_parts(&own_records, &offsets);
             let (mut by_points, mut by_share) = (0usize, 0usize);
             for query in queries.chunks_exact(dim) {
                 let score = |i: u32| dot(query, &rows[i as usize * dim..(i as usize + 1) * dim]);
@@ -277,19 +315,24 @@ mod tests {
                     tree: coder.tree(),
                 };
                 let passes = |id: u32| !cut.contains(&(id % BLOBS as u32));
-                let passing = Passing {
-                    points: &cell_points,
+                let passing_of = |points| Passing {
+                    points,
                     passes: Passes::Check(&passes),
                     everywhere,
                 };
-                let found = |wanted: f64, passing: Option<&Passing<'_>>| {
+                let (passing, read_passing) = (passing_of(&in_ram), passing_of(&stored));
+                let found = |wanted: f64, passing: Option<&Passing<'_, MmapFile>>| {
                     let budget = Budget {
                         request: 100.0,
                         cost: 1e9,
                         wanted,
                         coverage: 0.95,
                     };
-                    let Chosen { ranges, care } = table.choose(&query, 2, budget, passing).unwrap();
+                    let chosen = table.choose(&query, 2, budget, passing).unwrap();
+                    let read = passing.map(|_| &read_passing);
+                    let parts = in_parts.choose(&query, 2, budget, read).unwrap();
+                    assert_eq!(parts, chosen);
+                    let Chosen { ranges, care } = chosen;
                     assert_eq!(care > 1.0, passing.is_some(), "{care}");
                     let read: ahash::AHashSet<u32> = ranges
                         .iter()
@@ -314,6 +357,7 @@ mod tests {
             // A tenth of the records, as a filter leaves them
             let listed_records: Vec<u32> = (0..records.len() as u32).step_by(10).collect();
             let listed = Listed::new(listed_records.iter().rev().copied().collect(), &table.cells);
+            let listed = ListedPoints::Records(&listed);
             let budget = Budget {
                 request: 50.0,
                 cost: 7000.0,
@@ -352,11 +396,75 @@ mod tests {
                     .filter(|record| ranges.iter().any(|(a, b)| (a..b).contains(record)))
                     .count();
             }
+            // The points of a filter, their records known or found in the leaves: the same is read.
+            // Sparse ones are in few of the leaves, and those of a few blobs are far from most queries
+            let sparse: Vec<u32> = (0..count as u32).step_by(150).collect();
+            let dense: Vec<u32> = (0..count as u32).step_by(9).collect();
+            let blobs: Vec<u32> = (0..count as u32)
+                .filter(|point| point % BLOBS as u32 % 40 == 3)
+                .collect();
+            let mut learned = Vec::new();
+            for points in [sparse, dense, blobs] {
+                let records = points.iter().map(|&point| own_records[point as usize]);
+                let known = Listed::new(records.collect(), &table.cells);
+                let mut bits = BitVec::repeat(false, count);
+                for &point in &points {
+                    bits.set(point as usize, true);
+                }
+                let all_learned = Cell::new(0);
+                let learn_all = || {
+                    all_learned.set(all_learned.get() + 1);
+                    Ok(&known)
+                };
+                let of = |of_leaves| ListedPoints::InLeaves {
+                    of_leaves,
+                    points: &bits,
+                    count: points.len(),
+                    all: &learn_all,
+                };
+                for query in queries.chunks_exact(dim) {
+                    let dots = coder.dots(query, coder.coded());
+                    let leaf_scores = router.scores(&dots, dot(query, &pca.mean));
+                    let query = CellQuery {
+                        dots: &dots,
+                        length: dot(query, query).sqrt(),
+                        leaf_scores: &leaf_scores,
+                        tree: coder.tree(),
+                    };
+                    for most in [(1, 1000), (4, 1000), (4, 60), (100, 60)] {
+                        let known = ListedPoints::Records(&known);
+                        let chosen = choose_of(&table, &query, &known, most, budget);
+                        assert!(!chosen.ranges.is_empty());
+                        for table in [&table, &in_parts] {
+                            for points in [&in_ram, &stored] {
+                                let same = choose_of(table, &query, &of(points), most, budget);
+                                assert_eq!(same, chosen);
+                            }
+                        }
+                    }
+                }
+                learned.push(all_learned.get());
+            }
+            // Those near the query are found without the others, and the last ones are not near
+            assert!(learned[2] > learned[1], "all records learned: {learned:?}");
             let recall = found as f64 / (queries.len() / dim * TOP) as f64;
             // Less than the coverage asked for: the scores in a cell are taken to be normal, and
             // those of a few blobs of 20 points are not
             assert!(recall > 0.85, "listed records: recall {recall}");
         }
+    }
+
+    /// What a query reads of the points `listed`, given the leaves it looks at first and the points it
+    /// looks at in the end at most.
+    fn choose_of<'a>(
+        table: &'a CellTable<MmapFile>,
+        query: &CellQuery<'_>,
+        listed: &ListedPoints<'a, MmapFile>,
+        (first_leaves, pool): (usize, usize),
+        budget: Budget,
+    ) -> Chosen {
+        let chosen = table.choose_listed(query, listed, first_leaves, pool, budget);
+        chosen.unwrap()
     }
 
     /// Leaves of points that are much alike, and a few points like none of them: neither the spread
@@ -512,6 +620,7 @@ mod tests {
             let ranges = table.choose(&query, 6, budget, None).unwrap().ranges;
             // Something is read for a filter even when the scores say nothing
             let listed = Listed::new((0..total as u32).step_by(7).collect(), &table.cells);
+            let listed = ListedPoints::Records(&listed);
             let of_listed = table
                 .choose_listed(&query, &listed, 2, 100, budget)
                 .unwrap();

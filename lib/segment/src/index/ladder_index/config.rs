@@ -12,7 +12,8 @@ use crate::common::operation_error::OperationResult;
 pub const LADDER_CONFIG_FILE: &str = "ladder_config.json";
 /// Variances, mean and the coded directions of the stage codes.
 pub const LADDER_CODER_FILE: &str = "ladder_coder.bin";
-/// First record of every leaf. Read whole at open.
+/// First record of every leaf, and with [`PointsByLeaf::File`] then the first word of every leaf in
+/// that file. Read whole at open.
 pub const LADDER_LEAVES_FILE: &str = "ladder_leaves.bin";
 /// Table of coded leaf centroids a search ranks the leaves by. Read whole at open.
 pub const LADDER_ROUTER_FILE: &str = "ladder_router.bin";
@@ -29,6 +30,9 @@ pub const LADDER_POINT_LEAVES_FILE: &str = "ladder_point_leaves.bin";
 /// Place of the own record of every point offset, in an index with [`PointMap::Records`]: a search
 /// with a listed filter picks the records it reads by it.
 pub const LADDER_POINT_RECORDS_FILE: &str = "ladder_point_records.bin";
+/// The points by leaf, see [`LeafPoints`](super::cells::LeafPoints): what a search with a filter reads
+/// of the leaves near the query in place of a map of all points.
+pub const LADDER_LEAF_POINTS_FILE: &str = "ladder_leaf_points.bin";
 /// Table of the cells inside the leaves: an unfiltered search picks what it reads by them. Read
 /// whole at open. Absent when the index was built without cells.
 pub const LADDER_CELLS_FILE: &str = "ladder_cells.bin";
@@ -71,6 +75,17 @@ impl PointMap {
     }
 }
 
+/// Where a search finds the points of a leaf.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointsByLeaf {
+    /// In the map of all points. An index without cells, or built before there was a file.
+    #[default]
+    PointMap,
+    /// In [`LADDER_LEAF_POINTS_FILE`].
+    File,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct LadderConfig {
     pub version: u32,
@@ -96,6 +111,8 @@ pub struct LadderConfig {
     pub cell_count: usize,
     #[serde(default)]
     pub point_map: PointMap,
+    #[serde(default)]
+    pub points_by_leaf: PointsByLeaf,
     #[serde(default)]
     pub final_order: FinalOrder,
 }
@@ -154,6 +171,10 @@ pub fn ladder_files(path: &Path, config: &LadderConfig) -> Vec<PathBuf> {
     ];
     if config.cell_count > 0 {
         files.push(path.join(LADDER_CELLS_FILE));
+    }
+    match config.points_by_leaf {
+        PointsByLeaf::PointMap => (),
+        PointsByLeaf::File => files.push(path.join(LADDER_LEAF_POINTS_FILE)),
     }
     match config.final_order {
         FinalOrder::Offsets => (),
