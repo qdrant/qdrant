@@ -12,7 +12,7 @@ use common::universal_io::{
     UniversalFlush as _,
 };
 
-use super::change::{MappingChange, write_entry};
+use super::change::{MappingChange, encode_framed_changes};
 use super::mappings_storage::mappings_path;
 use super::versions_storage::{VERSION_ELEMENT_SIZE, versions_path, write_version};
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -246,10 +246,7 @@ impl UpdateOnlyAppendableIdTracker {
             None => Some(0),
         };
 
-        // Entries are variable-length, so their bounds within the buffer are recorded as they are
-        // written rather than derived afterwards.
-        let mut changes_buffer = Vec::new();
-        let mut entries = Vec::with_capacity(operations.len());
+        let mut changes = Vec::with_capacity(operations.len());
         let mut inserted = Vec::new();
         for operation in operations {
             let change = match operation {
@@ -281,18 +278,19 @@ impl UpdateOnlyAppendableIdTracker {
                 }
             };
 
-            let start = changes_buffer.len();
-            write_entry(&mut changes_buffer, change)?;
-            entries.push(start..changes_buffer.len());
+            changes.push(change);
         }
+
+        let mut changes_buffer = Vec::new();
+        encode_framed_changes(&changes, &mut changes_buffer)?;
 
         let path = mappings_path(&self.segment_path);
         let mut file = Self::open_append(fs, &path)?;
 
-        // One entry per buffer, appended in order in a single operation, at the end of the log
-        // rather than the end of the file. The two part ways only after a write that tore or landed
+        // Append the CRC32C-framed batch as a single operation at the end of the log rather than
+        // the end of the file. The two part ways only after a write that tore or landed
         // unacknowledged, and this is where that becomes a conflict.
-        let batch = || entries.iter().map(|entry| &changes_buffer[entry.clone()]);
+        let batch = || std::iter::once(changes_buffer.as_slice());
         if let Err(err) = file.append_batch(self.mappings_end, batch()) {
             if !err.is_append_offset_conflict() {
                 return Err(err.into());
@@ -308,8 +306,8 @@ impl UpdateOnlyAppendableIdTracker {
         (file.flusher())()?;
 
         // Only now do the entries and the slots they claim exist: a crash before this point leaves
-        // the log ending where it did, and the next call writes the very same entries at the very
-        // same offset. `changes_buffer` is exactly the entries, back to back.
+        // the log ending where it did, and the next call writes the very same frame at the very
+        // same offset.
         self.mappings_end += changes_buffer.len() as u64;
         if let Some((_external_id, last_internal_id)) = inserted.last() {
             self.max_claimed_internal_id = Some(*last_internal_id);

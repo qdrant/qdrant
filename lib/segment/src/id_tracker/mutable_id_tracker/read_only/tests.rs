@@ -10,6 +10,9 @@ use tempfile::Builder;
 
 use super::{LiveReloadResult, ReadOnlyAppendableIdTracker, TrackerProbe};
 use crate::id_tracker::mutable_id_tracker::MutableIdTracker;
+use crate::id_tracker::mutable_id_tracker::change::{
+    MAPPING_FRAME_TAG, MappingChange, frame_header_crc, write_entry,
+};
 use crate::id_tracker::mutable_id_tracker::mappings_storage::mappings_path;
 use crate::id_tracker::mutable_id_tracker::update_only::{
     MappingOperation, UpdateOnlyAppendableIdTracker,
@@ -526,6 +529,149 @@ fn test_live_reload_ignores_partial_trailing_mapping_entry() {
         assert_eq!(result.deleted, Vec::<PointOffsetType>::new());
         assert_in_sync(&read_only, &mutable);
     }
+}
+
+/// A zero-extended tail or a CRC32C-mismatched trailing frame (from a power loss or unfinished
+/// flush) must be ignored by live-reload without erroring or advancing `mappings_read_to`.
+#[test]
+fn test_live_reload_ignores_zero_extended_and_torn_framed_tail() {
+    let cases: [(&str, Vec<u8>); 3] = [
+        ("zero-extended tail", vec![0u8; 16]),
+        ("torn zero-extended frame header", {
+            let mut torn = vec![MAPPING_FRAME_TAG, 13, 0, 0, 0];
+            torn.resize(26, 0);
+            torn
+        }),
+        ("torn CRC32C frame payload", {
+            let payload_len = 13u32;
+            let payload_crc = 0x1234_5678u32;
+            let header_crc = frame_header_crc(payload_len, payload_crc);
+            let mut torn = Vec::new();
+            torn.push(MAPPING_FRAME_TAG);
+            torn.extend_from_slice(&payload_len.to_le_bytes());
+            torn.extend_from_slice(&payload_crc.to_le_bytes());
+            torn.extend_from_slice(&header_crc.to_le_bytes());
+            torn.extend_from_slice(&[0u8; 13]);
+            torn
+        }),
+    ];
+
+    for (label, tail) in cases {
+        let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+        let mut mutable = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        insert(&mut mutable, 100.into(), 0, 10);
+        insert(&mut mutable, 200.into(), 1, 11);
+        flush(&mutable);
+
+        let mut read_only = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+        let complete_len = read_only.mappings_read_to;
+        assert!(complete_len > 0, "{label}");
+
+        let mappings_file_path = mappings_path(segment_dir.path());
+        {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&mappings_file_path)
+                .unwrap();
+            file.write_all(&tail).unwrap();
+        }
+
+        let result = reload(&mut read_only, None);
+        assert_eq!(result, LiveReloadResult::default(), "{label}");
+        assert_eq!(read_only.mappings_read_to, complete_len, "{label}");
+
+        // Writer's next flush truncates the torn tail and writes a larger valid frame so MmapFile
+        // grows monotonically (off Windows, where truncating a mapped file is forbidden).
+        #[cfg(not(target_os = "windows"))]
+        {
+            insert(&mut mutable, 300.into(), 2, 12);
+            insert(&mut mutable, 400.into(), 3, 13);
+            flush(&mutable);
+
+            let result = reload(&mut read_only, None);
+            assert_eq!(result.inserted, vec![2, 3], "{label}");
+            assert_eq!(result.deleted, Vec::<PointOffsetType>::new(), "{label}");
+            assert_in_sync(&read_only, &mutable);
+        }
+    }
+}
+
+/// Read-only followers and `UpdateOnlyAppendableIdTracker` must agree with `MutableIdTracker` on a
+/// legacy unframed log whose final `Insert` before a zero-extended tail collides with a live slot
+/// owner: the torn insert must neither overwrite the live point nor be retained past the repair
+/// boundary.
+#[test]
+fn test_read_only_legacy_torn_insert_matches_mutable() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mappings_file = mappings_path(segment_dir.path());
+    let versions_file = versions_path(segment_dir.path());
+
+    // Legacy log: committed Insert(4420 -> slot 0), torn Insert(4409 -> slot 0), then zero tail.
+    let mut legacy = Vec::new();
+    write_entry(
+        &mut legacy,
+        MappingChange::Insert(PointIdType::NumId(4420), 0),
+    )
+    .unwrap();
+    let entry0_len = legacy.len() as u64;
+    write_entry(
+        &mut legacy,
+        MappingChange::Insert(PointIdType::NumId(4409), 0),
+    )
+    .unwrap();
+    legacy.extend_from_slice(&[0u8; 26]);
+    fs::write(&mappings_file, &legacy).unwrap();
+    fs::write(&versions_file, 10u64.to_le_bytes()).unwrap();
+
+    // Read-only open ignores the torn legacy insert and stops `mappings_read_to` right before it.
+    let mut read_only = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+    assert_eq!(read_only.mappings_read_to(), entry0_len);
+    assert_eq!(reload(&mut read_only, None), LiveReloadResult::default());
+    assert_eq!(read_only.mappings_read_to(), entry0_len);
+    assert_eq!(
+        read_only
+            .internal_id_with_behavior(PointIdType::NumId(4420), DeferredBehavior::VisibleOnly),
+        Some(0),
+    );
+    assert_eq!(
+        read_only
+            .internal_id_with_behavior(PointIdType::NumId(4409), DeferredBehavior::VisibleOnly),
+        None,
+    );
+
+    // An update-only successor seeded from the read-only cursor cuts off the torn legacy insert
+    // and zero tail rather than retaining the damaged record on disk.
+    let max_claimed = read_only.max_claimed_internal_id();
+    let mappings_end = read_only.mappings_read_to();
+    drop(read_only);
+
+    let mut writer = UpdateOnlyAppendableIdTracker::new(
+        &MmapFs,
+        segment_dir.path(),
+        max_claimed,
+        [],
+        mappings_end,
+    )
+    .unwrap();
+    let inserted = writer
+        .insert_operations(
+            &MmapFs,
+            &[MappingOperation::Insert(PointIdType::NumId(4409))],
+        )
+        .unwrap();
+    assert_eq!(inserted, vec![(PointIdType::NumId(4409), 1)]);
+    writer.set_internal_versions(&MmapFs, &[1], &[11]).unwrap();
+
+    let reopened = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+    assert_eq!(
+        reopened.internal_id_with_behavior(PointIdType::NumId(4420), DeferredBehavior::VisibleOnly),
+        Some(0),
+    );
+    assert_eq!(
+        reopened.internal_id_with_behavior(PointIdType::NumId(4409), DeferredBehavior::VisibleOnly),
+        Some(1),
+    );
 }
 
 /// A partially-written trailing versions entry (a u64 that isn't fully flushed) must be ignored
