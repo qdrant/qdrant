@@ -1,19 +1,23 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
+use byteorder::ReadBytesExt as _;
 use common::bitvec::BitVec;
-use common::fs::OneshotFile;
+use common::fs::{OneshotFile, sync_parent_dir};
 use common::types::PointOffsetType;
 use fs_err::File;
 use itertools::Itertools;
 use parking_lot::Mutex;
 
-use super::change::{MappingChange, read_entry, write_entry};
+use super::change::{
+    MAPPING_FRAME_HEADER_SIZE, MAPPING_FRAME_TAG, MAX_MAPPING_FRAME_PAYLOAD, MappingChange,
+    encode_framed_changes, read_entry, read_entry_with_tag,
+};
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::id_tracker::point_mappings::PointMappings;
+use crate::id_tracker::point_mappings::{FileEndianess, PointMappings};
 use crate::types::PointIdType;
 
 const FILE_MAPPINGS: &str = "mutable_id_tracker.mappings";
@@ -22,14 +26,20 @@ pub(crate) fn mappings_path(segment_path: &Path) -> PathBuf {
     segment_path.join(FILE_MAPPINGS)
 }
 
-/// Store new mapping changes, appending them to the given file
+/// Store new mapping changes, appending them to the given file as a CRC32C-framed batch.
 pub(super) fn store_mapping_changes(
     mappings_path: &Path,
-    changes: &Vec<MappingChange>,
+    changes: &[MappingChange],
     persisted_mappings_size: &AtomicU64,
 ) -> OperationResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+
+    let is_new_file = !mappings_path.exists();
+
     // Create or open file in append mode to write new changes to the end
-    let file = File::options()
+    let mut file = File::options()
         .create(true)
         .append(true)
         .open(mappings_path)?;
@@ -51,10 +61,17 @@ pub(super) fn store_mapping_changes(
         // Clean up by truncating to what we expect, then append
         // May happen if system is out of disk space and the file cannot be grown
         Ordering::Greater => {
-            file.set_len(file_start_appending)
-                .map_err(|err| OperationError::service_error(
-                    format!("Failed to truncate mutable ID tracker mappings file that is too large, ignoring: {err}"),
-                ))?;
+            // Use a separate writable handle because an append-only handle cannot truncate on Windows.
+            File::options()
+                .write(true)
+                .truncate(false)
+                .open(mappings_path)
+                .and_then(|f| f.set_len(file_start_appending))
+                .map_err(|err| {
+                    OperationError::service_error(format!(
+                        "Failed to truncate mutable ID tracker mappings file that is too large: {err}"
+                    ))
+                })?;
         }
         // File is smaller than expected, indicates a bug we cannot recover from
         Ordering::Less => {
@@ -64,21 +81,22 @@ pub(super) fn store_mapping_changes(
         }
     }
 
-    let mut writer = BufWriter::new(file);
-
     log::trace!("writing mapping changes to {mappings_path:?}: {changes:?}");
 
-    write_mapping_changes(&mut writer, changes).map_err(|err| {
+    // Serialize all entries into a single CRC32C-framed buffer so appending them happens in one
+    // write call and any torn or zero-filled flush is detected atomically on load.
+    let mut buffer = Vec::new();
+    encode_framed_changes(changes, &mut buffer).map_err(|err| {
         OperationError::service_error(format!(
-            "Failed to persist ID tracker point mappings ({}): {err}",
+            "Failed to serialize ID tracker point mappings ({}): {err}",
             mappings_path.display(),
         ))
     })?;
 
-    writer.flush()?;
-    let mut file = writer.into_inner().map_err(|err| {
+    file.write_all(&buffer).map_err(|err| {
         OperationError::service_error(format!(
-            "Failed to flush ID tracker point mappings write buffer: {err}"
+            "Failed to persist ID tracker point mappings ({}): {err}",
+            mappings_path.display(),
         ))
     })?;
 
@@ -95,30 +113,13 @@ pub(super) fn store_mapping_changes(
         OperationError::service_error(format!("Failed to fsync ID tracker point mappings: {err}"))
     })?;
 
-    // Update persisted mappings size.
-    persisted_mappings_size.store(new_persisted_size, std::sync::atomic::Ordering::Relaxed);
-
-    Ok(())
-}
-
-/// Serializes pending point mapping changes into the given writer
-///
-/// ## File format
-///
-/// All entries have a variable size and are simply concatenated. Each entry has a 1-byte header
-/// which specifies the change type and implies the length of the entry.
-///
-/// See [`read_entry`] and [`write_entry`] for more details.
-fn write_mapping_changes<W: Write>(
-    mut writer: W,
-    changes: &Vec<MappingChange>,
-) -> OperationResult<()> {
-    for &change in changes {
-        write_entry(&mut writer, change)?;
+    // Make sure a newly created file has its directory entry persisted as well
+    if is_new_file {
+        sync_parent_dir(mappings_path)?;
     }
 
-    // Explicitly flush writer to catch IO errors
-    writer.flush()?;
+    // Update persisted mappings size.
+    persisted_mappings_size.store(new_persisted_size, std::sync::atomic::Ordering::Relaxed);
 
     Ok(())
 }
@@ -136,7 +137,8 @@ pub(super) struct LoadedMappings {
 /// Load point mappings from the given file.
 /// Returns loaded point mappings and the number of bytes read from the file.
 ///
-/// If the file ends with an incomplete entry, it is truncated from the file.
+/// If the file ends with an incomplete, torn, or zero-filled tail from an unfinished flush,
+/// it is truncated from the file.
 pub(super) fn load_mappings(
     mappings_path: &Path,
     deferred_internal_id: Option<PointOffsetType>,
@@ -152,9 +154,9 @@ pub(super) fn load_mappings(
     let read_to = reader.stream_position()?;
     reader.into_inner().drop_cache()?;
 
-    // If reader is not fully exhausted, there's an incomplete entry at the end, truncate the file
-    // It can happen on crash while flushing. We must truncate the file here to not corrupt new
-    // entries we append to the file
+    // If reader is not fully exhausted, there's an incomplete or torn tail at the end, truncate the file
+    // It can happen on crash or power loss while flushing. We must truncate the file here to not
+    // corrupt new entries we append to the file
     debug_assert!(read_to <= file_len, "cannot read past the end of the file");
     if read_to < file_len {
         log::warn!(
@@ -176,43 +178,245 @@ pub(super) fn load_mappings(
     })
 }
 
+/// One decoded record from the mappings log stream.
+enum MappingRecord {
+    /// A single entry from a legacy unframed log, with the byte offset where it started.
+    Legacy {
+        change: MappingChange,
+        start_offset: u64,
+    },
+    /// Entries decoded from a CRC32C-verified framed batch.
+    Framed(Vec<MappingChange>),
+    /// All bytes from `offset` to EOF are `0x00`, indicating a file whose size reached disk on
+    /// power loss before its newly appended contents did. The reader is positioned at `offset`.
+    ZeroTail,
+}
+
+/// Returns `true` if every remaining byte in `reader` up to EOF is `0x00`.
+fn is_all_zero_to_eof<R: Read>(reader: &mut R) -> io::Result<bool> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if buf[..read].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Decode all legacy entries packed inside a CRC32C-verified frame payload.
+fn decode_frame_payload(payload: &[u8]) -> io::Result<Vec<MappingChange>> {
+    let mut cursor = Cursor::new(payload);
+    let mut entries = Vec::new();
+    while (cursor.position() as usize) < payload.len() {
+        let (entry, _) = read_entry(&mut cursor)?;
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Corrupted ID tracker mapping storage, empty mapping frame payload",
+        ));
+    }
+    Ok(entries)
+}
+
+/// Read the next record from a mappings log stream, supporting both legacy unframed entries
+/// (tags `1..=6`) and CRC32C-framed batches (tag `7`).
+///
+/// On an incomplete trailing entry/frame, a torn trailing frame whose CRC fails at the end of the
+/// file, or an all-zero tail to EOF, rewinds `reader` to `position` and returns `Ok(None)` (or
+/// `Ok(Some(MappingRecord::ZeroTail))` for an all-zero tail).
+fn read_next_record<R: Read + Seek>(
+    reader: &mut R,
+    position: &mut u64,
+    end_pos: u64,
+) -> io::Result<Option<MappingRecord>> {
+    let remaining = end_pos.saturating_sub(*position);
+    if remaining == 0 {
+        return Ok(None);
+    }
+
+    let tag = match reader.read_u8() {
+        Ok(tag) => tag,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            reader.seek(io::SeekFrom::Start(*position))?;
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if tag == MAPPING_FRAME_TAG {
+        if remaining < MAPPING_FRAME_HEADER_SIZE as u64 {
+            reader.seek(io::SeekFrom::Start(*position))?;
+            return Ok(None);
+        }
+
+        let payload_len = reader.read_u32::<FileEndianess>()?;
+        let expected_crc = reader.read_u32::<FileEndianess>()?;
+
+        if payload_len == 0 {
+            if expected_crc == 0 && is_all_zero_to_eof(reader)? {
+                reader.seek(io::SeekFrom::Start(*position))?;
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Corrupted ID tracker mapping storage, empty mapping frame",
+            ));
+        }
+
+        let frame_size = MAPPING_FRAME_HEADER_SIZE as u64 + u64::from(payload_len);
+        if frame_size > remaining {
+            // Incomplete frame at the end of the file (crash or concurrent flush in progress).
+            reader.seek(io::SeekFrom::Start(*position))?;
+            return Ok(None);
+        }
+        if payload_len as usize > MAX_MAPPING_FRAME_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Corrupted ID tracker mapping storage, frame payload length {payload_len} exceeds sanity limit {MAX_MAPPING_FRAME_PAYLOAD}"
+                ),
+            ));
+        }
+
+        let mut payload = vec![0u8; payload_len as usize];
+        reader.read_exact(&mut payload)?;
+
+        let actual_crc = crc32c::crc32c(&payload);
+        if actual_crc != expected_crc {
+            // A CRC mismatch on the trailing frame (or followed only by zero-extended tail bytes)
+            // is an unfinished flush; non-zero bytes after it indicate mid-file corruption.
+            let is_tail = frame_size == remaining || is_all_zero_to_eof(reader)?;
+            if is_tail {
+                reader.seek(io::SeekFrom::Start(*position))?;
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Corrupted ID tracker mapping storage, CRC32C mismatch in mapping frame",
+            ));
+        }
+
+        let entries = decode_frame_payload(&payload)?;
+        *position += frame_size;
+        return Ok(Some(MappingRecord::Framed(entries)));
+    }
+
+    if tag == 0 {
+        if is_all_zero_to_eof(reader)? {
+            reader.seek(io::SeekFrom::Start(*position))?;
+            return Ok(Some(MappingRecord::ZeroTail));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Corrupted ID tracker mapping storage, got malformed mapping change byte 0x00",
+        ));
+    }
+
+    match read_entry_with_tag(tag, reader) {
+        Ok((change, read_bytes)) => {
+            let start_offset = *position;
+            *position += read_bytes;
+            Ok(Some(MappingRecord::Legacy {
+                change,
+                start_offset,
+            }))
+        }
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            reader.seek(io::SeekFrom::Start(*position))?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Stream [`MappingRecord`]s from `reader`, rewinding to the last complete record on a torn or
+/// zero-filled tail.
+fn read_mapping_records<R>(mut reader: R) -> impl Iterator<Item = OperationResult<MappingRecord>>
+where
+    R: Read + Seek,
+{
+    let init = (|| -> io::Result<(u64, u64)> {
+        let start = reader.stream_position()?;
+        let end = reader.seek(io::SeekFrom::End(0))?;
+        reader.seek(io::SeekFrom::Start(start))?;
+        Ok((start, end))
+    })();
+
+    let (mut position, end_pos, mut init_err) = match init {
+        Ok((start, end)) => (start, end, None),
+        Err(err) => (0, 0, Some(err)),
+    };
+    let mut done = false;
+
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        if let Some(err) = init_err.take() {
+            done = true;
+            return Some(Err(OperationError::from(err)));
+        }
+
+        match read_next_record(&mut reader, &mut position, end_pos) {
+            Ok(Some(MappingRecord::ZeroTail)) => {
+                done = true;
+                Some(Ok(MappingRecord::ZeroTail))
+            }
+            Ok(Some(record)) => Some(Ok(record)),
+            Ok(None) => {
+                done = true;
+                None
+            }
+            Err(err) => {
+                done = true;
+                Some(Err(OperationError::from(err)))
+            }
+        }
+    })
+}
+
 /// Iterate over mapping changes from the given reader
 ///
-/// Each non-errorous item is a tuple of the mapping change and the number of bytes read so far.
-///
-/// The iterator ends when the end of the file is reached, or when an error occurred.
+/// The iterator ends when the end of the file is reached, at a torn/zero-filled tail, or when an
+/// error occurred. On normal termination or a torn/zero-filled tail, the reader is positioned
+/// immediately after the last complete entry or frame.
 ///
 /// ## Error
 ///
 /// An error item is returned if reading a mapping change fails due to malformed data. Then the
 /// iterator will not produce any more items.
 pub(super) fn read_mappings_iter<R>(
-    mut reader: R,
+    reader: R,
 ) -> impl Iterator<Item = OperationResult<MappingChange>>
 where
     R: Read + Seek,
 {
-    let mut position = reader.stream_position().unwrap_or(0);
+    let mut records = read_mapping_records(reader);
+    let mut buffered: VecDeque<MappingChange> = VecDeque::new();
 
-    // Keep reading until end of file or error
-    std::iter::from_fn(move || match read_entry(&mut reader) {
-        Ok((entry, read_bytes)) => {
-            position += read_bytes;
-            Some(Ok(entry))
-        }
-        // Done reading if end of file is reached
-        // Explicitly seek to after last read entry, allows to detect if full file was read
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-            match reader.seek(io::SeekFrom::Start(position)) {
-                Ok(_) => None,
-                Err(err) => Some(Err(err.into())),
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(change) = buffered.pop_front() {
+                return Some(Ok(change));
+            }
+            match records.next()? {
+                Ok(MappingRecord::Legacy {
+                    change,
+                    start_offset: _,
+                }) => return Some(Ok(change)),
+                Ok(MappingRecord::Framed(entries)) => {
+                    buffered.extend(entries);
+                }
+                Ok(MappingRecord::ZeroTail) => return None,
+                Err(err) => return Some(Err(err)),
             }
         }
-        // Propagate deserialization error
-        Err(err) => Some(Err(err.into())),
     })
-    // Can't read any more data reliably after first error
-    .take_while_inclusive(|item| item.is_ok())
 }
 
 /// Read point mappings from the given reader
@@ -228,6 +432,31 @@ where
     R: Read + Seek,
 {
     Ok(replay_mappings(reader, deferred_internal_id, has_version)?.0)
+}
+
+fn apply_mapping_change(
+    mappings: &mut PointMappings,
+    abandoned: &mut HashSet<PointIdType>,
+    has_version: &impl Fn(PointOffsetType) -> bool,
+    change: MappingChange,
+) {
+    match change {
+        MappingChange::Insert(external_id, internal_id)
+            if !has_version(internal_id) && mappings.heads(&external_id).next().is_some() =>
+        {
+            // Keep the slot allocated: its storages may already hold data written for it
+            mappings.reserve_slot(internal_id);
+            abandoned.insert(external_id);
+        }
+        MappingChange::Insert(external_id, internal_id) => {
+            mappings.set_link(external_id, internal_id);
+            abandoned.remove(&external_id);
+        }
+        MappingChange::Delete(external_id) | MappingChange::DeleteVersioned(external_id, _) => {
+            mappings.drop(external_id);
+            abandoned.remove(&external_id);
+        }
+    }
 }
 
 /// Replay the mappings log from the given reader.
@@ -251,7 +480,7 @@ where
 /// See <https://github.com/qdrant/qdrant/pull/11633> for how points were lost and why keeping the
 /// previous copy is safe, and <https://github.com/qdrant/qdrant/pull/11641> for the relink.
 fn replay_mappings<R>(
-    reader: R,
+    mut reader: R,
     deferred_internal_id: Option<PointOffsetType>,
     has_version: impl Fn(PointOffsetType) -> bool,
 ) -> OperationResult<(PointMappings, Vec<PointIdType>)>
@@ -279,24 +508,59 @@ where
     // Points whose last insert so far was abandoned while they stayed on their previous copy
     let mut abandoned = HashSet::new();
 
-    for change in read_mappings_iter(reader) {
-        match change? {
-            MappingChange::Insert(external_id, internal_id)
-                if !has_version(internal_id) && mappings.heads(&external_id).next().is_some() =>
-            {
-                // Keep the slot allocated: its storages may already hold data written for it
-                mappings.reserve_slot(internal_id);
-                abandoned.insert(external_id);
+    // Hold the last legacy unframed entry until we see what follows it: on a pre-upgrade unframed
+    // log whose tail was zero-filled mid-entry by a power loss, an `Insert` whose slot bytes were
+    // zeroed can look syntactically valid while naming a slot already owned by another point.
+    // Newly written batches are CRC32C-framed and never reach this fallback.
+    let mut pending_legacy: Option<(MappingChange, u64)> = None;
+    let mut rewind_to: Option<u64> = None;
+
+    for record in read_mapping_records(&mut reader) {
+        match record? {
+            MappingRecord::Legacy {
+                change,
+                start_offset,
+            } => {
+                if let Some((prev, _)) = pending_legacy.replace((change, start_offset)) {
+                    apply_mapping_change(&mut mappings, &mut abandoned, &has_version, prev);
+                }
             }
-            MappingChange::Insert(external_id, internal_id) => {
-                mappings.set_link(external_id, internal_id);
-                abandoned.remove(&external_id);
+            MappingRecord::Framed(entries) => {
+                if let Some((prev, _)) = pending_legacy.take() {
+                    apply_mapping_change(&mut mappings, &mut abandoned, &has_version, prev);
+                }
+                for change in entries {
+                    apply_mapping_change(&mut mappings, &mut abandoned, &has_version, change);
+                }
             }
-            MappingChange::Delete(external_id) | MappingChange::DeleteVersioned(external_id, _) => {
-                mappings.drop(external_id);
-                abandoned.remove(&external_id);
+            MappingRecord::ZeroTail => {
+                if let Some((prev, start_offset)) = pending_legacy.take() {
+                    let is_torn_legacy_insert = matches!(
+                        prev,
+                        MappingChange::Insert(external_id, internal_id)
+                            if (internal_id as usize) < mappings.total_point_count()
+                                && !mappings.heads(&external_id).any(|head| head == internal_id)
+                    );
+                    if is_torn_legacy_insert {
+                        log::warn!(
+                            "Dropping torn legacy mapping entry at offset {start_offset} before zero-filled tail",
+                        );
+                        rewind_to = Some(start_offset);
+                    } else {
+                        apply_mapping_change(&mut mappings, &mut abandoned, &has_version, prev);
+                    }
+                }
+                break;
             }
         }
+    }
+
+    if let Some((prev, _)) = pending_legacy.take() {
+        apply_mapping_change(&mut mappings, &mut abandoned, &has_version, prev);
+    }
+
+    if let Some(offset) = rewind_to {
+        reader.seek(io::SeekFrom::Start(offset))?;
     }
 
     let mut abandoned = abandoned.into_iter().collect_vec();

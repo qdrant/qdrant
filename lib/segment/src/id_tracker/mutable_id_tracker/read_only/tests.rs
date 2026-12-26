@@ -528,6 +528,63 @@ fn test_live_reload_ignores_partial_trailing_mapping_entry() {
     }
 }
 
+/// A zero-extended tail or a CRC32C-mismatched trailing frame (from a power loss or unfinished
+/// flush) must be ignored by live-reload without erroring or advancing `mappings_read_to`.
+#[test]
+fn test_live_reload_ignores_zero_extended_and_torn_framed_tail() {
+    let cases: [(&str, Vec<u8>); 2] = [
+        ("zero-extended tail", vec![0u8; 16]),
+        ("torn CRC32C frame", {
+            let mut torn = Vec::new();
+            torn.push(7); // MAPPING_FRAME_TAG
+            torn.extend_from_slice(&13u32.to_le_bytes());
+            torn.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+            torn.extend_from_slice(&[0u8; 13]);
+            torn
+        }),
+    ];
+
+    for (label, tail) in cases {
+        let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+        let mut mutable = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        insert(&mut mutable, 100.into(), 0, 10);
+        insert(&mut mutable, 200.into(), 1, 11);
+        flush(&mutable);
+
+        let mut read_only = ReadOnlyTracker::open(&MmapFs, segment_dir.path(), None).unwrap();
+        let complete_len = read_only.mappings_read_to;
+        assert!(complete_len > 0, "{label}");
+
+        let mappings_file_path = mappings_path(segment_dir.path());
+        {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&mappings_file_path)
+                .unwrap();
+            file.write_all(&tail).unwrap();
+        }
+
+        let result = reload(&mut read_only, None);
+        assert_eq!(result, LiveReloadResult::default(), "{label}");
+        assert_eq!(read_only.mappings_read_to, complete_len, "{label}");
+
+        // Writer's next flush truncates the torn tail and writes a larger valid frame so MmapFile
+        // grows monotonically (off Windows, where truncating a mapped file is forbidden).
+        #[cfg(not(target_os = "windows"))]
+        {
+            insert(&mut mutable, 300.into(), 2, 12);
+            insert(&mut mutable, 400.into(), 3, 13);
+            flush(&mutable);
+
+            let result = reload(&mut read_only, None);
+            assert_eq!(result.inserted, vec![2, 3], "{label}");
+            assert_eq!(result.deleted, Vec::<PointOffsetType>::new(), "{label}");
+            assert_in_sync(&read_only, &mutable);
+        }
+    }
+}
+
 /// A partially-written trailing versions entry (a u64 that isn't fully flushed) must be ignored
 /// rather than producing a corrupt version or an error.
 #[test]

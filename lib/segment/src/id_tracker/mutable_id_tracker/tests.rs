@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use super::MutableIdTracker;
 use super::change::{MappingChange, read_entry, write_entry};
-use super::mappings_storage::{load_mappings, mappings_path, read_mappings, read_mappings_iter};
+use super::mappings_storage::{
+    LoadedMappings, load_mappings, mappings_path, read_mappings, read_mappings_iter,
+};
 use super::versions_storage::{
     VERSION_ELEMENT_SIZE, load_versions, store_version_changes, versions_path,
 };
@@ -332,8 +334,17 @@ fn test_point_mappings_deserializing_special() {
         0
     );
 
-    // Corrupt if reading invalid type byte
+    // All-zero file (e.g. ext4 zero-extended tail from an unfinished first flush) loads as empty
     let buf = Cursor::new(b"\x00");
+    assert_eq!(
+        read_mappings(buf, None, |_| true)
+            .unwrap()
+            .total_point_count(),
+        0
+    );
+
+    // Corrupt if reading invalid non-zero type byte
+    let buf = Cursor::new(b"\xff");
     assert!(
         read_mappings(buf, None, |_| true)
             .unwrap_err()
@@ -939,4 +950,228 @@ fn relocation_without_persisted_version_keeps_previous_copy() {
     assert_eq!(id_tracker.available_point_count(), 2);
     assert!(id_tracker.is_deleted_point(2));
     assert!(id_tracker.is_deleted_point(3));
+}
+
+/// Every prefix truncation AND every ext4-style zero-extended tail across a newly appended
+/// CRC32C-framed batch must recover cleanly to the exact previous frame boundary without ever
+/// silently applying a torn insert, delete, or versioned delete.
+#[test]
+fn test_framed_mappings_power_loss_sweep() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let victim = PointIdType::NumId(0x0000_0000_0000_002a); // id = 42
+    let target = PointIdType::NumId(0x0000_0001_0000_002a); // shares low 32 bits with `victim`
+    let uuid_point =
+        PointIdType::Uuid(Uuid::parse_str("12345678-1234-5678-9abc-def012345678").unwrap());
+
+    let mappings_file = mappings_path(segment_dir.path());
+    let batch1_len: usize;
+    let pristine: Vec<u8>;
+    {
+        let mut tracker = MutableIdTracker::open_with_delete_versioning(
+            segment_dir.path(),
+            None,
+            DeleteVersioning::Versioned,
+        )
+        .unwrap();
+
+        // Batch 1 (committed)
+        tracker.set_link(victim, 0).unwrap();
+        tracker.set_internal_version(0, 10).unwrap();
+        tracker.set_link(target, 1).unwrap();
+        tracker.set_internal_version(1, 11).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        tracker.versions_flusher()().unwrap();
+        batch1_len = fs::metadata(&mappings_file).unwrap().len() as usize;
+        assert!(batch1_len > 0);
+
+        // Batch 2 (mix of delete sharing low bits with `victim`, versioned delete, and inserts)
+        tracker.drop(target, Some(20)).unwrap();
+        tracker.set_link(uuid_point, 2).unwrap();
+        tracker.set_link(PointIdType::NumId(9999), 3).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        pristine = fs::read(&mappings_file).unwrap();
+        assert!(pristine.len() > batch1_len);
+    }
+
+    // Sweep every single cut point inside batch 2 for both prefix truncation and zero-extended tail
+    for cut in batch1_len..pristine.len() {
+        for zero_extend in [false, true] {
+            let mut mangled = pristine[..cut].to_vec();
+            if zero_extend {
+                mangled.resize(pristine.len(), 0);
+                // If the trailing bytes of `pristine` were already 0x00 (e.g. high bytes of a
+                // small u32 slot), zero-extending produces the intact file itself.
+                if mangled == pristine {
+                    continue;
+                }
+            }
+            fs::write(&mappings_file, &mangled).unwrap();
+
+            let loaded = MutableIdTracker::open(segment_dir.path(), None).unwrap_or_else(|err| {
+                panic!("cut={cut}, zero_extend={zero_extend} must recover cleanly: {err}")
+            });
+
+            // File must be truncated cleanly back to batch 1 boundary
+            assert_eq!(
+                fs::metadata(&mappings_file).unwrap().len() as usize,
+                batch1_len,
+                "cut={cut}, zero_extend={zero_extend} must truncate torn batch 2",
+            );
+            // `victim` must NEVER be silently deleted by a zero-torn Delete(target), and `target`
+            // must remain live at slot 1 since batch 2 did not complete.
+            assert_eq!(
+                loaded.internal_id_with_behavior(victim, DeferredBehavior::WithDeferred),
+                Some(0),
+                "cut={cut}, zero_extend={zero_extend} must preserve victim",
+            );
+            assert_eq!(
+                loaded.internal_id_with_behavior(target, DeferredBehavior::WithDeferred),
+                Some(1),
+                "cut={cut}, zero_extend={zero_extend} must preserve target",
+            );
+            assert_eq!(
+                loaded.internal_id_with_behavior(uuid_point, DeferredBehavior::WithDeferred),
+                None,
+                "cut={cut}, zero_extend={zero_extend} must not expose partial batch 2",
+            );
+        }
+    }
+
+    // Also verify all-zero tail appended after a complete batch (ext4 i_size extended with zeros)
+    let mut with_zero_tail = pristine.clone();
+    with_zero_tail.extend_from_slice(&[0u8; 4096]);
+    fs::write(&mappings_file, &with_zero_tail).unwrap();
+    let mut loaded = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+    assert_eq!(
+        fs::metadata(&mappings_file).unwrap().len() as usize,
+        pristine.len(),
+    );
+    assert_eq!(
+        loaded.internal_id_with_behavior(uuid_point, DeferredBehavior::WithDeferred),
+        Some(2),
+    );
+
+    // Subsequent flushes after truncation must append cleanly and reload
+    loaded.set_link(PointIdType::NumId(10000), 4).unwrap();
+    loaded.set_internal_version(4, 30).unwrap();
+    loaded.mapping_flusher()().unwrap();
+    loaded.versions_flusher()().unwrap();
+    drop(loaded);
+
+    let reopened = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+    assert_eq!(
+        reopened
+            .internal_id_with_behavior(PointIdType::NumId(10000), DeferredBehavior::WithDeferred),
+        Some(4),
+    );
+}
+
+/// Bit-flip corruption inside a committed frame followed by another frame must fail loudly
+/// instead of silently truncating acknowledged entries after it.
+#[test]
+fn test_framed_mappings_mid_file_crc_corruption_errors() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mappings_file = mappings_path(segment_dir.path());
+
+    let frame1_len: usize;
+    {
+        let mut tracker = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        tracker.set_link(PointIdType::NumId(1), 0).unwrap();
+        tracker.set_internal_version(0, 1).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        tracker.versions_flusher()().unwrap();
+        frame1_len = fs::metadata(&mappings_file).unwrap().len() as usize;
+
+        tracker.set_link(PointIdType::NumId(2), 1).unwrap();
+        tracker.set_internal_version(1, 2).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        tracker.versions_flusher()().unwrap();
+    }
+
+    // Flip a bit inside the first frame's payload (after its 9-byte header)
+    let mut bytes = fs::read(&mappings_file).unwrap();
+    assert!(bytes.len() > frame1_len);
+    bytes[10] ^= 0xFF;
+    fs::write(&mappings_file, &bytes).unwrap();
+
+    let err = MutableIdTracker::open(segment_dir.path(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("CRC32C mismatch"),
+        "expected CRC32C mismatch error, got: {err}",
+    );
+}
+
+/// Pre-upgrade legacy unframed logs that suffered an ext4 power-loss zero-extended tail (including
+/// mid-entry zeroing of an Insert's slot into an already-owned slot, as in #12403) must recover
+/// cleanly without losing previously committed points, while keeping legitimate legacy relinks.
+#[test]
+fn test_legacy_unframed_zero_tail_recovery() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mappings_file = mappings_path(segment_dir.path());
+
+    // Exact #12403 layout:
+    //   Entry 0: legacy InsertNum(point 4420 -> slot 0)
+    //   Entry 1: torn legacy InsertNum(point 4409 -> slot 0, slot bytes zeroed on power loss)
+    //   Tail:    26 zero bytes
+    let mut legacy = Vec::new();
+    write_entry(
+        &mut legacy,
+        MappingChange::Insert(PointIdType::NumId(4420), 0),
+    )
+    .unwrap();
+    let entry0_len = legacy.len() as u64;
+    write_entry(
+        &mut legacy,
+        MappingChange::Insert(PointIdType::NumId(4409), 0),
+    )
+    .unwrap();
+    legacy.extend_from_slice(&[0u8; 26]);
+    fs::write(&mappings_file, &legacy).unwrap();
+
+    let LoadedMappings {
+        mappings,
+        abandoned_relocations: _,
+        read_to,
+    } = load_mappings(&mappings_file, None, |_| true).unwrap();
+    assert_eq!(read_to, entry0_len);
+    assert_eq!(fs::metadata(&mappings_file).unwrap().len(), entry0_len);
+    assert_eq!(
+        mappings
+            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly,),
+        Some(0),
+    );
+    assert_eq!(
+        mappings
+            .internal_id_with_behavior(&PointIdType::NumId(4409), DeferredBehavior::VisibleOnly,),
+        None,
+    );
+
+    // A legitimate legacy relink of the SAME external_id back to its own slot before a zero tail
+    // must NOT be treated as a slot collision.
+    let mut relink_legacy = Vec::new();
+    write_entry(
+        &mut relink_legacy,
+        MappingChange::Insert(PointIdType::NumId(4420), 0),
+    )
+    .unwrap();
+    write_entry(
+        &mut relink_legacy,
+        MappingChange::Insert(PointIdType::NumId(4420), 0),
+    )
+    .unwrap();
+    let valid_len = relink_legacy.len() as u64;
+    relink_legacy.extend_from_slice(&[0u8; 16]);
+    fs::write(&mappings_file, &relink_legacy).unwrap();
+
+    let LoadedMappings {
+        mappings,
+        abandoned_relocations: _,
+        read_to,
+    } = load_mappings(&mappings_file, None, |_| true).unwrap();
+    assert_eq!(read_to, valid_len);
+    assert_eq!(
+        mappings
+            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly,),
+        Some(0),
+    );
 }

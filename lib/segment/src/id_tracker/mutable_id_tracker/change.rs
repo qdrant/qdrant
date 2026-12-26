@@ -35,6 +35,30 @@ impl MappingChange {
     }
 }
 
+/// Leading tag byte of a CRC32C-framed batch of [`MappingChange`] entries.
+///
+/// Framed batches are backward-compatible with legacy unframed logs whose entries start with tag
+/// bytes `1..=6` ([`MappingChangeType`]):
+///
+/// ```text
+/// +------------------+------------------+-------------+-------------------------------------+
+/// | tag: u8 (= 0x07) | payload_len: u32 | crc32c: u32 | payload: serialized legacy entries  |
+/// +------------------+------------------+-------------+-------------------------------------+
+/// ```
+///
+/// A frame is always non-empty (`payload_len > 0`), so a zero-filled tail from an unfinished flush
+/// can never decode as a valid frame, and any partial/zeroed byte inside a frame fails CRC32C
+/// instead of silently morphing into a different insert or delete.
+pub(super) const MAPPING_FRAME_TAG: u8 = 7;
+
+/// Size in bytes of a framed batch header (`tag: u8` + `payload_len: u32` + `crc32c: u32`).
+pub(super) const MAPPING_FRAME_HEADER_SIZE: usize =
+    size_of::<u8>() + size_of::<u32>() + size_of::<u32>();
+
+/// Maximum payload size of a single framed batch in bytes, keeping lengths bounded well below
+/// `u32::MAX` while fitting millions of entries in a single frame.
+pub(super) const MAX_MAPPING_FRAME_PAYLOAD: usize = 64 * 1024 * 1024;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum MappingChangeType {
@@ -46,8 +70,10 @@ pub(super) enum MappingChangeType {
     DeleteUuidVersioned = 6,
 }
 
+const _: () = assert!(MappingChangeType::from_byte(MAPPING_FRAME_TAG).is_none());
+
 impl MappingChangeType {
-    const fn from_byte(byte: u8) -> Option<Self> {
+    pub(super) const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             x if x == Self::InsertNum as u8 => Some(Self::InsertNum),
             x if x == Self::InsertUuid as u8 => Some(Self::InsertUuid),
@@ -96,6 +122,17 @@ impl MappingChangeType {
 /// The number of bytes read is returned on successful read.
 pub(super) fn read_entry<R: Read>(reader: &mut R) -> io::Result<(MappingChange, u64)> {
     let change_type = reader.read_u8()?;
+    read_entry_with_tag(change_type, reader)
+}
+
+/// Deserialize a single mapping change entry whose leading `change_type` byte has already been
+/// read from `reader`.
+///
+/// The returned byte count includes the leading `change_type` byte.
+pub(super) fn read_entry_with_tag<R: Read>(
+    change_type: u8,
+    reader: &mut R,
+) -> io::Result<(MappingChange, u64)> {
     let change_type = MappingChangeType::from_byte(change_type).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -151,6 +188,49 @@ pub(super) fn read_entry<R: Read>(reader: &mut R) -> io::Result<(MappingChange, 
             ))
         }
     }
+}
+
+/// Encode `changes` as one or more CRC32C-framed batches into `out`.
+///
+/// Nothing is appended if `changes` is empty, preserving the invariant that every frame carries a
+/// non-empty payload.
+pub(super) fn encode_framed_changes(
+    changes: &[MappingChange],
+    out: &mut Vec<u8>,
+) -> OperationResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+
+    let mut idx = 0;
+    while idx < changes.len() {
+        let header_start = out.len();
+        out.push(MAPPING_FRAME_TAG);
+        out.extend_from_slice(&[0u8; size_of::<u32>() * 2]);
+        let payload_start = out.len();
+
+        while idx < changes.len() {
+            let entry_size = changes[idx].change_type().operation_size();
+            let current_payload_len = out.len() - payload_start;
+            if current_payload_len > 0
+                && current_payload_len + entry_size > MAX_MAPPING_FRAME_PAYLOAD
+            {
+                break;
+            }
+            write_entry(&mut *out, changes[idx])?;
+            idx += 1;
+        }
+
+        let payload = &out[payload_start..];
+        debug_assert!(!payload.is_empty());
+        let payload_len = u32::try_from(payload.len()).expect("frame payload fits in u32");
+        let crc = crc32c::crc32c(payload);
+
+        out[header_start + 1..header_start + 5].copy_from_slice(&payload_len.to_le_bytes());
+        out[header_start + 5..header_start + 9].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    Ok(())
 }
 
 /// Serialize a single mapping change and write it into the given writer
