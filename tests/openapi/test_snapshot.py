@@ -587,6 +587,30 @@ def test_snapshot_upload_is_stored(collection_name):
     assert uploaded == snapshot
 
 
+@pytest.mark.parametrize("sparse_vectors", [None, {"other": {}}, {"sparse-text": {"modifier": "idf"}}])
+def test_snapshot_upload_rejects_incompatible_sparse_vectors(collection_name, on_disk_vectors, sparse_vectors):
+    snapshot = _download_snapshot(collection_name, _create_snapshot(collection_name))
+
+    # Keep the dense vector identical so only the sparse configuration differs.
+    drop_collection(collection_name)
+    response = request_with_validation(
+        api='/collections/{collection_name}',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        body={
+            "vectors": {"size": 4, "distance": "Dot", "on_disk": on_disk_vectors},
+            "sparse_vectors": sparse_vectors,
+        },
+    )
+    assert response.ok
+
+    response = _upload_snapshot(collection_name, snapshot, 'incompatible.snapshot', priority='snapshot')
+    assert response.status_code == 400
+    assert 'Snapshot is not compatible with existing collection' in response.text
+    assert 'sparse vectors' in response.text
+    assert 'incompatible.snapshot' not in _list_snapshots(collection_name)
+
+
 def test_upload_snapshot_with_invalid_config_is_bad_request(collection_name):
     import json
 

@@ -270,6 +270,18 @@ pub(super) async fn recover_from_snapshot_data(
             state.config.params.vectors, snapshot_config.params.vectors
         )));
     }
+    // Compare the ordered entries so an omitted sparse config and an empty map agree.
+    let snapshot_sparse = &snapshot_config.params.sparse_vectors;
+    let collection_sparse = &state.config.params.sparse_vectors;
+    if snapshot_sparse
+        .iter()
+        .flatten()
+        .ne(collection_sparse.iter().flatten())
+    {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection sparse vectors: {collection_sparse:?} Snapshot sparse vectors: {snapshot_sparse:?}"
+        )));
+    }
     // Check shard number
     if snapshot_config.params.shard_number != state.config.params.shard_number {
         return Err(StorageError::bad_input(format!(
