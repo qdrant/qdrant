@@ -6,6 +6,7 @@ mod continuous_snapshot_test;
 mod create_shard_key_test;
 mod distance_matrix_test;
 mod grouping_test;
+mod listener_promotion_test;
 mod lookup_test;
 mod missing_shard_dir_test;
 mod multi_vec_test;
