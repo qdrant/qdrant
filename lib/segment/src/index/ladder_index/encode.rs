@@ -31,8 +31,8 @@ pub struct Encoder<'a, V, I> {
     /// On the directions of `final_coder`.
     pub projection: Projection,
     pub stage_bytes: [usize; RECORD_STAGES],
-    /// The point offset at every place of the final records, if that is not the place itself.
-    pub offsets: Option<&'a [PointOffsetType]>,
+    /// The point offset at every place of the final records.
+    pub offsets: &'a [PointOffsetType],
 }
 
 impl<V, I> Encoder<'_, V, I>
@@ -62,17 +62,11 @@ where
                 });
             writer.write_all(finals)?;
             for (place, stages) in (first..).zip(stages.chunks_exact(code_bytes)) {
-                let offset = self.offset_at(place) as usize;
+                let offset = self.offsets[place] as usize;
                 by_offset[offset * code_bytes..][..code_bytes].copy_from_slice(stages);
             }
         }
         Ok(by_offset)
-    }
-
-    /// The point offset at a place of the final records.
-    fn offset_at(&self, place: usize) -> PointOffsetType {
-        self.offsets
-            .map_or(place as PointOffsetType, |offsets| offsets[place])
     }
 
     /// Codes the points at the places from `first` on: a final record of each into `finals`, its stage
@@ -91,7 +85,7 @@ where
         slots.clear();
         vectors.clear();
         for slot in 0..finals.len() / record_bytes {
-            let id = self.offset_at(first + slot);
+            let id = self.offsets[first + slot];
             if !self.indexed[id as usize] {
                 continue;
             }
@@ -115,7 +109,7 @@ where
             let record = &mut finals[slot * record_bytes..(slot + 1) * record_bytes];
             let (codes, tail) = record.split_at_mut(self.final_coder.code_bytes());
             let cells = self.final_coder.encode(along, codes);
-            let id = self.offset_at(first + slot);
+            let id = self.offsets[first + slot];
             let point = self
                 .id_tracker
                 .external_id(id)

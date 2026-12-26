@@ -2,25 +2,23 @@
 
 use std::cell::OnceCell;
 use std::ops::Range;
-use std::rc::Rc;
 
 use common::bitvec::BitVec;
 use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UniversalRead};
 
-use super::cells::{Budget, Cells, Listed};
-use super::config::PointMap;
+use super::cells::{Budget, Listed};
 use super::data::LadderData;
-use super::env::{FinalNesting, LadderFilterKnobs, LadderSearchKnobs};
-use super::matching::{Ask, pick_finals};
-use super::pca::dot;
-use super::search::{Candidates, FilterPlanKind, LeafChoice, LeafFilter, NO_RECORD, REQUEST_BYTES};
+use super::env::LadderSearchKnobs;
+use super::matching::Ask;
+use super::search::{Arena, Candidates, FilterPlanKind, LeafChoice, LeafFilter, REQUEST_BYTES};
 use crate::common::operation_error::{OperationError, OperationResult};
 
-/// The final records of all points are read if that takes at most this many times the requests for
-/// those of the best points alone.
-const NARROW_REQUESTS: usize = 3;
+/// The stage codes of so few points are read by offset if that takes at most [`FEW_REQUESTS`] times
+/// the requests for the final records of the best: looking for the records near the query saves little.
+const FEW_POINTS: usize = 5_000;
+const FEW_REQUESTS: usize = 3;
 
 /// The stage codes of listed points and of those between them are read at once if there are at most so
 /// many codes to a point of the list. In a small segment those of any filter would be, and most of it.
@@ -30,55 +28,29 @@ const MOST_CODES_PER_POINT: usize = 4;
 const POOL_PER_WANTED: usize = 4;
 
 /// How a search among listed points goes.
-pub(super) enum PointsPlan<'a> {
-    /// The points are few, or a few runs of them, and their final records are at their offsets: these
-    /// are read, whatever their leaves.
-    Finals(Vec<PointOffsetType>),
+pub(super) enum PointsPlan {
     /// The points are few, or lie in fewer runs of offsets than there are leaves to probe, or near each
     /// other: their stage codes are read by offset, then the final records of the best.
     Codes(ListedCodes),
-    /// The points are scattered, and their records are known. Every query reads the records of the
-    /// points that are likely near it.
-    Records(ListedRecords<'a>),
-    /// As the one before, in an index that does not know the records. Every query probes the
-    /// leaves that hold the points, or reads the stage codes of the points of the best leaves by
-    /// offset.
-    Leaves(ListedPoints),
+    /// The points are scattered. Every query reads the records of the points that are likely near it.
+    Records(ListedRecords),
 }
 
 /// The points of a filter, and their stage codes once a query has read them.
 pub(super) struct ListedCodes {
     /// Ascending offsets.
     points: Vec<PointOffsetType>,
-    codes: OnceCell<Rc<Vec<u8>>>,
+    codes: OnceCell<Vec<u8>>,
 }
 
 /// The points of a filter, and where their records are.
-pub(super) struct ListedRecords<'a> {
-    pub(super) cells: &'a Cells,
+pub(super) struct ListedRecords {
     pub(super) listed: Listed,
     /// The points by offset.
     bits: BitVec,
     /// Points of the filter whose chances are estimated.
     pub(super) pool: usize,
     pub(super) budget: Budget,
-}
-
-/// The points of a filter, and where they are among the leaves.
-pub(super) struct ListedPoints {
-    /// Ascending offsets.
-    points: Vec<PointOffsetType>,
-    /// The same by offset.
-    bits: BitVec,
-    /// Points of the filter in every leaf, by their own leaf.
-    leaf_points: Vec<u32>,
-    /// Points of the filter a query wants in the leaves it probes, and the most leaves it probes.
-    target: usize,
-    max_leaves: usize,
-    /// Stage codes of single points a query reads at most.
-    point_requests: usize,
-    /// Copies of points of the filter that a leaf holds on top of its own points, on average.
-    copies_per_leaf: f64,
 }
 
 /// What a search may read.
@@ -114,156 +86,79 @@ impl<S: UniversalRead> LadderData<S> {
         top: usize,
         passing: f64,
         knobs: &LadderSearchKnobs,
-        filter_knobs: &LadderFilterKnobs,
         limits: &Limits,
-    ) -> OperationResult<PointsPlan<'_>> {
-        // What picks the records to read, in an index that knows those of the points
-        let cells = match self.config.point_map {
-            PointMap::Records => self.cells.as_ref().filter(|_| knobs.cell_pool > 0),
-            PointMap::Leaves => None,
-        };
+    ) -> OperationResult<PointsPlan> {
         let candidates = (top as f64 / passing).ceil() as usize;
-        let narrow_points = filter_knobs.narrow_bytes / self.config.final_record_bytes();
-        let narrow_requests = knobs
-            .final_count(candidates)
-            .saturating_mul(NARROW_REQUESTS);
-        let narrow = match self.config.final_nesting {
-            FinalNesting::SelfContained => {
-                points.len() <= narrow_points
-                    && (cells.is_none() || runs(&points).len() <= narrow_requests)
-            }
-            // A final record cannot be scored without the stage codes of its point
-            FinalNesting::InStageRecords => false,
-        };
-        if narrow {
-            return Ok(if self.sorted_blocks.leave_out(&points) {
-                PointsPlan::Finals(points)
-            } else {
-                // The places of their final records are with their stage codes
-                PointsPlan::Codes(ListedCodes {
-                    points,
-                    codes: OnceCell::new(),
-                })
-            });
-        }
-        let matches = ((points.len() as f64 * passing) as usize).max(1);
-        let probe = limits.wanted_leaves(matches).min(limits.most_leaves);
-        let bits_of = |points: &[PointOffsetType]| {
-            let mut bits = BitVec::repeat(false, self.config.final_slots);
-            for &id in points {
-                bits.set(id as usize, true);
-            }
-            bits
-        };
-        let few_runs = |most: usize| points.len() <= limits.by_codes && runs(&points).len() <= most;
-        // As the points of a tenant that pass another condition too. The codes between them are read
-        // along if they are not most of what is read, and if the leaves would take twice as much: a
-        // search seldom reads all of those
-        let are_near = || {
-            let spans = self.spans_of_codes(&points);
-            let codes: usize = spans
-                .iter()
-                .map(|span| offsets(&points[span.clone()]).len())
-                .sum();
-            let price = codes * self.config.point_code_bytes() + spans.len() * REQUEST_BYTES;
-            codes <= limits.by_codes.min(points.len() * MOST_CODES_PER_POINT)
-                && price <= probe * limits.leaf_price / 2
-        };
-        // The records are looked up in a map of all points: not for a few runs of them, whose stage
-        // codes take as few requests
-        if let Some(cells) = cells
-            && !few_runs(limits.base_probe)
-            && !are_near()
-            && let Some(records) = self.records_of_points(&points)?
+        let runs = run_count(&points);
+        let few_requests = knobs.final_count(candidates).saturating_mul(FEW_REQUESTS);
+        if (points.len() <= FEW_POINTS && runs <= few_requests)
+            || (points.len() <= limits.by_codes && runs <= limits.base_probe)
+            || self.are_near(&points, passing, limits)
         {
-            return Ok(PointsPlan::Records(ListedRecords {
-                cells,
-                listed: Listed::new(records, cells),
-                bits: bits_of(&points),
-                // Of the points of the filter as many as the first look of a search without one is
-                // at
-                pool: limits
-                    .base_probe
-                    .saturating_mul(limits.leaf_points_mean)
-                    .saturating_mul(knobs.cell_pool)
-                    .max(candidates.saturating_mul(POOL_PER_WANTED)),
-                budget: limits.listed,
-            }));
-        }
-        if few_runs(probe.max(filter_knobs.point_requests)) || are_near() {
             return Ok(PointsPlan::Codes(ListedCodes {
                 points,
                 codes: OnceCell::new(),
             }));
         }
-        let mut leaf_points = vec![0u32; self.config.leaf_count];
-        for leaf in self.leaves_of(&points)?.flatten() {
-            if let Some(count) = leaf_points.get_mut(leaf) {
-                *count += 1;
-            }
+        let records = self.records_of_points(&points)?;
+        let mut bits = BitVec::repeat(false, self.config.final_slots);
+        for &id in &points {
+            bits.set(id as usize, true);
         }
-        let copies = self.config.record_count.saturating_sub(limits.indexed);
-        let copies_per_leaf = copies as f64 / self.config.leaf_count.max(1) as f64
-            * (points.len() as f64 / limits.indexed as f64);
-        // As many points of the filter as a search without one sees points
-        let target = limits.base_probe.saturating_mul(limits.leaf_points_mean);
-        Ok(PointsPlan::Leaves(ListedPoints {
-            bits: bits_of(&points),
-            points,
-            leaf_points,
-            target: (target as f64 / passing).ceil() as usize,
-            max_leaves: limits.most_leaves,
-            point_requests: filter_knobs.point_requests,
-            copies_per_leaf,
+        Ok(PointsPlan::Records(ListedRecords {
+            listed: Listed::new(records, &self.cells),
+            bits,
+            // Of the points of the filter as many as the first look of a search without one is at
+            pool: limits
+                .base_probe
+                .saturating_mul(limits.leaf_points_mean)
+                .saturating_mul(knobs.cell_pool)
+                .max(candidates.saturating_mul(POOL_PER_WANTED)),
+            budget: limits.listed,
         }))
+    }
+
+    /// Whether `points` are near each other, as those of a tenant that pass another condition too. The
+    /// codes between them are read along if they are not most of what is read, and if the leaves would
+    /// take twice as much: a search seldom reads all of those.
+    fn are_near(&self, points: &[PointOffsetType], passing: f64, limits: &Limits) -> bool {
+        let spans = self.spans_of_codes(points);
+        let codes: usize = spans
+            .iter()
+            .map(|span| offsets(&points[span.clone()]).len())
+            .sum();
+        let price = codes * self.config.point_code_bytes() + spans.len() * REQUEST_BYTES;
+        let matches = ((points.len() as f64 * passing) as usize).max(1);
+        let leaves = limits.wanted_leaves(matches).min(limits.most_leaves);
+        codes <= limits.by_codes.min(points.len() * MOST_CODES_PER_POINT)
+            && price <= leaves * limits.leaf_price / 2
     }
 
     /// Points to score from their final codes for the `top` nearest to `query` among those of
     /// `plan`, in no order.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn listed_candidates(
         &self,
-        plan: &PointsPlan<'_>,
+        plan: &PointsPlan,
         query: &[f32],
         top: usize,
         knobs: &LadderSearchKnobs,
         is_deleted: impl Fn(PointOffsetType) -> bool,
         ask: Option<Ask<'_>>,
     ) -> OperationResult<(FilterPlanKind, Candidates)> {
-        let (kind, candidates) = match plan {
-            // No stage codes: the final codes of this plan are self-contained
-            PointsPlan::Finals(points) => {
-                let points = points
-                    .iter()
-                    .map(|&id| (0.0, id, NO_RECORD))
-                    .collect::<Vec<_>>();
-                let count = points.len();
-                let (picked, passing) = pick_finals(points, count, ask)?;
-                let candidates = Candidates {
-                    arena: Rc::default(),
-                    stride: 0,
-                    skip: 0,
-                    picked,
-                    passing,
-                };
-                (FilterPlanKind::Points, candidates)
-            }
+        match plan {
             PointsPlan::Codes(ListedCodes { points, codes }) => {
                 let codes = match codes.get() {
-                    Some(codes) => codes.clone(),
+                    Some(codes) => codes,
                     None => {
                         let read = self.codes_of_points(points)?;
-                        codes.get_or_init(|| Rc::new(read)).clone()
+                        codes.get_or_init(|| read)
                     }
                 };
-                (
-                    FilterPlanKind::PointCodes,
-                    self.point_candidates(query, top, knobs, points, codes, ask)?,
-                )
+                let candidates = self.point_candidates(query, top, knobs, points, codes, ask)?;
+                Ok((FilterPlanKind::PointCodes, candidates))
             }
-            PointsPlan::Records(listed) => (
-                FilterPlanKind::Records,
-                self.candidates(
+            PointsPlan::Records(listed) => {
+                let candidates = self.candidates(
                     query,
                     top,
                     LeafChoice::Records(listed),
@@ -271,107 +166,10 @@ impl<S: UniversalRead> LadderData<S> {
                     is_deleted,
                     LeafFilter::Points(&listed.bits),
                     ask,
-                )?,
-            ),
-            PointsPlan::Leaves(listed) => {
-                let (leaves, covered) = self.leaves_with_points(
-                    query,
-                    &listed.leaf_points,
-                    listed.target,
-                    listed.max_leaves,
-                );
-                let by_offset = listed.point_requests.min(listed.points.len());
-                // Points of the filter in these leaves: their own and, about, copies of others
-                let in_leaves = covered + (leaves.len() as f64 * listed.copies_per_leaf) as usize;
-                if covered < listed.target && in_leaves < by_offset {
-                    // The leaves within the budget hold fewer of the points than a read by
-                    // offset reaches
-                    let best = self.points_of_best_leaves(query, &listed.points, by_offset)?;
-                    let codes = Rc::new(self.codes_of_points(&best)?);
-                    (
-                        FilterPlanKind::RankedPoints,
-                        self.point_candidates(query, top, knobs, &best, codes, ask)?,
-                    )
-                } else {
-                    (
-                        FilterPlanKind::Leaves,
-                        self.candidates(
-                            query,
-                            top,
-                            LeafChoice::These(leaves),
-                            knobs,
-                            is_deleted,
-                            LeafFilter::Points(&listed.bits),
-                            ask,
-                        )?,
-                    )
-                }
-            }
-        };
-        Ok((kind, candidates))
-    }
-
-    /// The leaves that hold points of a filter, the best for `query` first: as many as hold
-    /// `target` of the points, `max_leaves` at most. `leaf_points` counts the points of the
-    /// filter in every leaf. Returns the leaves and the points of the filter they hold. Reads
-    /// nothing.
-    fn leaves_with_points(
-        &self,
-        query: &[f32],
-        leaf_points: &[u32],
-        target: usize,
-        max_leaves: usize,
-    ) -> (Vec<u32>, usize) {
-        let max_leaves = max_leaves.max(1);
-        let dots = self.coder.dots(query, self.router.dirs());
-        let scores = self.router.scores(&dots, dot(query, self.coder.mean()));
-        let mut ranked: Vec<(f32, u32)> = leaf_points
-            .iter()
-            .zip(&scores)
-            .enumerate()
-            .filter(|&(_, (&points, _))| points > 0)
-            .map(|(leaf, (_, &score))| (score, leaf as u32))
-            .collect();
-        if max_leaves < ranked.len() {
-            ranked.select_nth_unstable_by(max_leaves - 1, |a, b| b.0.total_cmp(&a.0));
-            ranked.truncate(max_leaves);
-        }
-        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let mut leaves = Vec::new();
-        let mut covered = 0usize;
-        for (_, leaf) in ranked {
-            leaves.push(leaf);
-            covered += leaf_points[leaf as usize] as usize;
-            if covered >= target {
-                break;
+                )?;
+                Ok((FilterPlanKind::Records, candidates))
             }
         }
-        (leaves, covered)
-    }
-
-    /// The `count` of `points` whose own leaves rank best for `query`, by ascending offset.
-    /// Reads nothing but, once, the map of points to leaves.
-    fn points_of_best_leaves(
-        &self,
-        query: &[f32],
-        points: &[PointOffsetType],
-        count: usize,
-    ) -> OperationResult<Vec<PointOffsetType>> {
-        let count = count.max(1);
-        let dots = self.coder.dots(query, self.router.dirs());
-        let scores = self.router.scores(&dots, dot(query, self.coder.mean()));
-        let mut ranked: Vec<(f32, PointOffsetType)> = points
-            .iter()
-            .zip(self.leaves_of(points)?)
-            .filter_map(|(&id, leaf)| Some((*scores.get(leaf?)?, id)))
-            .collect();
-        if count < ranked.len() {
-            ranked.select_nth_unstable_by(count - 1, |a, b| b.0.total_cmp(&a.0));
-            ranked.truncate(count);
-        }
-        let mut best: Vec<PointOffsetType> = ranked.into_iter().map(|(_, id)| id).collect();
-        best.sort_unstable();
-        Ok(best)
     }
 
     /// The places in `points`, ascending offsets, of those whose stage codes are read at once: the
@@ -411,60 +209,38 @@ impl<S: UniversalRead> LadderData<S> {
         Ok(codes)
     }
 
-    /// The best of `points` by their stage codes `arena`, that pass what there is to `ask`. Reads
-    /// nothing but the answers.
+    /// The best of `points` by their stage codes, that pass what there is to `ask`. Reads nothing but
+    /// the answers.
     fn point_candidates(
         &self,
         query: &[f32],
         top: usize,
         knobs: &LadderSearchKnobs,
         points: &[PointOffsetType],
-        arena: Rc<Vec<u8>>,
+        codes: &[u8],
         ask: Option<Ask<'_>>,
     ) -> OperationResult<Candidates> {
-        let stride = self.config.point_code_bytes();
-        let skip = self.config.place_bytes();
-        let [stage0_bytes, _] = self.config.stage_bytes;
+        let arena = Arena {
+            bytes: codes,
+            stride: self.config.point_code_bytes(),
+            skip: 0,
+        };
         let dots = self.coder.dots(query, self.coder.coded());
         let codes = self.coder.query(query, &dots);
-        // First stage for every point, second for the best of the first
-        let mut first: Vec<(f32, PointOffsetType, u32)> = arena
-            .chunks_exact(stride)
+        let first: Vec<(f32, PointOffsetType, u32)> = (0u32..)
             .zip(points)
-            .enumerate()
-            .map(|(index, (record, &id))| {
-                (
-                    codes.est1(&record[skip..][..stage0_bytes]),
-                    id,
-                    index as u32,
-                )
-            })
+            .map(|(index, &id)| (codes.est1(self.stages(&arena, index)[0]), id, index))
             .collect();
         let thinned = ask.as_ref().map_or(1.0, |ask| 1.0 / ask.passing);
         let second_count = (knobs.second_count(top) as f64 * thinned).ceil() as usize;
-        if second_count < first.len() {
-            first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
-            first.truncate(second_count);
-        }
-        let second_stage = self.coder.second_stage(&codes);
-        let scored: Vec<(f32, PointOffsetType, u32)> = first
-            .into_iter()
-            .map(|(_, id, index)| {
-                let stages = &arena[index as usize * stride..][skip..stride];
-                let (stage0, stage1) = stages.split_at(stage0_bytes);
-                let estimate = second_stage.estimate(stage0, stage1);
-                (estimate, id, index)
-            })
-            .collect();
-        let final_count = knobs.final_count(top);
-        let (picked, passing) = pick_finals(scored, final_count, ask)?;
-        Ok(Candidates {
-            arena,
-            stride,
-            skip,
-            picked,
-            passing,
-        })
+        self.best_candidates(
+            &codes,
+            &arena,
+            first,
+            second_count,
+            knobs.final_count(top),
+            ask,
+        )
     }
 }
 
@@ -493,7 +269,7 @@ pub(super) fn offsets(points: &[PointOffsetType]) -> Range<usize> {
 }
 
 /// `(first place, points)` of every run of consecutive offsets in the ascending `points`.
-pub(super) fn runs(points: &[PointOffsetType]) -> Vec<(usize, usize)> {
+fn runs(points: &[PointOffsetType]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (place, &id) in points.iter().enumerate() {
         match runs.last_mut() {
@@ -504,6 +280,12 @@ pub(super) fn runs(points: &[PointOffsetType]) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// Runs of consecutive offsets in the ascending `points`.
+fn run_count(points: &[PointOffsetType]) -> usize {
+    let ends = points.windows(2).filter(|pair| pair[1] != pair[0] + 1);
+    ends.count() + usize::from(!points.is_empty())
 }
 
 #[cfg(test)]
@@ -520,5 +302,9 @@ mod tests {
         assert_eq!(offsets(&points), 3..41);
         assert_eq!(offsets(&points[5..]), 40..41);
         assert_eq!(offsets(&[]), 0..0);
+        assert_eq!(runs(&points), [(0, 2), (2, 1), (3, 1), (4, 1), (5, 1)]);
+        assert_eq!(run_count(&points), 5);
+        assert_eq!(run_count(&points[..2]), 1);
+        assert_eq!(run_count(&[]), 0);
     }
 }

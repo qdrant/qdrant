@@ -10,18 +10,16 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use rayon::prelude::*;
 
-use super::cells::{Divided, divide};
+use super::cells::{CELL_RECORDS, Divided, divide};
 use super::codes::Coder;
 use super::config::{
-    FINAL_TAIL_BYTES, LADDER_CELLS_FILE, LADDER_CENTROIDS_FILE, LADDER_CODER_FILE,
-    LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE,
-    LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE, LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES,
-    PointMap, RECORD_ID_BYTES, RECORD_STAGES,
+    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
+    LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_RECORDS_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES, RECORD_ID_BYTES, RECORD_STAGES,
 };
 use super::encode::Encoder;
-use super::env::{FinalNesting, cell_records, final_bits, final_nested};
-use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
-use super::final_order::{FinalOrder, Places};
+use super::final_code::FinalCoder;
+use super::final_order::Places;
 use super::leaves::{Leaves, lay_out};
 use super::pca::pca;
 use super::points::StoragePoints;
@@ -52,7 +50,6 @@ pub(super) fn build_ladder<V, I>(
     vector_storage: &V,
     id_tracker: &I,
     blocks: &[Range<PointOffsetType>],
-    kept_block_bytes: usize,
     stopped: &AtomicBool,
 ) -> OperationResult<LadderConfig>
 where
@@ -91,18 +88,7 @@ where
     // Mean and principal directions, then the coders over them
     let pca = pca(&points, PCA_SAMPLE, SEED);
     let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
-    let final_bits = final_bits().clamp(MIN_FINAL_BITS, MAX_FINAL_BITS);
-    let final_nesting = final_nested();
-    let final_coder = FinalCoder::new(
-        pca.mean.clone(),
-        pca.dirs.clone(),
-        &pca.eig,
-        final_bits,
-        match final_nesting {
-            FinalNesting::InStageRecords => coder.levels(RECORD_STAGES - 1),
-            FinalNesting::SelfContained => &[],
-        },
-    );
+    let final_coder = FinalCoder::new(pca.mean.clone(), pca.dirs.clone(), &pca.eig);
     let stage_bytes: [usize; RECORD_STAGES] = std::array::from_fn(|stage| coder.bytes(stage));
     log::debug!(
         "ladder build of {count} vectors: principal directions in {:.1} s, {} of them in the \
@@ -138,28 +124,23 @@ where
 
     let router = Router::build(dim, &centers, &pca.mean, &pca.dirs, coder.tree())
         .map_err(OperationError::service_error)?;
-    let cells = match cell_records() {
-        Some(cell_records) => {
-            let cells_started = Instant::now();
-            let by = Divided {
-                centers: &centers,
-                router: &router,
-                mean: &pca.mean,
-                dirs: &pca.dirs,
-                coded: coder.coded(),
-                tree: coder.tree(),
-                cell_records,
-            };
-            let cells = divide(&points, &mut records, &by, SEED, stopped)?;
-            log::debug!(
-                "ladder build: {} cells in {:.1} s",
-                cells.count(),
-                cells_started.elapsed().as_secs_f64()
-            );
-            Some(cells)
-        }
-        None => None,
+    let cells_started = Instant::now();
+    let by = Divided {
+        centers: &centers,
+        router: &router,
+        mean: &pca.mean,
+        dirs: &pca.dirs,
+        coded: coder.coded(),
+        tree: coder.tree(),
+        cell_records: CELL_RECORDS,
     };
+    let cells = divide(&points, &mut records, &by, SEED, stopped)?;
+    log::debug!(
+        "ladder build: {} cells in {:.1} s",
+        cells.count(),
+        cells_started.elapsed().as_secs_f64()
+    );
+    drop(centers);
 
     fs_err::create_dir_all(path)?;
 
@@ -183,15 +164,9 @@ where
     atomic_save(&path.join(LADDER_ROUTER_FILE), |writer| {
         writer.write_all(&router.to_hot_bytes())
     })?;
-    if let Some(cells) = &cells {
-        atomic_save(&path.join(LADDER_CELLS_FILE), |writer| {
-            writer.write_all(&cells.to_bytes())
-        })?;
-    }
-    atomic_save(&path.join(LADDER_CENTROIDS_FILE), |writer| {
-        write_f32s(writer, &centers)
+    atomic_save(&path.join(LADDER_CELLS_FILE), |writer| {
+        writer.write_all(&cells.to_bytes())
     })?;
-    drop(centers);
     // The own record of every point offset
     let mut record_of_slot = vec![u32::MAX; final_slots];
     let mut record = 0u32;
@@ -204,27 +179,22 @@ where
         }
     }
     drop(own_leaf);
-    let point_map = PointMap::Records;
-    atomic_save(&path.join(point_map.file()), |writer| -> io::Result<()> {
-        for record in &record_of_slot {
-            writer.write_all(&record.to_le_bytes())?;
-        }
-        Ok(())
-    })?;
+    atomic_save(
+        &path.join(LADDER_POINT_RECORDS_FILE),
+        |writer| -> io::Result<()> {
+            for record in &record_of_slot {
+                writer.write_all(&record.to_le_bytes())?;
+            }
+            Ok(())
+        },
+    )?;
     // Final codes, external id and version of the points. A search reads them instead of the vector
     // storage and the id tracker.
-    let final_record_bytes = final_coder.code_bytes() + FINAL_TAIL_BYTES;
-    let places = Places::new(
-        &record_of_slot,
-        blocks,
-        kept_block_bytes / final_record_bytes,
-    );
+    let Places {
+        of_offsets: places,
+        offsets,
+    } = Places::new(&record_of_slot, blocks);
     drop(record_of_slot);
-    if let Some(places) = &places {
-        atomic_save(&path.join(LADDER_FINAL_BLOCKS_FILE), |writer| {
-            writer.write_all(&places.sorted.to_bytes())
-        })?;
-    }
     check_process_stopped(stopped)?;
     let encoder = Encoder {
         vector_storage,
@@ -234,27 +204,21 @@ where
         final_coder: &final_coder,
         projection: Projection::new(&pca.dirs, dim),
         stage_bytes,
-        offsets: places.as_ref().map(|places| places.offsets.as_slice()),
+        offsets: &offsets,
     };
     let mut codes = Vec::new();
     atomic_save(&path.join(LADDER_FINAL_FILE), |writer| -> io::Result<()> {
         codes = encoder.write_finals(writer)?;
         Ok(())
     })?;
-    let final_order = match &places {
-        Some(_) => FinalOrder::Places,
-        None => FinalOrder::Offsets,
-    };
-    let places = places.map(|places| places.of_offsets);
+    drop(offsets);
     check_process_stopped(stopped)?;
 
     // The stage codes by point offset, and in the records of the leaves. The place of the final record
     // comes before them
     let code_bytes: usize = stage_bytes.iter().sum();
     let push_codes = |slot: usize, out: &mut Vec<u8>| {
-        if let Some(places) = &places {
-            out.extend_from_slice(&places[slot].to_le_bytes());
-        }
+        out.extend_from_slice(&places[slot].to_le_bytes());
         out.extend_from_slice(&codes[slot * code_bytes..][..code_bytes]);
     };
     atomic_save(
@@ -307,16 +271,10 @@ where
         indexed_vector_count: count,
         leaf_count,
         record_count,
-        // All of them: the final codes take every direction
-        stored_dirs: dim,
         stage_bytes,
-        final_bits,
-        final_nesting,
         final_code_bytes: final_coder.code_bytes(),
         final_slots,
-        cell_count: cells.as_ref().map_or(0, |cells| cells.count()),
-        point_map,
-        final_order,
+        cell_count: cells.count(),
     };
     config.save(&LadderConfig::get_config_path(path))?;
     log::info!(

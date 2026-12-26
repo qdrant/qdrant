@@ -1,6 +1,5 @@
 use std::cell::OnceCell;
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::bitvec::{BitSlice, BitSliceExt as _};
@@ -11,16 +10,14 @@ use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
 use super::cells::{Budget, CellQuery, Chosen, Passes, Passing};
-use super::config::{PLACE_BYTES, RECORD_ID_BYTES};
+use super::codes::QueryCodes;
+use super::config::{PLACE_BYTES, RECORD_ID_BYTES, RECORD_STAGES};
 use super::coverage::coverage_for;
 use super::data::LadderData;
-use super::env::{FinalNesting, LadderSearchKnobs, filter_knobs};
+use super::env::{LadderSearchKnobs, filter_knobs};
 use super::estimates::Estimates;
 use super::final_code::read_tail;
-use super::final_order::FinalOrder;
-use super::matching::{
-    Answers, Ask, Looks, expected_to_ask, first_matching, look_until_enough, pick_finals,
-};
+use super::matching::{Ask, Looks, expected_to_ask, look_until_enough, pick_finals};
 use super::pca::dot;
 use super::points_plan::{Limits, ListedRecords, PointsPlan, offsets, spans};
 use super::split::{DeletedPoints, Known, Split, SplitFilter, has_conditions, split_filter};
@@ -67,22 +64,31 @@ pub(super) enum IdSource {
     Index,
 }
 
-/// For a point without a record in [`Candidates::arena`].
-pub(super) const NO_RECORD: u32 = u32::MAX;
-
 /// What the first read round leaves for the second.
 pub(super) struct Candidates {
-    /// The records read: of the probed leaves, or the stage codes of the points of a filter.
-    pub(super) arena: Rc<Vec<u8>>,
-    /// Bytes of a record in `arena` and where its stage codes start. Before them is the place of the
-    /// final record, if that is not the offset of the point.
+    /// The places of the final records of points, and the points, in no order.
+    placed: Vec<(u32, PointOffsetType)>,
+    /// The share of the best candidates that pass a filter that was asked about them.
+    passing: Option<f64>,
+}
+
+/// Records in RAM: of the probed leaves, or the stage codes of the points of a filter.
+pub(super) struct Arena<'a> {
+    pub(super) bytes: &'a [u8],
+    /// Bytes of a record, and of them those before the place of the final record. The stage codes
+    /// come after it.
     pub(super) stride: usize,
     pub(super) skip: usize,
-    /// Point offset and the index of one of its records in `arena`, in no order. [`NO_RECORD`] for a
-    /// point whose final record is at its offset.
-    pub(super) picked: Vec<(PointOffsetType, u32)>,
-    /// The share of the best candidates that pass a filter that was asked about them.
-    pub(super) passing: Option<f64>,
+}
+
+impl Arena<'_> {
+    /// The place of the final record of the point of record `index`, and its stage codes.
+    fn record(&self, index: u32) -> (u32, &[u8]) {
+        let record = &self.bytes[index as usize * self.stride..][..self.stride];
+        let (place, stages) = record[self.skip..].split_at(PLACE_BYTES);
+        let place = u32::from_le_bytes([place[0], place[1], place[2], place[3]]);
+        (place, stages)
+    }
 }
 
 /// Which points of the probed leaves a filter lets through.
@@ -98,9 +104,7 @@ pub(super) enum LeafFilter<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPlanKind {
     Unfiltered,
-    Points,
     PointCodes,
-    RankedPoints,
     Records,
     Leaves,
     /// The payload index was asked about the best candidates.
@@ -112,11 +116,9 @@ pub enum FilterPlanKind {
     AskedAgain,
 }
 
-const PLAN_KINDS: [FilterPlanKind; 9] = [
+const PLAN_KINDS: [FilterPlanKind; 7] = [
     FilterPlanKind::Unfiltered,
-    FilterPlanKind::Points,
     FilterPlanKind::PointCodes,
-    FilterPlanKind::RankedPoints,
     FilterPlanKind::Records,
     FilterPlanKind::Leaves,
     FilterPlanKind::Asked,
@@ -138,7 +140,7 @@ enum FilterPlan<'a, P> {
     Unfiltered,
     /// The points that pass are listed, or those that pass the conditions worth listing.
     Points {
-        plan: PointsPlan<'a>,
+        plan: PointsPlan,
         rest: Option<Box<YetToAsk<'a, P>>>,
     },
     /// The points are too many to look their records up: more is read, as many times as the filter
@@ -156,32 +158,22 @@ struct YetToAsk<'a, P> {
     points: Vec<PointOffsetType>,
     filter: SplitFilter<'a, P>,
     /// The plan for the points that pass everything, once the other conditions had to be listed.
-    all_listed: OnceCell<PointsPlan<'a>>,
+    all_listed: OnceCell<PointsPlan>,
 }
 
-/// What a look at the index ends with.
-enum Picked {
-    /// Points to score from their final records.
-    Candidates(Candidates),
-    /// Points scored already.
-    Found(Vec<Found>),
-}
-
-/// The leaves a search reads.
+/// What a search reads of the leaves.
 pub(super) enum LeafChoice<'a> {
     /// The best cells, within `budget`: the first look is at `first_leaves` leaves. The best `probe`
-    /// leaves if the index has no cells. The budget wants records that pass the filter of the leaves,
-    /// and the share `passing` of all points does.
+    /// leaves if that is 0, or if no cell is worth it. The budget wants records that pass the filter
+    /// of the leaves, and the share `passing` of all points does.
     Cells {
         probe: usize,
         first_leaves: usize,
         budget: Budget,
         passing: f64,
     },
-    /// These.
-    These(Vec<u32>),
-    /// Not whole leaves but the records of the points of a filter.
-    Records(&'a ListedRecords<'a>),
+    /// The records of the points of a filter.
+    Records(&'a ListedRecords),
 }
 
 /// A point scored from its final record.
@@ -215,10 +207,7 @@ impl<S: UniversalRead> LadderData<S> {
         let leaf_count = self.config.leaf_count;
         if leaf_count == 0 || self.config.record_count == 0 {
             return Ok(Candidates {
-                arena: Rc::default(),
-                stride: self.config.record_bytes(),
-                skip: RECORD_ID_BYTES + self.config.place_bytes(),
-                picked: Vec::new(),
+                placed: Vec::new(),
                 passing: None,
             });
         }
@@ -248,7 +237,6 @@ impl<S: UniversalRead> LadderData<S> {
         };
         let mut care = 1.0;
         let read = match leaves {
-            LeafChoice::These(leaves) => self.records_of_leaves(leaves),
             LeafChoice::Records(listed) => {
                 let chosen = self.listed_records(query, &dots, listed, thinned);
                 care = chosen.care;
@@ -262,7 +250,7 @@ impl<S: UniversalRead> LadderData<S> {
             } => {
                 // Where the filter can be checked in RAM, how much of each cell passes is known
                 let points = match &filter {
-                    LeafFilter::Known(_) if first_leaves > 0 => self.cell_points()?,
+                    LeafFilter::Known(_) if first_leaves > 0 => Some(self.cell_points()?),
                     LeafFilter::Known(_) | LeafFilter::Everything | LeafFilter::Points(_) => None,
                 };
                 let passing_points = points.map(|points| Passing {
@@ -287,7 +275,6 @@ impl<S: UniversalRead> LadderData<S> {
 
         // Neighboring records in one range
         let record_bytes = self.config.record_bytes();
-        let skip = RECORD_ID_BYTES + self.config.place_bytes();
         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(read.len());
         for (start, end) in read {
             if start == end {
@@ -316,22 +303,23 @@ impl<S: UniversalRead> LadderData<S> {
         )?;
 
         // First stage: every record read
-        let [stage0_bytes, stage1_bytes] = self.config.stage_bytes;
+        let arena = Arena {
+            bytes: &arena,
+            stride: record_bytes,
+            skip: RECORD_ID_BYTES,
+        };
         let codes = self.coder.query(query, &dots);
         let mut first: Vec<(f32, PointOffsetType, u32)> = Vec::with_capacity(total_records);
-        for (index, record) in arena.chunks_exact(record_bytes).enumerate() {
-            let (head, stages) = record.split_at(skip);
-            let id = PointOffsetType::from_le_bytes([head[0], head[1], head[2], head[3]]);
-            if !may_return(id) {
-                continue;
+        for (index, record) in (0u32..).zip(arena.bytes.chunks_exact(record_bytes)) {
+            let id = PointOffsetType::from_le_bytes([record[0], record[1], record[2], record[3]]);
+            if may_return(id) {
+                first.push((codes.est1(self.stages(&arena, index)[0]), id, index));
             }
-            first.push((codes.est1(&stages[..stage0_bytes]), id, index as u32));
         }
 
-        // Second stage: the best of the first, one record per point. The copies of a point carry
-        // the same codes, so the best `n` points are among the best `MAX_RECORDS_PER_POINT * n`
-        // records.
-        // Far from the query many points are about as near to it, and the codes tell less
+        // The best of them go on, one record per point. The copies of a point carry the same codes, so
+        // the best `n` points are among the best `MAX_RECORDS_PER_POINT * n` records.
+        // Far from the query many points are about as near to it, and the codes tell less.
         // Of those that are yet to pass a question, as many more
         let second_count = (knobs.second_count(top) as f64 * care * thinned).ceil() as usize;
         let keep = second_count.saturating_mul(MAX_RECORDS_PER_POINT);
@@ -341,31 +329,47 @@ impl<S: UniversalRead> LadderData<S> {
         }
         first.sort_unstable_by_key(|&(_, id, _)| id);
         first.dedup_by_key(|&mut (_, id, _)| id);
+        let final_count = knobs.final_count(top);
+        let final_count =
+            final_count.max(((final_count as f64 * care) as usize).min(CAREFUL_FINALS));
+        self.best_candidates(&codes, &arena, first, second_count, final_count, ask)
+    }
+
+    /// The codes of every stage of the point of record `index`.
+    pub(super) fn stages<'a>(&self, arena: &'a Arena<'_>, index: u32) -> [&'a [u8]; RECORD_STAGES] {
+        let (_, stages) = arena.record(index);
+        let [stage0_bytes, _] = self.config.stage_bytes;
+        let (stage0, stage1) = stages.split_at(stage0_bytes);
+        [stage0, stage1]
+    }
+
+    /// The best points for the final stage: `first` are points with their estimates by the first stage
+    /// and the indexes of their records in `arena`. The best `second_count` of them get an estimate by
+    /// the second, and the best `final_count` of these that pass what there is to `ask` go on.
+    pub(super) fn best_candidates(
+        &self,
+        codes: &QueryCodes,
+        arena: &Arena<'_>,
+        mut first: Vec<(f32, PointOffsetType, u32)>,
+        second_count: usize,
+        final_count: usize,
+        ask: Option<Ask<'_>>,
+    ) -> OperationResult<Candidates> {
         if second_count < first.len() {
             first.select_nth_unstable_by(second_count - 1, |a, b| b.0.total_cmp(&a.0));
             first.truncate(second_count);
         }
-        let second_stage = self.coder.second_stage(&codes);
-        let second: Vec<(f32, PointOffsetType, u32)> = first
-            .iter()
-            .map(|&(_, id, index)| {
-                let stages =
-                    &arena[index as usize * record_bytes + skip..][..stage0_bytes + stage1_bytes];
-                let (stage0, stage1) = stages.split_at(stage0_bytes);
-                let estimate = second_stage.estimate(stage0, stage1);
-                (estimate, id, index)
-            })
-            .collect();
-
-        let final_count = knobs.final_count(top);
-        let final_count =
-            final_count.max(((final_count as f64 * care) as usize).min(CAREFUL_FINALS));
-        let (picked, passing) = pick_finals(second, final_count, ask)?;
+        let second_stage = self.coder.second_stage(codes);
+        for (estimate, _, index) in &mut first {
+            let [stage0, stage1] = self.stages(arena, *index);
+            *estimate = second_stage.estimate(stage0, stage1);
+        }
+        let (picked, passing) = pick_finals(first, final_count, ask)?;
+        let placed = picked
+            .into_iter()
+            .map(|(id, index)| (arena.record(index).0, id));
         Ok(Candidates {
-            arena: Rc::new(arena),
-            stride: record_bytes,
-            skip,
-            picked,
+            placed: placed.collect(),
             passing,
         })
     }
@@ -382,8 +386,8 @@ impl<S: UniversalRead> LadderData<S> {
             .collect()
     }
 
-    /// The cells worth reading for `query` within `budget`. None when there are no cells, when
-    /// `first_leaves` is 0, or when no cell is worth it.
+    /// The cells worth reading for `query` within `budget`. None when `first_leaves` is 0, or when no
+    /// cell is worth it.
     fn best_cells(
         &self,
         query: &[f32],
@@ -392,14 +396,11 @@ impl<S: UniversalRead> LadderData<S> {
         budget: Budget,
         passing: Option<&Passing<'_>>,
     ) -> Chosen {
-        let Some(cells) = &self.cells else {
-            return Chosen::default();
-        };
         if first_leaves == 0 {
             return Chosen::default();
         }
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
-        cells.choose(
+        self.cells.choose(
             &CellQuery {
                 dots,
                 length: dot(query, query).sqrt(),
@@ -418,11 +419,11 @@ impl<S: UniversalRead> LadderData<S> {
         &self,
         query: &[f32],
         dots: &[f32],
-        listed: &ListedRecords<'_>,
+        listed: &ListedRecords,
         thinned: f64,
     ) -> Chosen {
         let leaf_scores = self.router.scores(dots, dot(query, self.coder.mean()));
-        listed.cells.choose_listed(
+        self.cells.choose_listed(
             &CellQuery {
                 dots,
                 length: dot(query, query).sqrt(),
@@ -440,48 +441,17 @@ impl<S: UniversalRead> LadderData<S> {
         )
     }
 
-    /// Scores the points `picked` from their final records. One read round: the records between two
-    /// of them are read along when they take less than another request.
-    ///
-    /// With nested final codes, a point comes with the place of its stage codes among the
-    /// records already read: they hold the top bits of its final codes.
+    /// Scores the candidates from their final records. One read round: the records between two of them
+    /// are read along when they take less than another request.
     fn score_final(&self, query: &[f32], candidates: Candidates) -> OperationResult<Vec<Found>> {
         let Candidates {
-            arena,
-            stride,
-            skip,
-            mut picked,
+            mut placed,
             passing: _,
         } = candidates;
-        let [stage0_bytes, stage1_bytes] = self.config.stage_bytes;
         let record_bytes = self.config.final_record_bytes();
-        let code_bytes = self.config.final_code_bytes;
         let final_query = self.final_coder.query(query);
-        picked.retain(|&(id, _)| (id as usize) < self.config.final_slots);
-        picked.sort_unstable();
-        picked.dedup_by_key(|&mut (id, _)| id);
-        // The place of the final record, the point, and its record in the arena
-        let mut placed: Vec<(u32, PointOffsetType, u32)> = match self.config.final_order {
-            FinalOrder::Offsets => picked
-                .into_iter()
-                .map(|(id, index)| (id, id, index))
-                .collect(),
-            FinalOrder::Places => picked
-                .into_iter()
-                .map(|(id, index)| {
-                    let place = if index == NO_RECORD {
-                        id
-                    } else {
-                        let at = index as usize * stride + skip - PLACE_BYTES;
-                        let place = arena.get(at..).and_then(|rest| rest.first_chunk());
-                        place.map_or(u32::MAX, |place| u32::from_le_bytes(*place))
-                    };
-                    (place, id, index)
-                })
-                .collect(),
-        };
         placed.sort_unstable();
-        let places: Vec<u32> = placed.iter().map(|&(place, _, _)| place).collect();
+        let places: Vec<u32> = placed.iter().map(|&(place, _)| place).collect();
         if let Some(&last) = places.last()
             && last as usize >= self.config.final_slots
         {
@@ -489,10 +459,6 @@ impl<S: UniversalRead> LadderData<S> {
                 "ladder index has no final record at place {last}"
             )));
         }
-        let mut prefixes = match self.config.final_nesting {
-            FinalNesting::InStageRecords => vec![0u8; self.coder.coded()],
-            FinalNesting::SelfContained => Vec::new(),
-        };
         let mut found = Vec::with_capacity(placed.len());
         self.finals
             .read_batch::<Random, u8, Range<usize>, OperationError>(
@@ -509,25 +475,10 @@ impl<S: UniversalRead> LadderData<S> {
                 Random,
                 |span, records| {
                     let first = places[span.start];
-                    for &(place, idx, index) in &placed[span] {
+                    for &(place, idx) in &placed[span] {
                         let record =
                             &records[(place - first) as usize * record_bytes..][..record_bytes];
-                        match self.config.final_nesting {
-                            FinalNesting::InStageRecords => {
-                                let stages = arena
-                                    .get(index as usize * stride + skip..)
-                                    .and_then(|rest| rest.get(..stage0_bytes + stage1_bytes))
-                                    .ok_or_else(|| {
-                                        OperationError::service_error(
-                                            "nested final codes need the leaf record of the point",
-                                        )
-                                    })?;
-                                let (stage0, stage1) = stages.split_at(stage0_bytes);
-                                self.coder.prefixes(&[stage0, stage1], &mut prefixes);
-                            }
-                            FinalNesting::SelfContained => {}
-                        }
-                        let (codes, tail) = record.split_at(code_bytes);
+                        let (code, tail) = record.split_at(self.config.final_code_bytes);
                         // A leaf record or a payload index leads to a place without a point only if
                         // the files disagree
                         let point = read_tail(tail).ok_or_else(|| {
@@ -535,7 +486,7 @@ impl<S: UniversalRead> LadderData<S> {
                                 "ladder index has no final record for point offset {idx}"
                             ))
                         })?;
-                        let score = self.final_coder.estimate(&final_query, &prefixes, codes);
+                        let score = self.final_coder.estimate(&final_query, code);
                         found.push(Found {
                             scored: ScoredPointOffset { idx, score },
                             point,
@@ -680,7 +631,7 @@ where
         points
     };
     let plan_points = |points: Vec<PointOffsetType>, passing: f64| {
-        data.plan_points(points, top, passing, knobs, &filter_knobs, &limits)
+        data.plan_points(points, top, passing, knobs, &limits)
     };
 
     let split: Split;
@@ -709,7 +660,7 @@ where
                 expected,
                 points,
                 to_pass,
-                filter_knobs.wide_answers,
+                filter_knobs.check_bytes,
             )?;
             let listed = if (in_ram || split.checks_every_point) && is_narrow(expected) {
                 Some((payload_index.query_points(filter, &is_stopped)?, None))
@@ -801,7 +752,7 @@ where
                 }
             };
 
-            let (kind, picked) = match &plan {
+            let (kind, candidates) = match &plan {
                 FilterPlan::Unfiltered => {
                     let candidates = data.candidates(
                         dense,
@@ -817,43 +768,22 @@ where
                         LeafFilter::Everything,
                         None,
                     )?;
-                    (FilterPlanKind::Unfiltered, Picked::Candidates(candidates))
+                    (FilterPlanKind::Unfiltered, candidates)
                 }
                 FilterPlan::Points { plan, rest } => {
-                    let look = |plan: &PointsPlan<'_>, ask: Option<Ask<'_>>| {
+                    let look = |plan: &PointsPlan, ask: Option<Ask<'_>>| {
                         data.listed_candidates(plan, dense, top, knobs, is_deleted, ask)
                     };
                     let question = rest
                         .as_ref()
                         .and_then(|rest| Some((rest, rest.filter.asked()?)));
-                    match (question, plan) {
-                        (None, plan) => {
+                    match question {
+                        None => {
                             // The conditions left had to be listed for an earlier query
                             let all_listed = rest.as_ref().and_then(|rest| rest.all_listed.get());
-                            let (kind, candidates) = look(all_listed.unwrap_or(plan), None)?;
-                            (kind, Picked::Candidates(candidates))
+                            look(all_listed.unwrap_or(plan), None)?
                         }
-                        (Some((_, asked)), PointsPlan::Finals(_)) => {
-                            // Scored first: that takes a request for each of a few points at most
-                            let (_, candidates) = look(plan, None)?;
-                            let mut found = data.score_final(dense, candidates)?;
-                            found.sort_unstable_by_key(|found| std::cmp::Reverse(found.scored));
-                            let ids = found.iter().map(|found| found.scored.idx);
-                            let ask = Ask {
-                                filter: &asked.filter,
-                                reads_storage: asked.reads_storage(),
-                                passing: asked.passing(),
-                                least: 0.0,
-                                answers: &mut Answers::default(),
-                            };
-                            let (places, _) = first_matching(ids, top, ask)?;
-                            let found = places.into_iter().map(|place| found[place]).collect();
-                            (FilterPlanKind::AskedOfListed, Picked::Found(found))
-                        }
-                        (
-                            Some((rest, asked)),
-                            PointsPlan::Codes(_) | PointsPlan::Records(_) | PointsPlan::Leaves(_),
-                        ) => {
+                        Some((rest, asked)) => {
                             let (candidates, looks) = look_until_enough(
                                 asked,
                                 rest.points.len(),
@@ -878,7 +808,7 @@ where
                                 Looks::First => FilterPlanKind::AskedOfListed,
                                 Looks::Again => FilterPlanKind::AskedAgain,
                             };
-                            (kind, Picked::Candidates(candidates))
+                            (kind, candidates)
                         }
                     }
                 }
@@ -927,7 +857,7 @@ where
                                 Looks::First => FilterPlanKind::Asked,
                                 Looks::Again => FilterPlanKind::AskedAgain,
                             };
-                            (kind, Picked::Candidates(candidates))
+                            (kind, candidates)
                         }
                         None => {
                             let candidates = all_listed()?.ok_or_else(|| {
@@ -935,16 +865,13 @@ where
                                     "a filter without lists has to be asked about points",
                                 )
                             })?;
-                            (FilterPlanKind::Leaves, Picked::Candidates(candidates))
+                            (FilterPlanKind::Leaves, candidates)
                         }
                     }
                 }
             };
             PLAN_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
-            let mut found = match picked {
-                Picked::Candidates(candidates) => data.score_final(dense, candidates)?,
-                Picked::Found(found) => found,
-            };
+            let mut found = data.score_final(dense, candidates)?;
             found.sort_unstable_by_key(|found| std::cmp::Reverse(found.scored));
             found.truncate(top);
 

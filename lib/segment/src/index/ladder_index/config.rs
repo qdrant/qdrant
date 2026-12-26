@@ -4,8 +4,6 @@ use common::fs::atomic_save_json;
 use common::universal_io::{OkNotFound, UniversalReadFs, read_json_via};
 use serde::{Deserialize, Serialize};
 
-use super::env::FinalNesting;
-use super::final_order::FinalOrder;
 use crate::common::operation_error::OperationResult;
 
 /// Written last by a build, so its presence marks a complete ladder index.
@@ -16,30 +14,21 @@ pub const LADDER_CODER_FILE: &str = "ladder_coder.bin";
 pub const LADDER_LEAVES_FILE: &str = "ladder_leaves.bin";
 /// Table of coded leaf centroids a search ranks the leaves by. Read whole at open.
 pub const LADDER_ROUTER_FILE: &str = "ladder_router.bin";
-/// Leaf centroids as the build computed them. Kept for diagnostics, not read by a search.
-pub const LADDER_CENTROIDS_FILE: &str = "ladder_centroids.bin";
 /// Stage records by leaf. Read by leaf at search.
 pub const LADDER_RECORDS_FILE: &str = "ladder_records.bin";
 /// Stage codes by point offset: what the leaf records hold, for a filter whose points lie in a
 /// few runs of offsets. Read by point at search.
 pub const LADDER_POINT_CODES_FILE: &str = "ladder_point_codes.bin";
-/// Own leaf of every point offset, in an index with [`PointMap::Leaves`]. Read whole by the first
-/// search that needs it, as the next one.
-pub const LADDER_POINT_LEAVES_FILE: &str = "ladder_point_leaves.bin";
-/// Place of the own record of every point offset, in an index with [`PointMap::Records`]: a search
-/// with a listed filter picks the records it reads by it.
+/// Place of the own record of every point offset, `u32::MAX` for an offset without a point: a search
+/// with a listed filter picks the records it reads by it. Read whole by the first search that needs it.
 pub const LADDER_POINT_RECORDS_FILE: &str = "ladder_point_records.bin";
-/// Table of the cells inside the leaves: an unfiltered search picks what it reads by them. Read
-/// whole at open. Absent when the index was built without cells.
+/// Table of the cells inside the leaves: a search picks what it reads by them. Read whole at open.
 pub const LADDER_CELLS_FILE: &str = "ladder_cells.bin";
-/// Final codes, external id and version of the points, in the order [`FinalOrder`] tells. Read by point
-/// at search.
+/// Codes of every principal direction of the points, each point with its external id and version. Read
+/// by place at search.
 pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
-/// The blocks of point offsets whose final records are not at them, in an index with
-/// [`FinalOrder::Places`]. Read whole at open.
-pub const LADDER_FINAL_BLOCKS_FILE: &str = "ladder_final_blocks.bin";
 
-pub const LADDER_FORMAT_VERSION: u32 = 7;
+pub const LADDER_FORMAT_VERSION: u32 = 8;
 
 /// Stages of the coder a record holds.
 pub const RECORD_STAGES: usize = 2;
@@ -50,27 +39,6 @@ pub const PLACE_BYTES: usize = size_of::<u32>();
 /// Bytes after the codes of a final record: the kind of the external id, the id, the version.
 pub const FINAL_TAIL_BYTES: usize = 1 + size_of::<u128>() + size_of::<u64>();
 
-/// What the index knows of the place of a point among the leaves.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PointMap {
-    /// Its own leaf. Indexes built before the records were kept.
-    #[default]
-    Leaves,
-    /// Its own record, which tells the leaf and the cell too.
-    Records,
-}
-
-impl PointMap {
-    /// The file with a `u32` per point offset, `u32::MAX` for an offset without a point.
-    pub fn file(self) -> &'static str {
-        match self {
-            PointMap::Leaves => LADDER_POINT_LEAVES_FILE,
-            PointMap::Records => LADDER_POINT_RECORDS_FILE,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct LadderConfig {
     pub version: u32,
@@ -80,24 +48,14 @@ pub struct LadderConfig {
     pub leaf_count: usize,
     /// Records of all leaves, copies included.
     pub record_count: usize,
-    /// Directions stored in the coder file.
-    pub stored_dirs: usize,
     /// Bytes of each stage in a record.
     pub stage_bytes: [usize; RECORD_STAGES],
-    /// Bits of a direction in the final codes, those the stage records hold included.
-    pub final_bits: usize,
-    pub final_nesting: FinalNesting,
-    /// Bytes of the bits of a point the final file stores.
+    /// Bytes of the final code of a point.
     pub final_code_bytes: usize,
     /// Records of the final file: one per point offset of the storage at build.
     pub final_slots: usize,
-    /// Cells of all leaves; 0 for an index without them.
-    #[serde(default)]
+    /// Cells of all leaves.
     pub cell_count: usize,
-    #[serde(default)]
-    pub point_map: PointMap,
-    #[serde(default)]
-    pub final_order: FinalOrder,
 }
 
 impl LadderConfig {
@@ -109,18 +67,9 @@ impl LadderConfig {
         RECORD_ID_BYTES + self.point_code_bytes()
     }
 
-    /// Bytes of the stage codes of a point, with the place of its final record before them if it has
-    /// one.
+    /// Bytes of the stage codes of a point, after the place of its final record.
     pub fn point_code_bytes(&self) -> usize {
-        self.place_bytes() + self.stage_bytes.iter().sum::<usize>()
-    }
-
-    /// Bytes before the stage codes of a point in the file of these.
-    pub fn place_bytes(&self) -> usize {
-        match self.final_order {
-            FinalOrder::Offsets => 0,
-            FinalOrder::Places => PLACE_BYTES,
-        }
+        PLACE_BYTES + self.stage_bytes.iter().sum::<usize>()
     }
 
     pub fn final_record_bytes(&self) -> usize {
@@ -139,25 +88,20 @@ impl LadderConfig {
     }
 }
 
-/// Files of the ladder index `config` in the vector index directory `path`.
-pub fn ladder_files(path: &Path, config: &LadderConfig) -> Vec<PathBuf> {
-    let mut files = vec![
-        path.join(LADDER_CONFIG_FILE),
-        path.join(LADDER_CODER_FILE),
-        path.join(LADDER_LEAVES_FILE),
-        path.join(LADDER_ROUTER_FILE),
-        path.join(LADDER_CENTROIDS_FILE),
-        path.join(LADDER_RECORDS_FILE),
-        path.join(LADDER_POINT_CODES_FILE),
-        path.join(config.point_map.file()),
-        path.join(LADDER_FINAL_FILE),
-    ];
-    if config.cell_count > 0 {
-        files.push(path.join(LADDER_CELLS_FILE));
-    }
-    match config.final_order {
-        FinalOrder::Offsets => (),
-        FinalOrder::Places => files.push(path.join(LADDER_FINAL_BLOCKS_FILE)),
-    }
-    files
+/// Files of a ladder index in the vector index directory `path`.
+pub fn ladder_files(path: &Path) -> Vec<PathBuf> {
+    [
+        LADDER_CONFIG_FILE,
+        LADDER_CODER_FILE,
+        LADDER_LEAVES_FILE,
+        LADDER_ROUTER_FILE,
+        LADDER_CELLS_FILE,
+        LADDER_RECORDS_FILE,
+        LADDER_POINT_CODES_FILE,
+        LADDER_POINT_RECORDS_FILE,
+        LADDER_FINAL_FILE,
+    ]
+    .into_iter()
+    .map(|file| path.join(file))
+    .collect()
 }

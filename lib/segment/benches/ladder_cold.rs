@@ -44,9 +44,6 @@
 //!   `LADDER_FILTER_COVERAGE` (a list, the default without it) as their coverages,
 //!   `LADDER_BUDGET_CASES` (`;`-separated parts of names: only these filter cases run with the
 //!   budgets that are not the default; all without it),
-//!   `LADDER_POINT_REQUESTS` (a list) as further point request budgets, with the first knob
-//!   set and the default byte budgets, for the filter cases named in
-//!   `LADDER_POINT_REQUESTS_CASES` (`;`-separated parts of names),
 //!   `LADDER_HNSW_EF` (`64,128,256`)
 //!   for the baselines, `LADDER_HNSW_OVERSAMPLING` for the quantized baseline,
 //!   `LADDER_HNSW_ACORN` (`off`): how the filter cases search them, a list of `off` and of the
@@ -207,16 +204,9 @@ impl Knob {
                 if *filter == filter_knobs_default() {
                     search
                 } else {
-                    let mut label = format!(
-                        "{search} narrow={}MiB leaf={}MiB",
-                        filter.narrow_bytes >> 20,
-                        filter.leaf_bytes >> 20
-                    );
+                    let mut label = format!("{search} leaf={}MiB", filter.leaf_bytes >> 20);
                     if filter.coverage != filter_knobs_default().coverage {
                         label.push_str(&format!(" coverage={}", filter.coverage));
-                    }
-                    if filter.point_requests != filter_knobs_default().point_requests {
-                        label.push_str(&format!(" point_requests={}", filter.point_requests));
                     }
                     label
                 }
@@ -249,11 +239,9 @@ impl Knob {
                     coverage,
                 },
                 LadderFilterKnobs {
-                    narrow_bytes,
                     leaf_bytes,
-                    point_requests,
                     coverage: filter_coverage,
-                    wide_answers,
+                    check_bytes,
                 },
             ) => json!({
                 "probe_leaves": probe_leaves,
@@ -261,11 +249,9 @@ impl Knob {
                 "rescore_factor": rescore_factor,
                 "cell_pool": cell_pool,
                 "coverage": coverage,
-                "filter_narrow_bytes": narrow_bytes,
                 "filter_leaf_bytes": leaf_bytes,
-                "filter_point_requests": point_requests,
                 "filter_coverage": filter_coverage,
-                "filter_wide_answers": format!("{wide_answers:?}"),
+                "filter_check_bytes": check_bytes,
             }),
             Knob::Hnsw {
                 ef,
@@ -301,13 +287,13 @@ impl Knob {
     }
 }
 
-/// The filter knobs of the environment, read before any knob is applied.
+/// The filter knobs of the index, read before any knob is applied.
 fn filter_knobs_default() -> LadderFilterKnobs {
     static DEFAULT: std::sync::LazyLock<LadderFilterKnobs> = std::sync::LazyLock::new(filter_knobs);
     *DEFAULT
 }
 
-/// The search knobs of the environment, before a sweep changes them.
+/// The search knobs of the index, before a sweep changes them.
 fn search_knobs_default() -> LadderSearchKnobs {
     static DEFAULT: std::sync::LazyLock<LadderSearchKnobs> = std::sync::LazyLock::new(search_knobs);
     *DEFAULT
@@ -329,9 +315,6 @@ struct Config {
     filter_case_knobs: Vec<Knob>,
     /// How many of them the cold start uses.
     cold_filter_knobs: usize,
-    /// More knob sets for the filter cases whose name has one of the parts.
-    point_request_knobs: Vec<Knob>,
-    point_request_cases: Vec<String>,
     /// The filter cases that run with the filter budgets that are not the default; `None`: all.
     budget_cases: Option<Vec<String>>,
     phases: Vec<String>,
@@ -402,7 +385,6 @@ impl Config {
         };
         let filter_knob_count: usize = env_or("LADDER_FILTER_KNOBS", usize::MAX);
         let default_filter = filter_knobs_default();
-        let mut point_request_knobs = Vec::new();
         let (knobs, filter_case_knobs, cold_filter_knobs) = match variant {
             Variant::Ladder => {
                 let sweep: Vec<LadderSearchKnobs> = match std::env::var("LADDER_SWEEP") {
@@ -448,18 +430,6 @@ impl Config {
                     .iter()
                     .map(|search| Knob::Ladder(*search, default_filter))
                     .collect();
-                for point_requests in env_list("LADDER_POINT_REQUESTS", "") {
-                    if point_requests != default_filter.point_requests {
-                        let filter = LadderFilterKnobs {
-                            narrow_bytes: default_filter.narrow_bytes,
-                            leaf_bytes: default_filter.leaf_bytes,
-                            point_requests,
-                            coverage: default_filter.coverage,
-                            wide_answers: default_filter.wide_answers,
-                        };
-                        point_request_knobs.push(Knob::Ladder(sweep[0], filter));
-                    }
-                }
                 let coverages: Vec<usize> = match std::env::var("LADDER_FILTER_COVERAGE") {
                     Ok(_) => env_list("LADDER_FILTER_COVERAGE", ""),
                     Err(_) => vec![default_filter.coverage],
@@ -472,11 +442,9 @@ impl Config {
                         leaf_bytes.iter().flat_map(move |&leaf_bytes| {
                             coverages.iter().map(move |&coverage| {
                                 let filter = LadderFilterKnobs {
-                                    narrow_bytes: default_filter.narrow_bytes,
                                     leaf_bytes,
-                                    point_requests: default_filter.point_requests,
                                     coverage,
-                                    wide_answers: default_filter.wide_answers,
+                                    check_bytes: default_filter.check_bytes,
                                 };
                                 Knob::Ladder(*search, filter)
                             })
@@ -532,7 +500,6 @@ impl Config {
             knobs,
             filter_case_knobs,
             cold_filter_knobs,
-            point_request_knobs,
             budget_cases: std::env::var("LADDER_BUDGET_CASES").ok().map(|cases| {
                 cases
                     .split(';')
@@ -540,11 +507,6 @@ impl Config {
                     .map(str::to_owned)
                     .collect()
             }),
-            point_request_cases: env_or("LADDER_POINT_REQUESTS_CASES", String::new())
-                .split(';')
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .collect(),
             phases: env_or("LADDER_PHASES", "nocache,cold,warm".to_owned())
                 .split(',')
                 .map(str::to_owned)
@@ -1158,22 +1120,12 @@ impl Bench<'_> {
             if !runs {
                 continue;
             }
-            let mut knobs = if case_index == 0 {
-                self.cfg.knobs.clone()
+            let knobs = if case_index == 0 {
+                &self.cfg.knobs
             } else {
-                self.cfg.filter_case_knobs.clone()
+                &self.cfg.filter_case_knobs
             };
-            let name = &self.cases[case_index].name;
-            if case_index > 0
-                && self
-                    .cfg
-                    .point_request_cases
-                    .iter()
-                    .any(|part| name.contains(part))
-            {
-                knobs.extend(&self.cfg.point_request_knobs);
-            }
-            for knob in &knobs {
+            for knob in knobs {
                 if !self.knob_fits(case_index, knob) {
                     continue;
                 }

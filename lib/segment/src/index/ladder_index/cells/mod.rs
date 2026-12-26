@@ -32,7 +32,7 @@ pub use self::passing::{CellPoints, Passes, Passing};
 pub use self::stop::Budget;
 pub use self::table::Cells;
 
-/// Records of a cell on average, unless the build is told otherwise.
+/// Records of a cell on average.
 ///
 /// Smaller cells tell a little more and take RAM and a download at open in proportion to their
 /// number. At 1M points of 1,024 dimensions, for the price of 32 whole leaves (91.0 % of the 100

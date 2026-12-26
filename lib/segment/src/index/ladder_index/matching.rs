@@ -97,7 +97,7 @@ pub(super) fn look_until_enough<T>(
     }
 }
 
-/// Point offsets and the places of their records, and the share that passed what was asked.
+/// Point offsets and the indexes of their records, and the share that passed what was asked.
 pub(super) type Finals = (Vec<(PointOffsetType, u32)>, Option<f64>);
 
 /// The best `count` of the `scored` candidates that pass what there is to `ask`.
@@ -164,7 +164,7 @@ impl Answers {
 ///
 /// A filter that reads its index from storage is asked about many candidates at once, for each time
 /// is a round of reads or two.
-pub(super) fn first_matching(
+fn first_matching(
     candidates: impl ExactSizeIterator<Item = PointOffsetType>,
     wanted: usize,
     ask: Ask<'_>,

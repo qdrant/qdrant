@@ -12,13 +12,11 @@ use common::universal_io::{
 use super::cells::{CellPoints, Cells, cell_dirs};
 use super::codes::Coder;
 use super::config::{
-    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_BLOCKS_FILE, LADDER_FINAL_FILE,
-    LADDER_FORMAT_VERSION, LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_RECORDS_FILE,
-    LADDER_ROUTER_FILE, LadderConfig, PointMap,
+    LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
+    LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_RECORDS_FILE, LADDER_RECORDS_FILE,
+    LADDER_ROUTER_FILE, LadderConfig,
 };
-use super::env::FinalNesting;
-use super::final_code::{FinalCoder, MAX_FINAL_BITS, MIN_FINAL_BITS};
-use super::final_order::{FinalOrder, SortedBlocks};
+use super::final_code::FinalCoder;
 use super::router::Router;
 use crate::common::operation_error::{OperationError, OperationResult};
 
@@ -31,22 +29,19 @@ pub struct LadderData<S: UniversalRead> {
     pub(super) leaf_offsets: Vec<u32>,
     /// Coded leaf centroids: what a search ranks the leaves by.
     pub(super) router: Router,
-    /// The cells inside the leaves, if the index has them.
-    pub(super) cells: Option<Cells>,
+    /// The cells inside the leaves.
+    pub(super) cells: Cells,
     /// Stage records by leaf.
     pub(super) records: S,
     /// Stage codes by point offset, after the place of the final record.
     pub(super) point_codes: S,
-    /// The place of every point offset as [`LadderConfig::point_map`] says, and the same in RAM
-    /// once a search needed it.
-    point_map_file: S,
-    point_map: OnceLock<Vec<u32>>,
+    /// The own record of every point offset, and the same in RAM once a search needed it.
+    point_records_file: S,
+    point_records: OnceLock<Vec<u32>>,
     /// The points by cell, once a search needed them.
     cell_points: OnceLock<CellPoints>,
     /// Final records, by place.
     pub(super) finals: S,
-    /// Where these places are not the offsets of the points.
-    pub(super) sorted_blocks: SortedBlocks,
 }
 
 impl<S: UniversalRead> fmt::Debug for LadderData<S> {
@@ -60,11 +55,10 @@ impl<S: UniversalRead> fmt::Debug for LadderData<S> {
             cells: _,
             records: _,
             point_codes: _,
-            point_map_file: _,
-            point_map: _,
+            point_records_file: _,
+            point_records: _,
             cell_points: _,
             finals: _,
-            sorted_blocks: _,
         } = self;
         f.debug_struct("LadderData")
             .field("config", config)
@@ -104,15 +98,11 @@ impl<S: UniversalRead> LadderData<S> {
         fs.schedule_open(&path.join(LADDER_CODER_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_LEAVES_FILE), None, None);
         fs.schedule_open(&path.join(LADDER_ROUTER_FILE), None, None);
-        // Optional: an index without cells does not open it
         fs.schedule_open(&path.join(LADDER_CELLS_FILE), None, None);
-        // Which of these files are there the config tells
-        fs.schedule_open(&path.join(LADDER_FINAL_BLOCKS_FILE), None, None);
         for file in [
             LADDER_RECORDS_FILE,
             LADDER_POINT_CODES_FILE,
-            PointMap::Leaves.file(),
-            PointMap::Records.file(),
+            LADDER_POINT_RECORDS_FILE,
             LADDER_FINAL_FILE,
         ] {
             fs.schedule_open(&path.join(file), Some(records_open_options()), None);
@@ -137,15 +127,10 @@ impl<S: UniversalRead> LadderData<S> {
             indexed_vector_count: _,
             leaf_count,
             record_count,
-            stored_dirs,
             stage_bytes,
-            final_bits,
-            final_nesting,
             final_code_bytes,
             final_slots,
             cell_count,
-            point_map,
-            final_order,
         } = config;
 
         let corrupted = |file: &str| {
@@ -154,9 +139,6 @@ impl<S: UniversalRead> LadderData<S> {
                 path.display(),
             ))
         };
-        if stored_dirs != dim || !(MIN_FINAL_BITS..=MAX_FINAL_BITS).contains(&final_bits) {
-            return Err(corrupted(LADDER_CODER_FILE));
-        }
 
         // Coder: `dim` variances (f64), the mean, all `dim` directions (f32)
         let coder = read_whole_via(fs, path.join(LADDER_CODER_FILE), |bytes| {
@@ -164,7 +146,7 @@ impl<S: UniversalRead> LadderData<S> {
         })?;
         let eig_bytes = dim * size_of::<f64>();
         let mean_bytes = dim * size_of::<f32>();
-        let dirs_bytes = stored_dirs * dim * size_of::<f32>();
+        let dirs_bytes = dim * dim * size_of::<f32>();
         if coder.len() != eig_bytes + mean_bytes + dirs_bytes {
             return Err(corrupted(LADDER_CODER_FILE));
         }
@@ -181,11 +163,7 @@ impl<S: UniversalRead> LadderData<S> {
         if (0..stage_bytes.len()).any(|stage| coder.bytes(stage) != stage_bytes[stage]) {
             return Err(corrupted(LADDER_CODER_FILE));
         }
-        let stage_levels = match final_nesting {
-            FinalNesting::InStageRecords => coder.levels(stage_bytes.len() - 1),
-            FinalNesting::SelfContained => &[],
-        };
-        let final_coder = FinalCoder::new(mean, dirs, &eig, final_bits, stage_levels);
+        let final_coder = FinalCoder::new(mean, dirs, &eig);
         if final_coder.code_bytes() != final_code_bytes {
             return Err(corrupted(LADDER_CODER_FILE));
         }
@@ -215,22 +193,15 @@ impl<S: UniversalRead> LadderData<S> {
             return Err(corrupted(LADDER_LEAVES_FILE));
         }
 
-        let cells = if cell_count > 0 {
-            let cells = read_whole_via(fs, path.join(LADDER_CELLS_FILE), |bytes| {
-                Ok(Cells::from_bytes(
-                    &bytes,
-                    cell_dirs(coder.coded()),
-                    &leaf_offsets,
-                ))
-            })?;
-            Some(
-                cells
-                    .filter(|cells| cells.count() == cell_count)
-                    .ok_or_else(|| corrupted(LADDER_CELLS_FILE))?,
-            )
-        } else {
-            None
-        };
+        let cells = read_whole_via(fs, path.join(LADDER_CELLS_FILE), |bytes| {
+            Ok(Cells::from_bytes(
+                &bytes,
+                cell_dirs(coder.coded()),
+                &leaf_offsets,
+            ))
+        })?
+        .filter(|cells| cells.count() == cell_count)
+        .ok_or_else(|| corrupted(LADDER_CELLS_FILE))?;
 
         let open = |file: &str, bytes: usize| -> OperationResult<S> {
             let opened = fs.open(path.join(file), records_open_options(), Default::default())?;
@@ -244,17 +215,8 @@ impl<S: UniversalRead> LadderData<S> {
             LADDER_POINT_CODES_FILE,
             final_slots * config.point_code_bytes(),
         )?;
-        let point_map_file = open(point_map.file(), final_slots * size_of::<u32>())?;
+        let point_records_file = open(LADDER_POINT_RECORDS_FILE, final_slots * size_of::<u32>())?;
         let finals = open(LADDER_FINAL_FILE, final_slots * config.final_record_bytes())?;
-        let sorted_blocks = match final_order {
-            FinalOrder::Offsets => SortedBlocks::default(),
-            FinalOrder::Places => {
-                read_whole_via(fs, path.join(LADDER_FINAL_BLOCKS_FILE), |bytes| {
-                    Ok(SortedBlocks::from_bytes(&bytes, final_slots))
-                })?
-                .ok_or_else(|| corrupted(LADDER_FINAL_BLOCKS_FILE))?
-            }
-        };
 
         Ok(Self {
             config,
@@ -265,90 +227,55 @@ impl<S: UniversalRead> LadderData<S> {
             cells,
             records,
             point_codes,
-            point_map_file,
-            point_map: OnceLock::new(),
+            point_records_file,
+            point_records: OnceLock::new(),
             cell_points: OnceLock::new(),
             finals,
-            sorted_blocks,
         })
     }
 
-    /// The place of every point offset, `u32::MAX` for an offset without a point. The first call
+    /// The own record of every point offset, `u32::MAX` for an offset without a point. The first call
     /// reads the whole file, 4 bytes a point, and keeps it in RAM.
-    fn point_map(&self) -> OperationResult<&[u32]> {
-        if let Some(map) = self.point_map.get() {
-            return Ok(map);
+    fn point_records(&self) -> OperationResult<&[u32]> {
+        if let Some(records) = self.point_records.get() {
+            return Ok(records);
         }
         let bytes = self.config.final_slots * size_of::<u32>();
-        let mut map = Vec::with_capacity(self.config.final_slots);
-        self.point_map_file
+        let mut records = Vec::with_capacity(self.config.final_slots);
+        self.point_records_file
             .read_batch::<Sequential, u8, (), OperationError>(
                 [((), ReadRange::new(0, bytes as u64))],
                 Sequential,
                 |(), bytes| {
-                    map.extend(
-                        bytes
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|chunk| u32::from_le_bytes(*chunk)),
-                    );
+                    let values = bytes.as_chunks::<4>().0.iter();
+                    records.extend(values.map(|value| u32::from_le_bytes(*value)));
                     Ok(())
                 },
             )?;
-        Ok(self.point_map.get_or_init(|| map))
+        Ok(self.point_records.get_or_init(|| records))
     }
 
-    /// The own leaves of `points`, `None` for an offset without a point.
-    pub(super) fn leaves_of(
-        &self,
-        points: &[PointOffsetType],
-    ) -> OperationResult<impl Iterator<Item = Option<usize>>> {
-        let map = self.point_map()?;
-        Ok(points.iter().map(move |&id| {
-            let place = map.get(id as usize).copied().filter(|&at| at != u32::MAX)?;
-            Some(match self.config.point_map {
-                PointMap::Leaves => place as usize,
-                PointMap::Records => self.leaf_offsets.partition_point(|&first| first <= place) - 1,
-            })
-        }))
-    }
-
-    /// The own records of `points`. `None` if the index does not know them.
+    /// The own records of `points`.
     pub(super) fn records_of_points(
         &self,
         points: &[PointOffsetType],
-    ) -> OperationResult<Option<Vec<u32>>> {
-        match self.config.point_map {
-            PointMap::Leaves => Ok(None),
-            PointMap::Records => {
-                let map = self.point_map()?;
-                let records = self.config.record_count as u32;
-                Ok(Some(
-                    points
-                        .iter()
-                        .filter_map(|&id| map.get(id as usize).copied())
-                        .filter(|&record| record < records)
-                        .collect(),
-                ))
-            }
-        }
+    ) -> OperationResult<Vec<u32>> {
+        let records = self.point_records()?;
+        let count = self.config.record_count as u32;
+        Ok(points
+            .iter()
+            .filter_map(|&id| records.get(id as usize).copied())
+            .filter(|&record| record < count)
+            .collect())
     }
 
-    /// The points whose own records are in every cell. The first call reads the map of points and
-    /// keeps both in RAM. `None` if the index does not know the records or has no cells.
-    pub(super) fn cell_points(&self) -> OperationResult<Option<&CellPoints>> {
-        let Some(cells) = &self.cells else {
-            return Ok(None);
-        };
-        match self.config.point_map {
-            PointMap::Leaves => Ok(None),
-            PointMap::Records => {
-                let map = self.point_map()?;
-                let points = self.cell_points.get_or_init(|| CellPoints::new(map, cells));
-                Ok(Some(points))
-            }
-        }
+    /// The points whose own records are in every cell. The first call reads the records of the points
+    /// and keeps both in RAM.
+    pub(super) fn cell_points(&self) -> OperationResult<&CellPoints> {
+        let records = self.point_records()?;
+        Ok(self
+            .cell_points
+            .get_or_init(|| CellPoints::new(records, &self.cells)))
     }
 
     pub fn config(&self) -> &LadderConfig {
@@ -362,9 +289,8 @@ impl<S: UniversalRead> LadderData<S> {
         (self.config.dim + self.coder.coded()) * self.config.dim * size_of::<f32>()
             + self.leaf_offsets.len() * size_of::<u32>()
             + self.router.ram_bytes()
-            + self.cells.as_ref().map_or(0, Cells::ram_bytes)
-            + self.point_map.get().map_or(0, Vec::len) * size_of::<u32>()
+            + self.cells.ram_bytes()
+            + self.point_records.get().map_or(0, Vec::len) * size_of::<u32>()
             + self.cell_points.get().map_or(0, CellPoints::ram_bytes)
-            + self.sorted_blocks.ram_bytes()
     }
 }

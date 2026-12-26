@@ -12,7 +12,7 @@ use sparse::common::types::DimId;
 use super::build::build_ladder;
 use super::config::{LadderConfig, ladder_files};
 use super::data::LadderData;
-use super::env::{kept_block_bytes, ladder_enabled, search_knobs};
+use super::env::{ladder_enabled, search_knobs};
 use super::final_order::blocks_of_tenants;
 use super::search::{IdSource, search};
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -130,16 +130,8 @@ impl LadderIndex {
             let vector_storage = args.vector_storage.borrow();
             let slots = vector_storage.total_vector_count();
             let blocks = blocks_of_tenants(&args.payload_index.borrow(), slots)?;
-            let kept_block_bytes = kept_block_bytes();
             pool.install(|| {
-                build_ladder(
-                    args.path,
-                    &*vector_storage,
-                    &*id_tracker,
-                    &blocks,
-                    kept_block_bytes,
-                    stopped,
-                )
+                build_ladder(args.path, &*vector_storage, &*id_tracker, &blocks, stopped)
             })?;
         }
         Self::open(args)
@@ -231,7 +223,7 @@ impl VectorIndexRead for LadderIndex {
 
 impl VectorIndex for LadderIndex {
     fn files(&self) -> Vec<PathBuf> {
-        ladder_files(&self.path, self.data.config())
+        ladder_files(&self.path)
     }
 
     fn immutable_files(&self) -> Vec<PathBuf> {

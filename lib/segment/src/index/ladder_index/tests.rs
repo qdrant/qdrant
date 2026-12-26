@@ -12,11 +12,8 @@ use serde_json::json;
 use tempfile::Builder;
 use uuid::Uuid;
 
-use super::config::{LadderConfig, PointMap};
-use super::env::{
-    LadderFilterKnobs, LadderSearchKnobs, WideAnswers, filter_knobs, search_knobs,
-    set_filter_knobs_for_test, set_search_knobs_for_test, with_ladder_enabled,
-};
+use super::config::LadderConfig;
+use super::env::{LadderFilterKnobs, filter_knobs, set_filter_knobs_for_test, with_ladder_enabled};
 use super::search::{FilterPlanKind, filter_plan_counts};
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::query_context::QueryContext;
@@ -51,6 +48,10 @@ const NO_SCORE: usize = 13;
 
 /// The knobs are those of the process: held by a test that sets them.
 static KNOBS: Mutex<()> = Mutex::new(());
+
+/// Prices of a check of a candidate by one condition: of a small segment every list is read, only the
+/// shortest one, and none.
+const CHECK_BYTES: [usize; 3] = [1 << 30, 10, 0];
 
 mod places;
 
@@ -316,8 +317,7 @@ fn ladder_replaces_hnsw_behind_the_switch() {
     assert_eq!(found.len(), TOP);
     assert!(found.iter().all(|(id, _)| allowed.contains(id)));
 
-    // Filters on a fifth of the points and on a tenth, once narrow and once sent through
-    // the leaves by a budget no filter fits in
+    // Filters on a fifth of the points and on a tenth
     let group = Filter::new_must(Condition::Field(FieldCondition::new_match(
         JsonPath::new("group"),
         "g3".to_owned().into(),
@@ -331,50 +331,27 @@ fn ladder_replaces_hnsw_behind_the_switch() {
             lte: None,
         },
     )));
-    // Every plan of a filter: the group by the records of its points, for they are scattered, and
-    // the range narrow, then with no narrow budget (the range goes by its stage codes), then with no budget at all (through the
-    // leaves, the filter asked as the payload index gives it), then the last two without cells
+    // Every plan of a filter: the group by the records of its points, for they are scattered, and the
+    // range by its stage codes, then both with no budget at all (through the leaves, the filter asked
+    // as the payload index gives it)
     let default_knobs = filter_knobs();
-    let default_search = search_knobs();
-    let whole_leaves = LadderSearchKnobs {
-        probe_leaves: default_search.probe_leaves,
-        stage2_factor: default_search.stage2_factor,
-        rescore_factor: default_search.rescore_factor,
-        cell_pool: 0,
-        coverage: default_search.coverage,
-    };
-    let no_narrow = LadderFilterKnobs {
-        narrow_bytes: 0,
-        leaf_bytes: default_knobs.leaf_bytes,
-        point_requests: default_knobs.point_requests,
-        coverage: default_knobs.coverage,
-        wide_answers: default_knobs.wide_answers,
-    };
     let no_budget = LadderFilterKnobs {
-        narrow_bytes: 0,
         leaf_bytes: 0,
-        point_requests: default_knobs.point_requests,
         coverage: default_knobs.coverage,
-        wide_answers: default_knobs.wide_answers,
+        check_bytes: default_knobs.check_bytes,
     };
-    let plans = [
-        (default_knobs, default_search),
-        (no_narrow, default_search),
-        (no_budget, default_search),
-        (no_narrow, whole_leaves),
-        (no_budget, whole_leaves),
-    ];
+    let plans = [default_knobs, no_budget];
     let queries_by = |kind: FilterPlanKind| {
         filter_plan_counts()
             .into_iter()
             .find(|&(counted, _)| counted == kind)
             .map_or(0, |(_, count)| count)
     };
-    let by_records = queries_by(FilterPlanKind::Records);
+    let by_plans = || [FilterPlanKind::Records, FilterPlanKind::PointCodes].map(queries_by);
+    let before = by_plans();
     let mut filtered_by_plan = Vec::new();
-    for (knobs, search_knobs) in plans {
+    for knobs in plans {
         set_filter_knobs_for_test(knobs);
-        set_search_knobs_for_test(search_knobs);
         let mut filtered = Vec::new();
         for filter in [&group, &rank] {
             let mut hits = 0;
@@ -390,14 +367,11 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
         filtered_by_plan.push(filtered);
     }
-    set_search_knobs_for_test(default_search);
-    assert_eq!(
-        queries_by(FilterPlanKind::Records) - by_records,
-        2 * queries.len() as u64
-    );
+    let listed = queries.len() as u64;
+    assert_eq!(by_plans(), before.map(|count| count + listed));
 
     // Most of the points: the stage codes of all are read at once
-    set_filter_knobs_for_test(no_narrow);
+    set_filter_knobs_for_test(default_knobs);
     let by_codes = queries_by(FilterPlanKind::PointCodes);
     let most = west_of(0.6);
     let mut hits = 0;
@@ -474,9 +448,8 @@ fn ladder_replaces_hnsw_behind_the_switch() {
     }
 
     // Filtered, every plan again
-    for ((knobs, search_knobs), expected) in plans.into_iter().zip(&filtered_by_plan) {
+    for (knobs, expected) in plans.into_iter().zip(&filtered_by_plan) {
         set_filter_knobs_for_test(knobs);
-        set_search_knobs_for_test(search_knobs);
         let cold = ColdFs::new(&path);
         let read_only =
             ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
@@ -492,85 +465,6 @@ fn ladder_replaces_hnsw_behind_the_switch() {
         }
     }
 
-    // Without cells, a scattered filter whose leaves do not fit the budget: the points of the best
-    // leaves are read by offset, half of the points of the filter here
-    set_search_knobs_for_test(LadderSearchKnobs {
-        probe_leaves: 2,
-        stage2_factor: default_search.stage2_factor,
-        rescore_factor: default_search.rescore_factor,
-        cell_pool: 0,
-        coverage: default_search.coverage,
-    });
-    set_filter_knobs_for_test(LadderFilterKnobs {
-        narrow_bytes: 0,
-        leaf_bytes: 100_000,
-        point_requests: POINTS / 10,
-        coverage: default_knobs.coverage,
-        wide_answers: default_knobs.wide_answers,
-    });
-    let ranked_before = queries_by(FilterPlanKind::RankedPoints);
-    let cold = ColdFs::new(&path);
-    let read_only =
-        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
-    let mut hits = 0;
-    for (index, query) in queries.iter().enumerate() {
-        let expected = search(&segment, query, Some(&group), Some(&exact));
-        let found = search(&segment, query, Some(&group), None);
-        assert_eq!(found.len(), TOP);
-        hits += found.iter().filter(|id| expected.contains(id)).count();
-        let (cold_found, cost) = cold.measure(|| search(&read_only, query, Some(&group), None));
-        assert_eq!(cold_found, found);
-        if index == 0 {
-            println!("ranked points: first filtered query {cost}");
-        }
-    }
-    assert_eq!(
-        queries_by(FilterPlanKind::RankedPoints) - ranked_before,
-        2 * queries.len() as u64
-    );
-    let recall = hits as f64 / (queries.len() * TOP) as f64;
-    println!("ranked points: recall {recall}");
-    assert!(
-        recall >= 0.8,
-        "filtered recall {recall} of the ranked points"
-    );
-
-    // An index built when the map of points told only their leaves: it is searched as one without
-    // cells, by the same leaves
-    let index_path = path.join("vector_index");
-    let mut config = LadderConfig::load_universal(
-        &common::universal_io::MmapFs,
-        &index_path.join("ladder_config.json"),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(config.point_map, PointMap::Records);
-    let u32s = |file: &str| -> Vec<u32> {
-        let bytes = fs_err::read(index_path.join(file)).unwrap();
-        let values = bytes.as_chunks::<4>().0.iter();
-        values.map(|x| u32::from_le_bytes(*x)).collect()
-    };
-    let leaf_offsets = u32s("ladder_leaves.bin");
-    let leaves: Vec<u8> = u32s(PointMap::Records.file())
-        .into_iter()
-        .flat_map(|record| {
-            let leaf = leaf_offsets.partition_point(|&first| first <= record) - 1;
-            (leaf as u32).to_le_bytes()
-        })
-        .collect();
-    fs_err::write(index_path.join(PointMap::Leaves.file()), leaves).unwrap();
-    config.point_map = PointMap::Leaves;
-    config
-        .save(&LadderConfig::get_config_path(&index_path))
-        .unwrap();
-    set_search_knobs_for_test(default_search);
-    set_filter_knobs_for_test(no_narrow);
-    let cold = ColdFs::new(&path);
-    let read_only =
-        ReadOnlySegment::<ColdFile>::open(&cold.fs, &path, segment.uuid, None, None).unwrap();
-    for (query, expected) in queries.iter().zip(&filtered_by_plan[3]) {
-        assert_eq!(&search(&read_only, query, Some(&group), None), expected);
-    }
     set_filter_knobs_for_test(default_knobs);
 }
 
@@ -641,18 +535,20 @@ fn conditions_are_listed_or_asked_about() {
         let counts = filter_plan_counts();
         counts.iter().find(|(other, _)| *other == kind).unwrap().1
     };
-    let kinds = [FilterPlanKind::AskedOfListed, FilterPlanKind::AskedAgain];
-    for answers in [
-        WideAnswers::Cheapest,
-        WideAnswers::Listed,
-        WideAnswers::Shortest,
-        WideAnswers::Asked,
-    ] {
-        // With final records of all points of a filter, and without
-        for narrow_bytes in [default_knobs.narrow_bytes, 0] {
-            let mut knobs = default_knobs;
-            knobs.wide_answers = answers;
-            knobs.narrow_bytes = narrow_bytes;
+    let kinds = [
+        FilterPlanKind::Asked,
+        FilterPlanKind::AskedOfListed,
+        FilterPlanKind::AskedAgain,
+    ];
+    let mut asked_by_price = Vec::new();
+    for check_bytes in CHECK_BYTES {
+        // The points listed where that is cheap, and all through the leaves
+        for leaf_bytes in [default_knobs.leaf_bytes, 0] {
+            let knobs = LadderFilterKnobs {
+                leaf_bytes,
+                coverage: default_knobs.coverage,
+                check_bytes,
+            };
             set_filter_knobs_for_test(knobs);
             let before = kinds.map(queries_by);
             for (filter, passes) in &filters {
@@ -668,27 +564,22 @@ fn conditions_are_listed_or_asked_about() {
                     hits += found.iter().filter(|id| expected.contains(id)).count();
                 }
                 let recall = hits as f64 / asked as f64;
-                println!("{answers:?}, {narrow_bytes} B, {json}: recall {recall}");
-                assert!(
-                    recall >= 0.9,
-                    "{answers:?}, {narrow_bytes} B, {json}: {recall}"
-                );
+                println!("{knobs:?}, {json}: recall {recall}");
+                assert!(recall >= 0.9, "{knobs:?}, {json}: {recall}");
             }
             let counts = kinds.map(queries_by);
-            println!("{answers:?}, {narrow_bytes} B: {before:?} and {counts:?} queries asked");
-            match answers {
-                WideAnswers::Shortest => assert!(counts[0] > before[0]),
-                WideAnswers::Asked => assert!(counts[1] > before[1]),
-                WideAnswers::Cheapest | WideAnswers::Listed => {}
-            }
+            println!("{knobs:?}: {before:?} and {counts:?} queries asked");
+            asked_by_price.push(counts.iter().sum::<u64>() - before.iter().sum::<u64>());
         }
     }
+    // Every list is cheaper than a question of the first price, even for one candidate
+    println!("{asked_by_price:?} queries asked");
+    assert!(asked_by_price[4] > 0 && asked_by_price[5] > 0);
 
     // Several queries at once: the lists one of them had to read serve the others
-    for answers in [WideAnswers::Shortest, WideAnswers::Asked] {
+    for check_bytes in CHECK_BYTES {
         let mut knobs = default_knobs;
-        knobs.wide_answers = answers;
-        knobs.narrow_bytes = 0;
+        knobs.check_bytes = check_bytes;
         set_filter_knobs_for_test(knobs);
         for (filter, passes) in &filters {
             let filter: Filter = serde_json::from_value(filter.clone()).unwrap();
@@ -853,9 +744,9 @@ fn filters_without_lists_are_honoured() {
         .unwrap();
     let filter = json!({"must": [{"key": "score", "range": {"gte": 0}}]});
     let filter: Filter = serde_json::from_value(filter).unwrap();
-    for answers in [WideAnswers::Listed, WideAnswers::Asked] {
+    for check_bytes in CHECK_BYTES {
         let mut knobs = default_knobs;
-        knobs.wide_answers = answers;
+        knobs.check_bytes = check_bytes;
         // The points of a narrow filter are taken from the list of the condition as it is
         knobs.leaf_bytes = 0;
         set_filter_knobs_for_test(knobs);
@@ -902,10 +793,9 @@ fn bits_find_what_checks_of_points_do() {
             [1, 2].contains(&(row % GROUPS)) || longitude(row) < 0.4 * 360.0 - 180.0
         }),
     ];
-    for answers in [WideAnswers::Listed, WideAnswers::Asked] {
+    for check_bytes in CHECK_BYTES {
         let mut knobs = default_knobs;
-        knobs.wide_answers = answers;
-        knobs.narrow_bytes = 0;
+        knobs.check_bytes = check_bytes;
         knobs.leaf_bytes = 0;
         set_filter_knobs_for_test(knobs);
         for (conditions, passes) in &conditions {

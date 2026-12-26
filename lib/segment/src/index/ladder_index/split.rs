@@ -19,7 +19,6 @@ use common::iterator_ext::IteratorExt as _;
 use common::types::{DeferredBehavior, PointOffsetType};
 
 use super::alive::Alive;
-use super::env::WideAnswers;
 use super::estimates::Estimates;
 use super::listed_form::listed_form;
 use super::matching::expected_to_ask;
@@ -39,10 +38,6 @@ const PLACE_ENTRY_BYTES: usize = 20;
 
 /// Reads to check a candidate by a condition: where its values are, and the values.
 const READS_PER_CHECK: usize = 2;
-
-/// Candidates are asked about if that is so many times cheaper than the lists: they may have to
-/// be read after all.
-const ASKING_MARGIN: f64 = 2.0;
 
 /// Up to so many conditions every way to split them is tried. Of more, the shortest lists are read.
 const MOST_TO_TRY: usize = 8;
@@ -82,6 +77,8 @@ pub(super) struct Split {
     /// Whether it is cheaper to check every point of the shortest list there is by all of the filter:
     /// so few points that asking about the best of all others would take longer.
     pub(super) checks_every_point: bool,
+    /// See [`LadderFilterKnobs::check_bytes`](super::env::LadderFilterKnobs::check_bytes).
+    check_bytes: usize,
 }
 
 /// Conditions whose points get listed.
@@ -110,14 +107,15 @@ pub(super) struct AskedPart {
 }
 
 /// The cheapest split of `filter`, which `expected` of the `points` pass, for a search that looks
-/// for `wanted` candidates that pass.
+/// for `wanted` candidates that pass. The price of asking about a candidate by one condition is
+/// `check_bytes`.
 pub(super) fn split_filter(
     estimates: &Estimates<'_, impl PayloadIndexRead>,
     filter: &Filter,
     expected: usize,
     points: usize,
     wanted: usize,
-    answers: WideAnswers,
+    check_bytes: usize,
 ) -> OperationResult<Split> {
     let indexed: AHashSet<PayloadKeyType> = estimates.index.indexed_fields().into_keys().collect();
     // Those in RAM are always listed, and those without a list never are
@@ -163,38 +161,28 @@ pub(super) fn split_filter(
                 fields += part.fields.max(1);
             }
         }
-        bytes as f64 + asking(wanted, fields, passing, left)
+        bytes as f64 + asking(wanted, fields * check_bytes, passing, left)
     };
     let count = priced.len();
     // The parts to list as bits, or the number of the first ones
-    let is_listed: Box<dyn Fn(usize) -> bool> = match answers {
-        WideAnswers::Listed => Box::new(|_| true),
-        WideAnswers::Shortest => Box::new(|place| place == 0),
-        WideAnswers::Asked => Box::new(|_| false),
-        WideAnswers::Cheapest if count <= MOST_TO_TRY => {
-            let best = (0u32..1 << count).rev().min_by(|&a, &b| {
-                let price_of = |bits: u32| price(&move |place| bits >> place & 1 == 1);
-                price_of(a).total_cmp(&price_of(b))
-            });
-            let bits = best.unwrap_or(0);
-            Box::new(move |place| bits >> place & 1 == 1)
-        }
-        WideAnswers::Cheapest => {
-            let best = (0..=count).rev().min_by(|&a, &b| {
-                let price_of = |first: usize| price(&move |place| place < first);
-                price_of(a).total_cmp(&price_of(b))
-            });
-            let first = best.unwrap_or(0);
-            Box::new(move |place| place < first)
-        }
+    let is_listed: Box<dyn Fn(usize) -> bool> = if count <= MOST_TO_TRY {
+        let best = (0u32..1 << count).rev().min_by(|&a, &b| {
+            let price_of = |bits: u32| price(&move |place| bits >> place & 1 == 1);
+            price_of(a).total_cmp(&price_of(b))
+        });
+        let bits = best.unwrap_or(0);
+        Box::new(move |place| bits >> place & 1 == 1)
+    } else {
+        let best = (0..=count).rev().min_by(|&a, &b| {
+            let price_of = |first: usize| price(&move |place| place < first);
+            price_of(a).total_cmp(&price_of(b))
+        });
+        let first = best.unwrap_or(0);
+        Box::new(move |place| place < first)
     };
-    let checks_every_point = match answers {
-        WideAnswers::Cheapest => {
-            let split = price(&is_listed);
-            price_of_every_point(estimates, filter)?.is_some_and(|every| every < split)
-        }
-        WideAnswers::Listed | WideAnswers::Shortest | WideAnswers::Asked => false,
-    };
+    let split = price(&is_listed);
+    let checks_every_point =
+        price_of_every_point(estimates, filter)?.is_some_and(|every| every < split);
     for (place, part) in priced.into_iter().enumerate() {
         if is_listed(place) {
             listed.push(part);
@@ -237,14 +225,15 @@ pub(super) fn split_filter(
         listed,
         asked,
         checks_every_point,
+        check_bytes,
     })
 }
 
-/// The price of asking about candidates by conditions on `fields`, in bytes read: until `wanted`
-/// pass, when the share `passing` of them does, or about all `points` there are.
-fn asking(wanted: usize, fields: usize, passing: f64, points: f64) -> f64 {
+/// The price of asking about candidates, `check_bytes` for each, in bytes read: until `wanted` pass, when
+/// the share `passing` of them does, or about all `points` there are.
+fn asking(wanted: usize, check_bytes: usize, passing: f64, points: f64) -> f64 {
     let candidates = (expected_to_ask(wanted, passing) as f64).min(points);
-    candidates * (fields * READS_PER_CHECK * REQUEST_BYTES) as f64 * ASKING_MARGIN
+    candidates * check_bytes as f64
 }
 
 /// The price of the points that pass `filter` when each point of its shortest list is checked by all
@@ -529,7 +518,8 @@ impl<'a, P: PayloadIndexRead> SplitFilter<'a, P> {
                     // Not counted yet, only expected
                     listed.points as f64
                 });
-                passing > 0.0 && asking(self.wanted, part.fields, passing, points) < *bytes as f64
+                let check_bytes = part.fields * self.split.check_bytes;
+                passing > 0.0 && asking(self.wanted, check_bytes, passing, points) < *bytes as f64
             }
             None => true,
         }

@@ -1,15 +1,10 @@
-//! The last rung of the ladder: every principal direction of a point at `bits` bits, in a file of
-//! its own, so a search scores its candidates without the vector storage.
+//! The last rung of the ladder: every principal direction of a point at [`FINAL_BITS`] bits, in a
+//! file of its own, so a search scores its candidates without the vector storage.
 //!
 //! A value is the projection of `x - mean` on a direction over its standard deviation. Its code
 //! is the cell of the nested codebook's deepest level ([`Tree::code`]) and the part of that cell,
-//! cut in `2^(bits - LEVELS)` equal parts, the value falls into; the reconstruction is the middle
-//! of the part ([`Tree::fine_bits`]).
-//!
-//! The codes are nested in the stage records of the leaves: those hold the top bits of the cell
-//! of a direction, as many as its level, and the final record only the bits below them. A search
-//! has the stage records of a candidate before it reads the final one. The stored bits of a
-//! point are packed back to back, lowest bit first.
+//! cut in equal parts, the value falls into; the reconstruction is the middle of the part. The codes
+//! of a point are packed back to back, lowest bit first.
 
 use uuid::Uuid;
 
@@ -21,8 +16,10 @@ use crate::types::{ExtendedPointId, PointIdType, SeqNumberType};
 /// The outer cells of the codebook end here, in standard deviations.
 const LIMIT: f64 = 9.0;
 
-pub const MIN_FINAL_BITS: usize = LEVELS + 1;
-pub const MAX_FINAL_BITS: usize = 16;
+/// Bits of a direction in a final code.
+const FINAL_BITS: usize = 12;
+/// Equal parts a cell is cut in.
+const PARTS: usize = 1 << (FINAL_BITS - LEVELS);
 
 /// Kinds of the external id in the tail of a final record.
 const TAIL_NO_POINT: u8 = 0;
@@ -63,7 +60,6 @@ pub fn read_tail(tail: &[u8]) -> Option<(PointIdType, SeqNumberType)> {
 
 pub struct FinalCoder {
     dim: usize,
-    bits: usize,
     /// `dim x dim`: all principal directions, by descending variance.
     dirs: Vec<f32>,
     /// `mean . d_i` and the standard deviation along every direction.
@@ -76,9 +72,6 @@ pub struct FinalCoder {
     part_width: Vec<f64>,
     /// The reconstruction of every code.
     recs: Vec<f32>,
-    /// Top bits of the code of every direction that the stage records hold.
-    known: Vec<u8>,
-    code_bytes: usize,
 }
 
 /// A query prepared for [`FinalCoder::estimate`].
@@ -90,48 +83,26 @@ pub struct FinalQuery {
 }
 
 impl FinalCoder {
-    /// `dirs` holds all `dim` directions, `eig` their variances, `stage_levels` the level of the
-    /// first directions in the stage records (none for the rest).
-    pub fn new(
-        mean: Vec<f32>,
-        dirs: Vec<f32>,
-        eig: &[f64],
-        bits: usize,
-        stage_levels: &[u8],
-    ) -> Self {
+    /// `dirs` holds all `dim` directions, `eig` their variances.
+    pub fn new(mean: Vec<f32>, dirs: Vec<f32>, eig: &[f64]) -> Self {
         let dim = mean.len();
-        assert!(
-            (MIN_FINAL_BITS..=MAX_FINAL_BITS).contains(&bits),
-            "final stage of {bits} bits",
-        );
         assert_eq!(dirs.len(), dim * dim);
         assert_eq!(eig.len(), dim);
-        assert!(stage_levels.len() <= dim);
-        assert!(
-            stage_levels
-                .iter()
-                .all(|&level| usize::from(level) <= LEVELS)
-        );
-        let known: Vec<u8> = (0..dim)
-            .map(|i| stage_levels.get(i).copied().unwrap_or(0))
-            .collect();
-        let stored_bits = dim * bits - known.iter().map(|&k| usize::from(k)).sum::<usize>();
         let tree = Tree::build();
-        let parts = 1usize << (bits - LEVELS);
         let cells = tree.thresholds.len() + 1;
         let mut cell_low = Vec::with_capacity(cells);
         let mut part_width = Vec::with_capacity(cells);
-        let mut recs = Vec::with_capacity(cells * parts);
+        let mut recs = Vec::with_capacity(cells * PARTS);
         for cell in 0..cells {
             let low = match cell.checked_sub(1) {
                 Some(below) => f64::from(tree.thresholds[below]),
                 None => -LIMIT,
             };
             let high = tree.thresholds.get(cell).map_or(LIMIT, |&t| f64::from(t));
-            let width = (high - low) / parts as f64;
+            let width = (high - low) / PARTS as f64;
             cell_low.push(low);
             part_width.push(width);
-            recs.extend((0..parts).map(|part| (low + (part as f64 + 0.5) * width) as f32));
+            recs.extend((0..PARTS).map(|part| (low + (part as f64 + 0.5) * width) as f32));
         }
         let mean_proj = dirs.chunks_exact(dim).map(|d| dot(d, &mean)).collect();
         let sd = eig
@@ -140,7 +111,6 @@ impl FinalCoder {
             .collect();
         Self {
             dim,
-            bits,
             dirs,
             mean_proj,
             sd,
@@ -149,32 +119,24 @@ impl FinalCoder {
             cell_low,
             part_width,
             recs,
-            known,
-            code_bytes: stored_bits.div_ceil(8),
         }
     }
 
-    /// Bytes of the stored bits of one point.
+    /// Bytes of the code of one point.
     pub fn code_bytes(&self) -> usize {
-        self.code_bytes
-    }
-
-    /// Bits of direction `i` the final record stores.
-    fn stored(&self, i: usize) -> usize {
-        self.bits - usize::from(self.known[i])
+        (self.dim * FINAL_BITS).div_ceil(8)
     }
 
     /// The code of `value`, whose cell of the deepest level is `cell`.
-    fn code(&self, value: f32, cell: u8) -> u32 {
-        let parts = 1u32 << (self.bits - LEVELS);
+    fn code(&self, value: f32, cell: u8) -> u16 {
         let cell = usize::from(cell);
         let part = ((f64::from(value) - self.cell_low[cell]) / self.part_width[cell])
             .floor()
-            .clamp(0.0, f64::from(parts - 1));
-        cell as u32 * parts + part as u32
+            .clamp(0.0, (PARTS - 1) as f64);
+        (cell * PARTS + part as usize) as u16
     }
 
-    /// Writes the stored bits of `x` to `out` of [`Self::code_bytes`] bytes; `along` holds `x . d_i`
+    /// Writes the code of `x` to `out` of [`Self::code_bytes`] bytes; `along` holds `x . d_i`
     /// for all directions. Returns the cell of the codebook's deepest level of every direction.
     pub fn encode(&self, along: &[f32], out: &mut [u8]) -> Vec<u8> {
         let values: Vec<f32> = along
@@ -186,21 +148,12 @@ impl FinalCoder {
         let mut cells = vec![0u8; self.dim];
         self.tree.codes(&values, &mut cells);
         out.fill(0);
-        let mut bit = 0usize;
         for (i, (&value, &cell)) in values.iter().zip(&cells).enumerate() {
-            let stored = self.stored(i);
-            let code = self.code(value, cell) & ((1u32 << stored) - 1);
-            // A code of at most 16 bits starting at any bit of a byte spans three bytes
-            let wide = code << (bit % 8);
-            let byte = bit / 8;
-            out[byte] |= wide as u8;
-            if let Some(next) = out.get_mut(byte + 1) {
-                *next |= (wide >> 8) as u8;
-            }
-            if let Some(next) = out.get_mut(byte + 2) {
-                *next |= (wide >> 16) as u8;
-            }
-            bit += stored;
+            // A code starts at a byte or in the middle of one, and ends in the next
+            let bit = i * FINAL_BITS;
+            let [low, high] = (self.code(value, cell) << (bit % 8)).to_le_bytes();
+            out[bit / 8] |= low;
+            out[bit / 8 + 1] |= high;
         }
         cells
     }
@@ -218,20 +171,14 @@ impl FinalCoder {
         }
     }
 
-    /// Estimate of `q . x` from the stored bits of `x` and `prefixes`, the cell of its first
-    /// directions at their stage level ([`super::codes::Coder::prefixes`]).
-    pub fn estimate(&self, query: &FinalQuery, prefixes: &[u8], codes: &[u8]) -> f32 {
-        let byte_at = |index: usize| codes.get(index).map_or(0, |&b| u32::from(b));
+    /// Estimate of `q . x` from the code of `x`.
+    pub fn estimate(&self, query: &FinalQuery, code: &[u8]) -> f32 {
         let mut acc = [0f32; 4];
-        let mut bit = 0usize;
         for (i, weight) in query.weights.iter().enumerate() {
-            let byte = bit / 8;
-            let wide = byte_at(byte) | (byte_at(byte + 1) << 8) | (byte_at(byte + 2) << 16);
-            let stored = self.stored(i);
-            let low = (wide >> (bit % 8)) & ((1u32 << stored) - 1);
-            let prefix = prefixes.get(i).map_or(0, |&prefix| u32::from(prefix));
-            acc[i & 3] += weight * self.recs[((prefix << stored) | low) as usize];
-            bit += stored;
+            let bit = i * FINAL_BITS;
+            let wide = u16::from_le_bytes([code[bit / 8], code[bit / 8 + 1]]);
+            let value = usize::from(wide >> (bit % 8)) % (1 << FINAL_BITS);
+            acc[i & 3] += weight * self.recs[value];
         }
         query.bias + (acc[0] + acc[1]) + (acc[2] + acc[3])
     }
@@ -245,7 +192,7 @@ mod tests {
     use super::super::projection::Projection;
     use super::*;
 
-    /// An orthonormal base: the axes, rotated in pairs.
+    /// An orthonormal base: the axes, rotated in pairs, and the last one of an odd number.
     fn base(dim: usize) -> Vec<f32> {
         let mut dirs = vec![0f32; dim * dim];
         for pair in 0..dim / 2 {
@@ -255,6 +202,9 @@ mod tests {
             dirs[a * dim + b] = sin;
             dirs[b * dim + a] = -sin;
             dirs[b * dim + b] = cos;
+        }
+        if dim % 2 == 1 {
+            dirs[dim * dim - 1] = 1.0;
         }
         dirs
     }
@@ -274,33 +224,35 @@ mod tests {
     }
 
     #[test]
-    fn codes_reconstruct_as_the_tree_does() {
-        let coder = FinalCoder::new(vec![0.0; 2], base(2), &[1.0, 1.0], 12, &[]);
+    fn a_code_is_the_part_of_the_cell_of_its_value() {
+        let coder = FinalCoder::new(vec![0.0; 2], base(2), &[1.0, 1.0]);
         let tree = Tree::build();
         for step in -1000..=1000 {
             let value = step as f32 * 0.01;
-            let code = coder.code(value, tree.code(value));
-            assert!(code < 1 << 12);
-            assert_eq!(coder.recs[code as usize], tree.fine_bits(value, 12));
+            let cell = tree.code(value);
+            let code = usize::from(coder.code(value, cell));
+            assert_eq!(code / PARTS, usize::from(cell));
+            // The reconstruction is the middle of the part the value is in
+            let width = coder.part_width[usize::from(cell)] as f32;
+            if value.abs() < LIMIT as f32 {
+                assert!(
+                    (coder.recs[code] - value).abs() <= 0.5001 * width,
+                    "{value}"
+                );
+            }
         }
     }
 
     #[test]
     fn estimates_are_close_to_the_dot_product() {
-        let dim = 64;
         let mut rng = StdRng::seed_from_u64(7);
-        let eig: Vec<f64> = (0..dim).map(|i| 1.0 / (1.0 + i as f64)).collect();
-        let mean: Vec<f32> = (0..dim).map(|_| rng.random_range(-0.1..0.1)).collect();
-        for bits in [9, 12, 13, 16] {
+        // The last code of an odd number of directions ends in the middle of a byte
+        for dim in [63, 64] {
+            let eig: Vec<f64> = (0..dim).map(|i| 1.0 / (1.0 + i as f64)).collect();
+            let mean: Vec<f32> = (0..dim).map(|_| rng.random_range(-0.1..0.1)).collect();
             let dirs = base(dim);
-            let coder = FinalCoder::new(mean.clone(), dirs.clone(), &eig, bits, &[]);
-            // The first directions with a level in the stage records, as a ladder has them
-            let levels: Vec<u8> = (0..dim / 2).map(|i| (LEVELS - i % LEVELS) as u8).collect();
-            let nested = FinalCoder::new(mean.clone(), dirs.clone(), &eig, bits, &levels);
-            let known: usize = levels.iter().map(|&level| usize::from(level)).sum();
-            assert_eq!(nested.code_bytes(), (dim * bits - known).div_ceil(8));
-            let mut codes = vec![0u8; coder.code_bytes()];
-            let mut nested_codes = vec![0u8; nested.code_bytes()];
+            let coder = FinalCoder::new(mean.clone(), dirs.clone(), &eig);
+            let mut code = vec![0u8; coder.code_bytes()];
             let mut worst = 0f32;
             for _ in 0..200 {
                 // Within two standard deviations along every direction
@@ -312,24 +264,16 @@ mod tests {
                 let q: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
                 let mut along = vec![0f32; dim];
                 Projection::new(&coder.dirs, dim).project(&x, &mut along);
-                coder.encode(&along, &mut codes);
-                let estimate = coder.estimate(&coder.query(&q), &[], &codes);
-
-                // Nested in the cells of the stage records, the estimate is the same
-                nested.encode(&along, &mut nested_codes);
-                let prefixes: Vec<u8> = (dirs.chunks_exact(dim).zip(&levels).enumerate())
-                    .map(|(i, (d, &level))| {
-                        let value = (dot(d, &x) - nested.mean_proj[i]) / nested.sd[i];
-                        (u16::from(nested.tree.code(value)) >> (LEVELS - usize::from(level))) as u8
-                    })
-                    .collect();
-                let nested_estimate = nested.estimate(&nested.query(&q), &prefixes, &nested_codes);
-                assert_eq!(nested_estimate, estimate);
+                coder.encode(&along, &mut code);
+                let estimate = coder.estimate(&coder.query(&q), &code);
                 worst = worst.max((estimate - dot(&q, &x)).abs());
             }
             // A part is at most a few sd / 2^(bits - 8) wide
-            let bound = 64.0 / (1u32 << (bits - LEVELS)) as f32;
-            assert!(worst < bound, "{bits} bits: error {worst}, bound {bound}");
+            let bound = 64.0 / PARTS as f32;
+            assert!(
+                worst < bound,
+                "{dim} directions: error {worst}, bound {bound}"
+            );
         }
     }
 }
