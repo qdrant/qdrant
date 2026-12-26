@@ -262,7 +262,23 @@ fn sphere_neighbor(hash: GeoHash, direction: Direction) -> Result<GeoHash, Geoha
     GeoHash::try_from(encoded_string)
 }
 
+/// Encode a point with the maximum precision.
 pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    // `encode` wraps latitude 90 around to the south pole, so move it just inside the range.
+    // Latitudes above 90 are left as is, for `encode` to reject.
+    let max_lat = LAT_RANGE.end - COORD_EPS;
+    let lat = if lat > max_lat && lat <= LAT_RANGE.end {
+        max_lat
+    } else {
+        lat
+    };
+    encode_max_precision_unclamped(lon, lat)
+}
+
+/// Same as [`encode_max_precision`], but latitude 90 ends up at the south pole.
+///
+/// Only for on-disk indexes built before latitude was clamped, to find the hashes they contain.
+pub fn encode_max_precision_unclamped(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
 }
@@ -360,15 +376,19 @@ impl TryFrom<GeoBoundingBox> for GeohashBoundingBox {
             lon: OrderedFloat(max_lon),
         } = bounding_box.bottom_right;
 
-        // The encoder wraps longitude 180 into the cells at -180 and latitude 90 into the cells
-        // at -90, which cuts the cover short. Points on these edges don't match anyway.
-        let inside = |value: f64, end: f64| if value == end { end - COORD_EPS } else { value };
+        // The encoder wraps longitude 180 into the cells at -180, which cuts the cover short.
+        let inside = |lon: f64| {
+            if lon == LON_RANGE.end {
+                lon - COORD_EPS
+            } else {
+                lon
+            }
+        };
 
         // Coordinates are user input (query filters), so don't include them in the error:
         // the error is returned to the client and may end up in logs.
         let encode = |lon, lat| {
-            let (lon, lat) = (inside(lon, LON_RANGE.end), inside(lat, LAT_RANGE.end));
-            encode_max_precision(lon, lat).map_err(|_| {
+            encode_max_precision(inside(lon), lat).map_err(|_| {
                 OperationError::validation_error(
                     "Geo coordinates of the condition are out of range",
                 )
@@ -1017,6 +1037,19 @@ mod tests {
                 assert!(hashes.iter().any(|&hash| city_hash.starts_with(hash)));
             }
         }
+    }
+
+    /// Regression test for <https://github.com/qdrant/qdrant/issues/11781>.
+    #[test]
+    fn encode_max_precision_at_north_pole() {
+        for lon in [-180.0, -73.0, 0.0, 120.0, 180.0] {
+            let below_pole = encode_max_precision(lon, 90.0 - 1e-10).unwrap();
+            for lat in [90.0, 90.0f64.next_down(), 90.0 - COORD_EPS] {
+                assert_eq!(encode_max_precision(lon, lat).unwrap(), below_pole);
+            }
+            assert_ne!(encode_max_precision(lon, -90.0).unwrap(), below_pole);
+        }
+        assert!(encode_max_precision(0.0, 90.0f64.next_up()).is_err());
     }
 
     #[test]

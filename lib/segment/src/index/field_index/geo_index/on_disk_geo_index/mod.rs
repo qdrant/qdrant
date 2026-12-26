@@ -69,6 +69,8 @@ pub struct OnDiskGeoIndex<S: UniversalRead = MmapFile> {
     pub(in super::super) storage: Storage<S>,
     pub(super) points_values_count: usize,
     pub(super) max_values_per_point: usize,
+    /// See [`StoredGeoIndexStat::clamped_latitude`].
+    pub(in super::super) clamped_latitude: bool,
     /// Whether the "no values" mask was read from the compact
     /// `deleted_mask.bin` or the legacy `deleted.bin`.
     pub(super) compact_deleted_mask: bool,
@@ -130,4 +132,8 @@ impl<S: UniversalRead> Storage<S> {
 pub(super) struct StoredGeoIndexStat {
     pub(super) points_values_count: usize,
     pub(super) max_values_per_point: usize,
+    /// Whether points at latitude 90 are stored under north pole hashes.
+    /// Absent on older segments, which have them under south pole hashes.
+    #[serde(default)]
+    pub(super) clamped_latitude: bool,
 }
