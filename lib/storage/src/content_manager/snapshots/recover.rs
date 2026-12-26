@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use collection::collection::Collection;
 use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
-use collection::config::CollectionConfigInternal;
+use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
 use collection::operations::types::{Datatype, SparseIndexParams, SparseVectorParams};
 use collection::operations::verification::new_unchecked_verification_pass;
@@ -161,6 +161,52 @@ async fn _do_recover_from_snapshot(
     .await
 }
 
+/// Check that a snapshot with the given params can be restored into an existing collection.
+fn check_params_compatible(
+    snapshot: &CollectionParams,
+    collection: &CollectionParams,
+) -> Result<(), StorageError> {
+    // List all fields, so that a new one can't be added without deciding whether to check it
+    #[expect(deprecated, reason = "`on_disk_payload` must be listed too")]
+    let CollectionParams {
+        vectors,
+        shard_number,
+        sparse_vectors,
+        // Not checked, the existing collection keeps its own values
+        sharding_method: _,
+        replication_factor: _,
+        write_consistency_factor: _,
+        read_fan_out_factor: _,
+        read_fan_out_delay_ms: _,
+        on_disk_payload: _,
+        payload: _,
+        id_tracker: _,
+    } = snapshot;
+
+    if vectors != &collection.vectors {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {vectors:?}",
+            collection.vectors,
+        )));
+    }
+
+    if !sparse_vectors_compatible(sparse_vectors.as_ref(), collection.sparse_vectors.as_ref()) {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection sparse vectors: {:?} Snapshot sparse vectors: {sparse_vectors:?}",
+            collection.sparse_vectors,
+        )));
+    }
+
+    if shard_number != &collection.shard_number {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {shard_number:?}",
+            collection.shard_number,
+        )));
+    }
+
+    Ok(())
+}
+
 /// Check that sparse vectors have the same names, modifiers and index datatypes.
 ///
 /// Index tuning params are ignored, so that a snapshot taken before they were changed can still be
@@ -302,29 +348,7 @@ pub(super) async fn recover_from_snapshot_data(
 
     let state = collection.state().await;
 
-    // Check config compatibility
-    // Check vectors config
-    if snapshot_config.params.vectors != state.config.params.vectors {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {:?}",
-            state.config.params.vectors, snapshot_config.params.vectors
-        )));
-    }
-    // Check sparse vectors config
-    let snapshot_sparse = &snapshot_config.params.sparse_vectors;
-    let collection_sparse = &state.config.params.sparse_vectors;
-    if !sparse_vectors_compatible(snapshot_sparse.as_ref(), collection_sparse.as_ref()) {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection sparse vectors: {collection_sparse:?} Snapshot sparse vectors: {snapshot_sparse:?}"
-        )));
-    }
-    // Check shard number
-    if snapshot_config.params.shard_number != state.config.params.shard_number {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {:?}",
-            state.config.params.shard_number, snapshot_config.params.shard_number
-        )));
-    }
+    check_params_compatible(&snapshot_config.params, &state.config.params)?;
 
     let is_manual_recovery_state_supported = toc
         .get_channel_service()
