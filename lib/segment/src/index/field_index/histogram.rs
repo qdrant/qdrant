@@ -198,7 +198,7 @@ impl<T: Numericable + Serialize + DeserializeOwned> Histogram<T> {
             .tuple_windows()
             .map(
                 |((a, a_count), (b, _b_count)): ((&Point<T>, &Counts), (&Point<T>, _))| {
-                    let val_range = (b.val - a.val).to_f64();
+                    let val_range = b.val.abs_diff(a.val);
 
                     if val_range == 0. {
                         // Zero-length range is always covered
@@ -211,7 +211,7 @@ impl<T: Numericable + Serialize + DeserializeOwned> Histogram<T> {
                         return (1, 1, 1);
                     }
 
-                    let cover_range = (to_val.min(b.val) - from_val.max(a.val)).to_f64();
+                    let cover_range = to_val.min(b.val).abs_diff(from_val.max(a.val));
 
                     let covered_frac = cover_range / val_range;
                     let estimate = (a_count.right as f64 * covered_frac).round() as usize + 1;
