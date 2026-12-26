@@ -1,6 +1,5 @@
-//! Mean and principal directions of a sample of the base (prototype: `tools/prep.py`, 300,000
-//! rows, `numpy.linalg.eigh`). The codes along principal directions need every direction and its
-//! variance (prototype: `ladder_pca::schedule`), so the whole covariance is decomposed: Householder
+//! Mean and principal directions of a sample of the base. The codes along principal directions need
+//! every direction and its variance, so the whole covariance is decomposed: Householder
 //! reduction to tridiagonal form and the implicit QL algorithm (EISPACK `tred2` / `tql2`).
 
 use rayon::prelude::*;
@@ -227,7 +226,8 @@ pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
 
 /// Eigen-decomposition of a symmetric `m x m` matrix by cyclic Jacobi: (eigenvalues, eigenvectors
 /// as the columns of a row-major `m x m` matrix).
-pub fn jacobi(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
+#[cfg(test)]
+fn jacobi(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
     let mut v = vec![0f64; m * m];
     for i in 0..m {
         v[i * m + i] = 1.0;

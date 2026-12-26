@@ -7,8 +7,8 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use rayon::prelude::*;
 
-use super::codes::Coder;
-use super::config::{FINAL_TAIL_BYTES, RECORD_STAGES};
+use super::codes::{Coder, STAGES};
+use super::config::FINAL_TAIL_BYTES;
 use super::final_code::{FinalCoder, write_tail};
 use super::projection::Projection;
 use crate::data_types::named_vectors::CowVector;
@@ -30,7 +30,7 @@ pub struct Encoder<'a, V, I> {
     pub final_coder: &'a FinalCoder,
     /// On the directions of `final_coder`.
     pub projection: Projection,
-    pub stage_bytes: [usize; RECORD_STAGES],
+    pub stage_bytes: [usize; STAGES],
     /// The point offset at every place of the final records.
     pub offsets: &'a [PointOffsetType],
 }
@@ -117,7 +117,7 @@ where
             write_tail(point, tail);
             let stages = &mut stages[slot * code_bytes..(slot + 1) * code_bytes];
             let (stage0, stage1) = stages.split_at_mut(self.stage_bytes[0]);
-            self.coder.encode_cells(&cells, &mut [stage0, stage1]);
+            self.coder.encode(&cells, [stage0, stage1]);
         }
     }
 }

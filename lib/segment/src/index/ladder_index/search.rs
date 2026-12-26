@@ -10,8 +10,8 @@ use common::universal_io::{ReadRange, UniversalRead};
 use parking_lot::Mutex;
 
 use super::cells::{Budget, CellQuery, Chosen, Passes, Passing};
-use super::codes::QueryCodes;
-use super::config::{PLACE_BYTES, RECORD_ID_BYTES, RECORD_STAGES};
+use super::codes::{QueryCodes, STAGES};
+use super::config::{PLACE_BYTES, RECORD_ID_BYTES};
 use super::coverage::coverage_for;
 use super::data::LadderData;
 use super::env::{LadderSearchKnobs, filter_knobs};
@@ -225,9 +225,7 @@ impl<S: UniversalRead> LadderData<S> {
         };
 
         // Leaves by the dot product with their coded centroid
-        let dots = self
-            .coder
-            .dots(query, self.coder.coded().max(self.router.dirs()));
+        let dots = self.coder.dots(query, self.coder.coded());
         let best = |probe: usize| {
             self.router.route(
                 &dots,
@@ -336,7 +334,7 @@ impl<S: UniversalRead> LadderData<S> {
     }
 
     /// The codes of every stage of the point of record `index`.
-    pub(super) fn stages<'a>(&self, arena: &'a Arena<'_>, index: u32) -> [&'a [u8]; RECORD_STAGES] {
+    pub(super) fn stages<'a>(&self, arena: &'a Arena<'_>, index: u32) -> [&'a [u8]; STAGES] {
         let (_, stages) = arena.record(index);
         let [stage0_bytes, _] = self.config.stage_bytes;
         let (stage0, stage1) = stages.split_at(stage0_bytes);

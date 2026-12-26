@@ -4,6 +4,7 @@ use common::fs::atomic_save_json;
 use common::universal_io::{OkNotFound, UniversalReadFs, read_json_via};
 use serde::{Deserialize, Serialize};
 
+use super::codes::STAGES;
 use crate::common::operation_error::OperationResult;
 
 /// Written last by a build, so its presence marks a complete ladder index.
@@ -30,8 +31,6 @@ pub const LADDER_FINAL_FILE: &str = "ladder_final.bin";
 
 pub const LADDER_FORMAT_VERSION: u32 = 8;
 
-/// Stages of the coder a record holds.
-pub const RECORD_STAGES: usize = 2;
 /// Bytes of the point offset a record starts with.
 pub const RECORD_ID_BYTES: usize = size_of::<u32>();
 /// Bytes of the place of a final record, before the stage codes of its point.
@@ -49,7 +48,7 @@ pub struct LadderConfig {
     /// Records of all leaves, copies included.
     pub record_count: usize,
     /// Bytes of each stage in a record.
-    pub stage_bytes: [usize; RECORD_STAGES],
+    pub stage_bytes: [usize; STAGES],
     /// Bytes of the final code of a point.
     pub final_code_bytes: usize,
     /// Records of the final file: one per point offset of the storage at build.

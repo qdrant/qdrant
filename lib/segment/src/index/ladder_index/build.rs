@@ -11,11 +11,11 @@ use common::types::PointOffsetType;
 use rayon::prelude::*;
 
 use super::cells::{CELL_RECORDS, Divided, divide};
-use super::codes::Coder;
+use super::codes::{Coder, STAGES};
 use super::config::{
     LADDER_CELLS_FILE, LADDER_CODER_FILE, LADDER_FINAL_FILE, LADDER_FORMAT_VERSION,
     LADDER_LEAVES_FILE, LADDER_POINT_CODES_FILE, LADDER_POINT_RECORDS_FILE, LADDER_RECORDS_FILE,
-    LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES, RECORD_ID_BYTES, RECORD_STAGES,
+    LADDER_ROUTER_FILE, LadderConfig, PLACE_BYTES, RECORD_ID_BYTES,
 };
 use super::encode::Encoder;
 use super::final_code::FinalCoder;
@@ -89,7 +89,7 @@ where
     let pca = pca(&points, PCA_SAMPLE, SEED);
     let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
     let final_coder = FinalCoder::new(pca.mean.clone(), pca.dirs.clone(), &pca.eig);
-    let stage_bytes: [usize; RECORD_STAGES] = std::array::from_fn(|stage| coder.bytes(stage));
+    let stage_bytes: [usize; STAGES] = std::array::from_fn(|stage| coder.bytes(stage));
     log::debug!(
         "ladder build of {count} vectors: principal directions in {:.1} s, {} of them in the \
          stage codes",

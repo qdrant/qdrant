@@ -1,7 +1,6 @@
-//! Leaf router: the table of coded leaf centroids (prototype: `src/main.rs`,
-//! `compress_centroids` with `--centroid-dims 128 --centroid-bits 4`). A centroid minus the mean
-//! of the base is projected on the first 128 principal directions; every projection is divided by
-//! its root mean square over all centroids and coded with 4 bits of the nested codebook (`tree`).
+//! Leaf router: the table of coded leaf centroids. A centroid minus the mean of the base is projected
+//! on the first 128 principal directions; every projection is divided by its root mean square over all
+//! centroids and coded with 4 bits of the nested codebook (`tree`).
 //! 64 B per leaf, two directions per byte (direction `2b` in the low nibble of byte `b`).
 //!
 //! The whole table stays in RAM and a query reads nothing from storage. A leaf's score is `q .
@@ -14,6 +13,7 @@
 
 use rayon::prelude::*;
 
+use super::codes::{STAGE_BITS, STAGES};
 use super::pca::dot;
 use super::tree::{LEVELS, Tree};
 
@@ -29,6 +29,9 @@ const BYTE_VALUES: usize = 256;
 const MAGIC: [u8; 8] = *b"LDRLEAF1";
 /// Magic, directions, bits per direction, leaves.
 const HEADER_BYTES: usize = MAGIC.len() + 4 + 4 + 8;
+
+// A search has the products of a query with the directions of the stage codes: not fewer than these
+const _: () = assert!(ROUTER_DIRS * LEVELS <= STAGE_BITS[STAGES - 1]);
 
 /// Directions coded for vectors of `dim` components.
 fn dirs_for(dim: usize) -> usize {
@@ -262,13 +265,8 @@ impl Router {
         self.codes.len() / self.code_bytes
     }
 
-    /// Principal directions a query needs its dot products with.
-    pub fn dirs(&self) -> usize {
-        self.dirs
-    }
-
-    /// The decoded centroid of a leaf: its projections less those of the mean of the base, along
-    /// [`Router::dirs`] principal directions.
+    /// The decoded centroid of a leaf: its projections less those of the mean of the base, along the
+    /// coded principal directions.
     pub fn decode(&self, leaf: usize) -> Vec<f32> {
         let code = &self.codes[leaf * self.code_bytes..(leaf + 1) * self.code_bytes];
         self.scales
@@ -401,7 +399,7 @@ mod tests {
         let mean = uniform(&mut rng, dim, 0.1);
         let centroids = uniform(&mut rng, leaf_count * dim, 1.0);
         let router = Router::build(dim, &centroids, &mean, &directions, &tree).unwrap();
-        assert_eq!(router.dirs(), ROUTER_DIRS);
+        assert_eq!(router.dirs, ROUTER_DIRS);
         assert_eq!(router.leaf_count(), leaf_count);
         let query = uniform(&mut rng, dim, 1.0);
         let dots = query_dots(&query, &directions, dim);
@@ -468,7 +466,7 @@ mod tests {
         let directions = axes(dim, dim);
         let mean = uniform(&mut rng, dim, 0.1);
         let router = Router::build(dim, &centroids, &mean, &directions, &tree).unwrap();
-        assert_eq!(router.dirs(), dim);
+        assert_eq!(router.dirs, dim);
         let query = uniform(&mut rng, dim, 1.0);
         let dots = query_dots(&query, &directions, dim);
         let query_mean_dot = dot(&query, &mean);

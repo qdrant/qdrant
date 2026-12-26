@@ -2,7 +2,7 @@ use super::{Coder, Field, QueryCodes, cent_offset};
 
 const BYTE_VALUES: usize = 256;
 
-/// The estimates a query gives to points by their codes of the first two stages.
+/// The estimates a query gives to points by their codes of both stages.
 ///
 /// The value of a direction depends on its bits in both records. For most directions it is a sum of
 /// a part for each: for those with bits in one record alone, and for those with one bit in each, as
@@ -26,7 +26,7 @@ struct Joint {
 }
 
 impl Coder {
-    /// The estimates of a query by the codes of the first two stages.
+    /// The estimates of a query by the codes of both stages.
     pub fn second_stage(&self, query: &QueryCodes) -> SecondStage {
         let mut fields: Vec<[Field; 2]> = (0..self.coded())
             .map(|dir| {
@@ -38,7 +38,7 @@ impl Coder {
                 [nothing; 2]
             })
             .collect();
-        for (record, stage) in self.stages[..2].iter().enumerate() {
+        for (record, stage) in self.stages.iter().enumerate() {
             for field in &stage.fields {
                 fields[usize::from(field.dir)][record] = *field;
             }
@@ -135,6 +135,7 @@ impl SecondStage {
 #[cfg(test)]
 mod tests {
     use super::super::super::rng::{Rng, gaussian};
+    use super::super::tests::estimate_by_cells;
     use super::*;
 
     #[test]
@@ -151,7 +152,7 @@ mod tests {
                 let coder = Coder::new(vec![0.01; dim], &dirs, &eig);
                 let query: Vec<f32> = (0..dim).map(|_| gaussian(&mut rng) as f32).collect();
                 let dots = coder.dots(&query, coder.coded());
-                let mut codes = coder.query(&query, &dots);
+                let codes = coder.query(&query, &dots);
                 let second = coder.second_stage(&codes);
                 for _ in 0..100 {
                     let records = [0, 1].map(|stage| -> Vec<u8> {
@@ -159,7 +160,7 @@ mod tests {
                             .map(|_| rng.below(256) as u8)
                             .collect()
                     });
-                    let expected = coder.estimate(&mut codes, &[&records[0], &records[1]]);
+                    let expected = estimate_by_cells(&coder, &codes, &[&records[0], &records[1]]);
                     let estimate = second.estimate(&records[0], &records[1]);
                     assert!((estimate - expected).abs() < 1e-4, "{estimate}, {expected}");
                 }

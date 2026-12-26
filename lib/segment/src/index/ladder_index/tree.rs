@@ -1,6 +1,6 @@
-//! Nested scalar codebook for N(0, 1) (prototype: `src/tree.rs`): every cell is split in two at
-//! the point that is optimal for that cell (greedy), reconstruction is the conditional mean. The
-//! index at level `L` is `code8 >> (8 - L)`. Also the normal CDF table of the query rule.
+//! Nested scalar codebook for N(0, 1): every cell is split in two at the point that is optimal for
+//! that cell (greedy), reconstruction is the conditional mean. The index at level `L` is `code8 >> (8 -
+//! L)`.
 
 use std::f64::consts::{PI, SQRT_2};
 
@@ -231,47 +231,6 @@ impl Tree {
             self.cents[level - 1][usize::from(code) >> (LEVELS - level)]
         }
     }
-
-    /// Local experiment: reconstruction of `value` at 16 bits, the middle of the part (one of 256
-    /// equal ones) of its deepest cell it falls into; the outer cells end at 9 sd.
-    #[inline]
-    pub fn fine(&self, value: f32) -> f32 {
-        self.fine_bits(value, 16)
-    }
-
-    /// Local experiment: the same at `bits` bits, `LEVELS < bits <= 16`: the deepest cell is cut
-    /// in `2^(bits - LEVELS)` equal parts.
-    #[inline]
-    pub fn fine_bits(&self, value: f32, bits: usize) -> f32 {
-        const LIMIT: f64 = 9.0;
-        assert!(
-            bits > LEVELS && bits <= 16,
-            "fine_bits covers {} to 16 bits",
-            LEVELS + 1
-        );
-        let parts = f64::from(1u32 << (bits - LEVELS));
-        let cell = usize::from(self.code(value));
-        let low = if cell == 0 {
-            -LIMIT
-        } else {
-            f64::from(self.thresholds[cell - 1])
-        };
-        let high = if cell == self.thresholds.len() {
-            LIMIT
-        } else {
-            f64::from(self.thresholds[cell])
-        };
-        let width = (high - low) / parts;
-        let part = ((f64::from(value) - low) / width)
-            .floor()
-            .clamp(0.0, parts - 1.0);
-        (low + (part + 0.5) * width) as f32
-    }
-
-    /// `alpha = 1 - D`: the shrinkage of the reconstruction at `level`.
-    pub fn alpha(&self, level: usize) -> f64 {
-        1.0 - self.mse[level - 1]
-    }
 }
 
 fn level_edges(thresholds: &[f64], level: usize) -> Vec<f64> {
@@ -280,51 +239,6 @@ fn level_edges(thresholds: &[f64], level: usize) -> Vec<f64> {
     edges.extend((1..(1usize << level)).map(|j| thresholds[j * step - 1]));
     edges.push(f64::INFINITY);
     edges
-}
-
-/// Standard normal CDF by table lookup with linear interpolation (prototype: `src/util.rs`).
-pub struct Phi {
-    table: Vec<f32>,
-}
-
-impl Phi {
-    const RANGE: f32 = 8.0;
-    const PER_UNIT: f32 = 64.0;
-
-    pub fn new() -> Self {
-        let len = (2.0 * Self::RANGE * Self::PER_UNIT) as usize + 2;
-        let table = (0..len)
-            .map(|i| {
-                let z = f64::from(i as f32 / Self::PER_UNIT - Self::RANGE);
-                (0.5 * erfc(-z / SQRT_2)) as f32
-            })
-            .collect();
-        Self { table }
-    }
-
-    #[inline]
-    pub fn eval(&self, z: f32) -> f32 {
-        let t = (z.clamp(-Self::RANGE, Self::RANGE) + Self::RANGE) * Self::PER_UNIT;
-        let i = (t as usize).min(self.table.len() - 2);
-        let frac = t - i as f32;
-        self.table[i] + (self.table[i + 1] - self.table[i]) * frac
-    }
-
-    /// `(Phi(z), the slope of the table at z)`: the slope stands in for the density.
-    #[inline]
-    pub fn eval_slope(&self, z: f32) -> (f32, f32) {
-        let t = (z.clamp(-Self::RANGE, Self::RANGE) + Self::RANGE) * Self::PER_UNIT;
-        let i = (t as usize).min(self.table.len() - 2);
-        let frac = t - i as f32;
-        let step = self.table[i + 1] - self.table[i];
-        (self.table[i] + step * frac, step * Self::PER_UNIT)
-    }
-}
-
-impl Default for Phi {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]
@@ -354,9 +268,9 @@ mod tests {
         assert_eq!(t.thresholds.len(), 255);
         assert!(t.thresholds.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(t.thresholds[127], 0.0);
-        // 1-bit cells reconstruct to ±sqrt(2/pi); alpha(1) = 2/pi.
+        // 1-bit cells reconstruct to ±sqrt(2/pi), and that takes 2/pi of the variance
         assert!((t.cents[0][1] - (2.0 / std::f32::consts::PI).sqrt()).abs() < 1e-5);
-        assert!((t.alpha(1) - 2.0 / PI).abs() < 1e-6);
+        assert!((1.0 - t.mse[0] - 2.0 / PI).abs() < 1e-6);
         for level in 1..=LEVELS {
             let c = &t.cents[level - 1];
             for i in 0..c.len() / 2 {
@@ -392,15 +306,6 @@ mod tests {
         tree.codes(&values, &mut got);
         for (&value, got) in values.iter().zip(got) {
             assert_eq!(got, tree.code(value), "{value}");
-        }
-    }
-
-    #[test]
-    fn phi_is_close_to_the_cdf() {
-        let phi = Phi::new();
-        for z in [-3.0f32, -1.0, -0.3, 0.0, 0.7, 2.5] {
-            let want = 0.5 * erfc(-f64::from(z) / SQRT_2);
-            assert!((f64::from(phi.eval(z)) - want).abs() < 2e-5, "Phi({z})");
         }
     }
 }
