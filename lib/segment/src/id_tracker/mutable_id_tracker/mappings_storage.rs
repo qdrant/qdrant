@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 
 use super::change::{
     MAPPING_FRAME_HEADER_SIZE, MAPPING_FRAME_TAG, MAX_MAPPING_FRAME_PAYLOAD, MappingChange,
-    encode_framed_changes, read_entry, read_entry_with_tag,
+    encode_framed_changes, frame_header_crc, read_entry, read_entry_with_tag,
 };
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::id_tracker::point_mappings::{FileEndianess, PointMappings};
@@ -35,8 +35,6 @@ pub(super) fn store_mapping_changes(
     if changes.is_empty() {
         return Ok(());
     }
-
-    let is_new_file = !mappings_path.exists();
 
     // Create or open file in append mode to write new changes to the end
     let mut file = File::options()
@@ -113,8 +111,9 @@ pub(super) fn store_mapping_changes(
         OperationError::service_error(format!("Failed to fsync ID tracker point mappings: {err}"))
     })?;
 
-    // Make sure a newly created file has its directory entry persisted as well
-    if is_new_file {
+    // Persist the directory entry for a newly created file. Keyed on `file_start_appending == 0`
+    // rather than `!exists()` so a retry after a failed first flush also syncs the directory.
+    if file_start_appending == 0 {
         sync_parent_dir(mappings_path)?;
     }
 
@@ -179,7 +178,7 @@ pub(super) fn load_mappings(
 }
 
 /// One decoded record from the mappings log stream.
-enum MappingRecord {
+pub(super) enum MappingRecord {
     /// A single entry from a legacy unframed log, with the byte offset where it started.
     Legacy {
         change: MappingChange,
@@ -255,24 +254,29 @@ fn read_next_record<R: Read + Seek>(
         }
 
         let payload_len = reader.read_u32::<FileEndianess>()?;
-        let expected_crc = reader.read_u32::<FileEndianess>()?;
+        let payload_crc = reader.read_u32::<FileEndianess>()?;
+        let header_crc = reader.read_u32::<FileEndianess>()?;
 
-        if payload_len == 0 {
-            if expected_crc == 0 && is_all_zero_to_eof(reader)? {
+        // Verify the header CRC before trusting `payload_len` or `payload_crc`. A mid-file bit
+        // flip in `payload_len` (even one that stretches past EOF) fails here while non-zero bytes
+        // follow the header, so it errors loudly instead of silently truncating valid frames.
+        // Only a zero-extended tail from a power loss mid-header has all zeros after the header.
+        if header_crc != frame_header_crc(payload_len, payload_crc) {
+            if is_all_zero_to_eof(reader)? {
                 reader.seek(io::SeekFrom::Start(*position))?;
                 return Ok(None);
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Corrupted ID tracker mapping storage, empty mapping frame",
+                "Corrupted ID tracker mapping storage, CRC32C mismatch in mapping frame header",
             ));
         }
 
-        let frame_size = MAPPING_FRAME_HEADER_SIZE as u64 + u64::from(payload_len);
-        if frame_size > remaining {
-            // Incomplete frame at the end of the file (crash or concurrent flush in progress).
-            reader.seek(io::SeekFrom::Start(*position))?;
-            return Ok(None);
+        if payload_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Corrupted ID tracker mapping storage, empty mapping frame",
+            ));
         }
         if payload_len as usize > MAX_MAPPING_FRAME_PAYLOAD {
             return Err(io::Error::new(
@@ -283,11 +287,18 @@ fn read_next_record<R: Read + Seek>(
             ));
         }
 
+        let frame_size = MAPPING_FRAME_HEADER_SIZE as u64 + u64::from(payload_len);
+        if frame_size > remaining {
+            // `payload_len` passed `header_crc`, so this is genuinely an incomplete trailing frame.
+            reader.seek(io::SeekFrom::Start(*position))?;
+            return Ok(None);
+        }
+
         let mut payload = vec![0u8; payload_len as usize];
         reader.read_exact(&mut payload)?;
 
         let actual_crc = crc32c::crc32c(&payload);
-        if actual_crc != expected_crc {
+        if actual_crc != payload_crc {
             // A CRC mismatch on the trailing frame (or followed only by zero-extended tail bytes)
             // is an unfinished flush; non-zero bytes after it indicate mid-file corruption.
             let is_tail = frame_size == remaining || is_all_zero_to_eof(reader)?;
@@ -336,7 +347,9 @@ fn read_next_record<R: Read + Seek>(
 
 /// Stream [`MappingRecord`]s from `reader`, rewinding to the last complete record on a torn or
 /// zero-filled tail.
-fn read_mapping_records<R>(mut reader: R) -> impl Iterator<Item = OperationResult<MappingRecord>>
+pub(super) fn read_mapping_records<R>(
+    mut reader: R,
+) -> impl Iterator<Item = OperationResult<MappingRecord>>
 where
     R: Read + Seek,
 {
@@ -390,12 +403,15 @@ where
 ///
 /// An error item is returned if reading a mapping change fails due to malformed data. Then the
 /// iterator will not produce any more items.
+#[cfg(test)]
 pub(super) fn read_mappings_iter<R>(
     reader: R,
 ) -> impl Iterator<Item = OperationResult<MappingChange>>
 where
     R: Read + Seek,
 {
+    use std::collections::VecDeque;
+
     let mut records = read_mapping_records(reader);
     let mut buffered: VecDeque<MappingChange> = VecDeque::new();
 
@@ -538,8 +554,9 @@ where
                     let is_torn_legacy_insert = matches!(
                         prev,
                         MappingChange::Insert(external_id, internal_id)
-                            if (internal_id as usize) < mappings.total_point_count()
-                                && !mappings.heads(&external_id).any(|head| head == internal_id)
+                            if mappings
+                                .external_id(internal_id)
+                                .is_some_and(|owner| owner != external_id)
                     );
                     if is_torn_legacy_insert {
                         log::warn!(

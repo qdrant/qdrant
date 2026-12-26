@@ -1088,10 +1088,10 @@ fn test_framed_mappings_mid_file_crc_corruption_errors() {
         tracker.versions_flusher()().unwrap();
     }
 
-    // Flip a bit inside the first frame's payload (after its 9-byte header)
+    // Flip a bit inside the first frame's payload (after its 13-byte header)
     let mut bytes = fs::read(&mappings_file).unwrap();
     assert!(bytes.len() > frame1_len);
-    bytes[10] ^= 0xFF;
+    bytes[14] ^= 0xFF;
     fs::write(&mappings_file, &bytes).unwrap();
 
     let err = MutableIdTracker::open(segment_dir.path(), None).unwrap_err();
@@ -1099,11 +1099,61 @@ fn test_framed_mappings_mid_file_crc_corruption_errors() {
         err.to_string().contains("CRC32C mismatch"),
         "expected CRC32C mismatch error, got: {err}",
     );
+    assert_eq!(
+        fs::metadata(&mappings_file).unwrap().len() as usize,
+        bytes.len(),
+        "mid-file payload corruption must not truncate valid frames after it",
+    );
+}
+
+/// Bit-flip corruption in a frame header's `payload_len` (even one that stretches past EOF)
+/// must fail with a header CRC mismatch instead of being misclassified as a truncated tail and
+/// silently deleting subsequent valid frames.
+#[test]
+fn test_framed_mappings_mid_file_header_length_corruption_errors() {
+    let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mappings_file = mappings_path(segment_dir.path());
+
+    let frame1_len: usize;
+    {
+        let mut tracker = MutableIdTracker::open(segment_dir.path(), None).unwrap();
+        tracker.set_link(PointIdType::NumId(1), 0).unwrap();
+        tracker.set_internal_version(0, 1).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        tracker.versions_flusher()().unwrap();
+        frame1_len = fs::metadata(&mappings_file).unwrap().len() as usize;
+
+        tracker.set_link(PointIdType::NumId(2), 1).unwrap();
+        tracker.set_internal_version(1, 2).unwrap();
+        tracker.mapping_flusher()().unwrap();
+        tracker.versions_flusher()().unwrap();
+    }
+
+    // Flip a single bit in frame 1's `payload_len` (bytes 1..5), changing 13 -> 269 (past EOF)
+    let mut bytes = fs::read(&mappings_file).unwrap();
+    assert!(bytes.len() > frame1_len);
+    assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 13);
+    bytes[2] ^= 0x01; // 13 -> 269
+    assert!(269 > bytes.len());
+    fs::write(&mappings_file, &bytes).unwrap();
+
+    let err = MutableIdTracker::open(segment_dir.path(), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("CRC32C mismatch in mapping frame header"),
+        "expected header CRC32C mismatch error, got: {err}",
+    );
+    assert_eq!(
+        fs::metadata(&mappings_file).unwrap().len() as usize,
+        bytes.len(),
+        "damaged frame length must not truncate valid frames after it",
+    );
 }
 
 /// Pre-upgrade legacy unframed logs that suffered an ext4 power-loss zero-extended tail (including
-/// mid-entry zeroing of an Insert's slot into an already-owned slot, as in #12403) must recover
-/// cleanly without losing previously committed points, while keeping legitimate legacy relinks.
+/// mid-entry zeroing of an Insert's slot into an already-owned live slot, as in #12403) must
+/// recover cleanly without losing previously committed points, while keeping legitimate legacy
+/// relinks and deleted-slot reuses.
 #[test]
 fn test_legacy_unframed_zero_tail_recovery() {
     let segment_dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
@@ -1137,12 +1187,12 @@ fn test_legacy_unframed_zero_tail_recovery() {
     assert_eq!(fs::metadata(&mappings_file).unwrap().len(), entry0_len);
     assert_eq!(
         mappings
-            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly,),
+            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly),
         Some(0),
     );
     assert_eq!(
         mappings
-            .internal_id_with_behavior(&PointIdType::NumId(4409), DeferredBehavior::VisibleOnly,),
+            .internal_id_with_behavior(&PointIdType::NumId(4409), DeferredBehavior::VisibleOnly),
         None,
     );
 
@@ -1171,7 +1221,47 @@ fn test_legacy_unframed_zero_tail_recovery() {
     assert_eq!(read_to, valid_len);
     assert_eq!(
         mappings
-            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly,),
+            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly),
+        Some(0),
+    );
+
+    // Legitimate reuse of a deleted slot (`Insert(A, 0), Delete(A), Insert(B, 0)`) before a zero
+    // tail must NOT be discarded because slot 0 has no live owner.
+    let mut reuse_legacy = Vec::new();
+    write_entry(
+        &mut reuse_legacy,
+        MappingChange::Insert(PointIdType::NumId(4420), 0),
+    )
+    .unwrap();
+    write_entry(
+        &mut reuse_legacy,
+        MappingChange::Delete(PointIdType::NumId(4420)),
+    )
+    .unwrap();
+    write_entry(
+        &mut reuse_legacy,
+        MappingChange::Insert(PointIdType::NumId(4409), 0),
+    )
+    .unwrap();
+    let reuse_valid_len = reuse_legacy.len() as u64;
+    reuse_legacy.extend_from_slice(&[0u8; 16]);
+    fs::write(&mappings_file, &reuse_legacy).unwrap();
+
+    let LoadedMappings {
+        mappings,
+        abandoned_relocations: _,
+        read_to,
+    } = load_mappings(&mappings_file, None, |_| true).unwrap();
+    assert_eq!(read_to, reuse_valid_len);
+    assert_eq!(fs::metadata(&mappings_file).unwrap().len(), reuse_valid_len);
+    assert_eq!(
+        mappings
+            .internal_id_with_behavior(&PointIdType::NumId(4420), DeferredBehavior::VisibleOnly),
+        None,
+    );
+    assert_eq!(
+        mappings
+            .internal_id_with_behavior(&PointIdType::NumId(4409), DeferredBehavior::VisibleOnly),
         Some(0),
     );
 }

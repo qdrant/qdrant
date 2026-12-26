@@ -41,23 +41,37 @@ impl MappingChange {
 /// bytes `1..=6` ([`MappingChangeType`]):
 ///
 /// ```text
-/// +------------------+------------------+-------------+-------------------------------------+
-/// | tag: u8 (= 0x07) | payload_len: u32 | crc32c: u32 | payload: serialized legacy entries  |
-/// +------------------+------------------+-------------+-------------------------------------+
+/// +------------------+------------------+------------------+-----------------+-------------------------------------+
+/// | tag: u8 (= 0x07) | payload_len: u32 | payload_crc: u32 | header_crc: u32 | payload: serialized legacy entries  |
+/// +------------------+------------------+------------------+-----------------+-------------------------------------+
 /// ```
+///
+/// `header_crc` is the CRC32C of the preceding 9 header bytes (`tag`, `payload_len`, `payload_crc`),
+/// so a mid-file bit flip in `payload_len` (even one that stretches past EOF) is detected as header
+/// corruption rather than mistaken for an incomplete trailing frame.
 ///
 /// A frame is always non-empty (`payload_len > 0`), so a zero-filled tail from an unfinished flush
 /// can never decode as a valid frame, and any partial/zeroed byte inside a frame fails CRC32C
 /// instead of silently morphing into a different insert or delete.
 pub(super) const MAPPING_FRAME_TAG: u8 = 7;
 
-/// Size in bytes of a framed batch header (`tag: u8` + `payload_len: u32` + `crc32c: u32`).
+/// Size in bytes of a framed batch header
+/// (`tag: u8` + `payload_len: u32` + `payload_crc: u32` + `header_crc: u32`).
 pub(super) const MAPPING_FRAME_HEADER_SIZE: usize =
-    size_of::<u8>() + size_of::<u32>() + size_of::<u32>();
+    size_of::<u8>() + size_of::<u32>() + size_of::<u32>() + size_of::<u32>();
 
 /// Maximum payload size of a single framed batch in bytes, keeping lengths bounded well below
 /// `u32::MAX` while fitting millions of entries in a single frame.
 pub(super) const MAX_MAPPING_FRAME_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// Compute the CRC32C checksum covering a frame's leading `tag`, `payload_len`, and `payload_crc`.
+pub(super) fn frame_header_crc(payload_len: u32, payload_crc: u32) -> u32 {
+    let mut header = [0u8; size_of::<u8>() + size_of::<u32>() + size_of::<u32>()];
+    header[0] = MAPPING_FRAME_TAG;
+    header[1..5].copy_from_slice(&payload_len.to_le_bytes());
+    header[5..9].copy_from_slice(&payload_crc.to_le_bytes());
+    crc32c::crc32c(&header)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -205,8 +219,8 @@ pub(super) fn encode_framed_changes(
     let mut idx = 0;
     while idx < changes.len() {
         let header_start = out.len();
-        out.push(MAPPING_FRAME_TAG);
-        out.extend_from_slice(&[0u8; size_of::<u32>() * 2]);
+        out.extend_from_slice(&[0u8; MAPPING_FRAME_HEADER_SIZE]);
+        out[header_start] = MAPPING_FRAME_TAG;
         let payload_start = out.len();
 
         while idx < changes.len() {
@@ -224,10 +238,12 @@ pub(super) fn encode_framed_changes(
         let payload = &out[payload_start..];
         debug_assert!(!payload.is_empty());
         let payload_len = u32::try_from(payload.len()).expect("frame payload fits in u32");
-        let crc = crc32c::crc32c(payload);
+        let payload_crc = crc32c::crc32c(payload);
+        let header_crc = frame_header_crc(payload_len, payload_crc);
 
         out[header_start + 1..header_start + 5].copy_from_slice(&payload_len.to_le_bytes());
-        out[header_start + 5..header_start + 9].copy_from_slice(&crc.to_le_bytes());
+        out[header_start + 5..header_start + 9].copy_from_slice(&payload_crc.to_le_bytes());
+        out[header_start + 9..header_start + 13].copy_from_slice(&header_crc.to_le_bytes());
     }
 
     Ok(())
