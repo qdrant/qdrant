@@ -754,6 +754,46 @@ fn query_across_antimeridian(#[case] index_type: IndexType) {
     assert_eq!(point_offsets, vec![2]);
 }
 
+/// Regression test for <https://github.com/qdrant/qdrant/issues/11781>.
+#[rstest]
+#[case(IndexType::Mutable)]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn query_points_at_north_pole(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    let (mut builder, _temp_dir, _db) = create_builder(index_type);
+    for (idx, point) in [
+        GeoPoint::new_unchecked(0.0, 90.0),
+        GeoPoint::new_unchecked(120.0, 90.0),
+        GeoPoint::new_unchecked(0.0, -90.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        builder
+            .add_point(idx as PointOffsetType, &[&json!([point])])
+            .unwrap();
+    }
+    let mut index = builder.finalize().unwrap();
+
+    let circle = |lat, meters| {
+        let radius = GeoRadius {
+            center: GeoPoint::new_unchecked(0.0, lat),
+            radius: OrderedFloat(meters),
+        };
+        condition_for_geo_radius("test", radius)
+    };
+    let near_pole = |lat| circle(lat, 20_000.0);
+
+    assert_eq!(filtered_points(&index, &circle(90.0, 500.0)), vec![0, 1]);
+    assert_eq!(filtered_points(&index, &near_pole(89.9)), vec![0, 1]);
+    assert_eq!(filtered_points(&index, &near_pole(-89.9)), vec![2]);
+
+    index.remove_point(0).unwrap();
+    assert_eq!(filtered_points(&index, &near_pole(89.9)), vec![1]);
+    assert_eq!(filtered_points(&index, &near_pole(-89.9)), vec![2]);
+}
+
 /// Removing a point with duplicate geo values in a multi-value geo field
 /// must not produce spurious "no points for hash X was found" warnings.
 #[rstest]
