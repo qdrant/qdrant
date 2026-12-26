@@ -4,11 +4,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use common::bitvec::BitSlice;
-use common::mmap::{AdviceSetting, create_and_ensure_length};
+use common::mmap::AdviceSetting;
 use common::stored_bitslice::StoredBitSlice;
 use common::types::PointOffsetType;
 use common::universal_io::{
     OpenOptions, Populate, ReadRange, StoredStruct, UniversalReadFs, UniversalWrite,
+    UniversalWriteFs,
 };
 use fs_err as fs;
 
@@ -106,14 +107,13 @@ where
         let status_file = status_file(directory);
         if !fs.exists(&status_file)? {
             let length = std::mem::size_of::<DynamicFlagsStatus>();
-            //TODO(uio): migrate when UniversalWriteFs is available
-            create_and_ensure_length(&status_file, length)?;
+            fs.create(&status_file, length)?;
         }
         Ok(status_file)
     }
 
     pub fn open(fs: &S::Fs, directory: &Path, populate: Populate) -> OperationResult<Self> {
-        fs::create_dir_all(directory)?;
+        fs.create_dir(directory)?;
         let status_path = Self::ensure_status_file(fs, directory)?;
 
         let mut status: StoredStruct<S, DynamicFlagsStatus> = StoredStruct::open(
@@ -129,7 +129,7 @@ where
         )?;
 
         if status.current_file_id != 0 {
-            // Migrate
+            // Migrate byte by byte: it seems possible to leave fs_err
             fs::copy(
                 directory.join(FLAGS_FILE_LEGACY),
                 directory.join(FLAGS_FILE),
@@ -195,14 +195,7 @@ where
         let capacity_bytes = file_size_for(num_flags);
         let path = directory.join(FLAGS_FILE);
 
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        file.set_len(capacity_bytes as u64)?;
-        drop(file);
+        fs.create(&path, capacity_bytes)?;
 
         let options = OpenOptions {
             writeable: true,
@@ -522,5 +515,51 @@ mod tests_mod {
         assert_eq!(file_size_for(1024), 128);
         assert_eq!(file_size_for(1025), 256);
         assert_eq!(file_size_for(10000), 2048);
+    }
+
+    #[test]
+    fn test_legacy_file_migration() {
+        let dir = Builder::new().prefix("storage_dir").tempdir().unwrap();
+        let num_flags = 1000;
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let random_flags: Vec<bool> = iter::repeat_with(|| rng.random()).take(num_flags).collect();
+
+        {
+            let mut dynamic_flags =
+                DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::No).unwrap();
+            dynamic_flags.set_len(&Fs::default(), num_flags).unwrap();
+            random_flags
+                .iter()
+                .enumerate()
+                .filter(|(_, flag)| **flag)
+                .for_each(|(i, _)| assert!(!dynamic_flags.set(i, true).unwrap()));
+            dynamic_flags.flusher()().unwrap();
+
+            // Rewind to the legacy two-file layout: the current file becomes
+            // the legacy file, and the status points at it.
+            fs::rename(
+                dir.path().join(FLAGS_FILE),
+                dir.path().join(FLAGS_FILE_LEGACY),
+            )
+            .unwrap();
+            assert!(!fs::exists(dir.path().join(FLAGS_FILE)).unwrap());
+            assert!(fs::exists(dir.path().join(FLAGS_FILE_LEGACY)).unwrap());
+            dynamic_flags.status.current_file_id = 1;
+            dynamic_flags.status.flusher()().unwrap();
+        }
+
+        // Reopening migrates: the legacy file is copied over the current file,
+        // and the status points at the current file again.
+        {
+            let dynamic_flags =
+                DynamicStoredFlags::<S>::open(&Fs::default(), dir.path(), Populate::No).unwrap();
+            assert!(fs::exists(dir.path().join(FLAGS_FILE)).unwrap());
+            assert_eq!(dynamic_flags.status.current_file_id, 0);
+            assert_eq!(dynamic_flags.status.len, num_flags);
+            for (i, flag) in random_flags.iter().enumerate() {
+                assert_eq!(dynamic_flags.get(i).unwrap(), *flag);
+            }
+        }
     }
 }
