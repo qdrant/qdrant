@@ -110,6 +110,8 @@ impl<S: UniversalRead> CellTable<S> {
         let mut care = 1.0;
         let mut floor = Floor::default();
         let mut scores = Vec::new();
+        // How many own records are before each cell of a leaf
+        let mut own_before = Vec::new();
         let chances = loop {
             let before = groups.len();
             if at_hand < next {
@@ -150,22 +152,26 @@ impl<S: UniversalRead> CellTable<S> {
                 let first = cells.start;
                 let mut may = false;
                 let first_record = table.first_record[first];
+                let in_leaf = |cell: usize| (table.first_record[cell] - first_record) as usize;
                 let own = match &points {
                     Some((passing, words)) => {
                         let records = table.records_of(leaf) as usize;
-                        Some((&passing.passes, passing.points.of(words, leaf, records)?))
+                        let own = passing.points.of(words, leaf, records)?;
+                        own.count_before((first..=cells.end).map(in_leaf), &mut own_before);
+                        Some((&passing.passes, own))
                     }
                     None => None,
                 };
                 scorer.scores(leaf, codes.of(cells.clone())?, &mut scores);
                 for (cell, &score) in cells.zip(&scores) {
-                    let in_leaf = |cell: usize| (table.first_record[cell] - first_record) as usize;
-                    let of_cell = in_leaf(cell)..in_leaf(cell + 1);
-                    let records = of_cell.len() as f32;
+                    let records = (in_leaf(cell + 1) - in_leaf(cell)) as f32;
                     // What passes of a cell without a chance does not matter
                     let mut share = everywhere;
                     may |= scorer.push_within(score, cell, &floor, &mut groups, || {
-                        share = own.map_or(1.0, |(passes, own)| passes.share(own.of(of_cell)));
+                        share = own.map_or(1.0, |(passes, own)| {
+                            let at = cell - first;
+                            passes.share(own.of(own_before[at]..own_before[at + 1]))
+                        });
                         records * share
                     });
                     sizes.push(records);

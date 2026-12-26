@@ -6,10 +6,10 @@ use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 
 use super::column::{Column, SearchColumn};
+use super::ones::{self, WORD_BITS, Word};
 use crate::common::operation_error::{OperationError, OperationResult};
 
 const WORD_BYTES: usize = size_of::<u32>();
-const WORD_BITS: usize = u32::BITS as usize;
 
 /// The points whose own records are in every leaf.
 ///
@@ -131,9 +131,9 @@ impl<S: UniversalRead> LeafPoints<S> {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OwnPoints<'w> {
     /// A bit per record of the leaf.
-    is_own: &'w [[u8; WORD_BYTES]],
+    is_own: &'w [Word],
     /// The point of every bit set.
-    points: &'w [[u8; WORD_BYTES]],
+    points: &'w [Word],
 }
 
 impl<'w> OwnPoints<'w> {
@@ -142,33 +142,24 @@ impl<'w> OwnPoints<'w> {
         words
             .split_at_checked(records.div_ceil(WORD_BITS))
             .map(|(is_own, points)| Self { is_own, points })
-            .filter(|own| own.before(records) == own.points.len())
+            .filter(|own| ones::count(own.is_own) == own.points.len())
             .ok_or_else(|| {
                 OperationError::service_error("the points of a leaf do not match its records")
             })
     }
 
-    /// How many of the first `records` are own ones.
-    fn before(&self, records: usize) -> usize {
-        let (whole, rest) = (records / WORD_BITS, records % WORD_BITS);
-        let ones = |word: u32| word.count_ones() as usize;
-        let in_rest = match rest {
-            0 => 0,
-            rest => ones(u32::from_le_bytes(self.is_own[whole]) & ((1 << rest) - 1)),
-        };
-        let whole = self.is_own[..whole].iter();
-        whole
-            .map(|word| ones(u32::from_le_bytes(*word)))
-            .sum::<usize>()
-            + in_rest
+    /// How many own records are before each of the ascending `places` in the leaf, into `counts`.
+    pub(super) fn count_before(&self, places: impl Iterator<Item = usize>, counts: &mut Vec<u32>) {
+        ones::count_before(self.is_own, places, counts);
     }
 
-    /// The points whose own records are among `records` of the leaf.
+    /// The points of the own records `own`, counted from the first one of the leaf.
+    #[inline]
     pub(super) fn of(
         &self,
-        records: Range<usize>,
-    ) -> impl ExactSizeIterator<Item = PointOffsetType> + 'w {
-        self.points[self.before(records.start)..self.before(records.end)]
+        own: Range<u32>,
+    ) -> impl ExactSizeIterator<Item = PointOffsetType> + use<'w> {
+        self.points[own.start as usize..own.end as usize]
             .iter()
             .map(|point| PointOffsetType::from_le_bytes(*point))
     }
@@ -230,10 +221,13 @@ mod tests {
                 .filter_map(|(record, owner)| Some((record, (*owner)?)))
                 .collect();
             assert_eq!(own.records().collect::<Vec<_>>(), expected);
+            let mut before = Vec::new();
+            own.count_before(0..=size, &mut before);
             for first in 0..=size {
                 for end in [first, (first + 9).min(size), size] {
                     let expected: Vec<u32> = owners[first..end].iter().flatten().copied().collect();
-                    assert_eq!(own.of(first..end).collect::<Vec<_>>(), expected);
+                    let points = own.of(before[first]..before[end]);
+                    assert_eq!(points.collect::<Vec<_>>(), expected);
                 }
             }
             assert!(points.of(&words, leaf, size + 64).is_err());
