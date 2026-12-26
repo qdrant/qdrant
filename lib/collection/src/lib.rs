@@ -17,6 +17,7 @@ pub mod telemetry;
 mod update_handler;
 pub mod wal_ack_pin;
 pub mod wal_delta;
+pub mod workload_telemetry;
 
 pub mod events;
 #[cfg(feature = "testing")]

@@ -12673,6 +12673,17 @@
               "$ref": "#/components/schemas/ShardCleanStatusTelemetry"
             },
             "nullable": true
+          },
+          "workload": {
+            "description": "Workload summary. Absent if this node has no shards of the collection, or if they were too busy to collect it.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CollectionWorkloadTelemetry"
+              },
+              {
+                "nullable": true
+              }
+            ]
           }
         }
       },
@@ -13461,17 +13472,6 @@
       },
       "VectorIndexSearchesTelemetry": {
         "type": "object",
-        "required": [
-          "filtered_exact",
-          "filtered_large_cardinality",
-          "filtered_plain",
-          "filtered_small_cardinality",
-          "filtered_sparse",
-          "unfiltered_exact",
-          "unfiltered_hnsw",
-          "unfiltered_plain",
-          "unfiltered_sparse"
-        ],
         "properties": {
           "index_name": {
             "type": "string",
@@ -13960,6 +13960,38 @@
         "properties": {
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "CollectionWorkloadTelemetry": {
+        "description": "Segment telemetry of a collection, summed over all segments and vector names on this node.",
+        "type": "object",
+        "required": [
+          "num_indexed_vectors",
+          "num_segments",
+          "num_vectors",
+          "searches"
+        ],
+        "properties": {
+          "num_segments": {
+            "description": "Segments that exist now, not the configured target. Includes temporary segments of running optimizations.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "num_vectors": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "num_indexed_vectors": {
+            "description": "The part of `num_vectors` that is in an HNSW or a sparse index.",
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          },
+          "searches": {
+            "$ref": "#/components/schemas/VectorIndexSearchesTelemetry"
           }
         }
       },
