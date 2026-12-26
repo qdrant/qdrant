@@ -336,8 +336,10 @@ mod tests {
                     leaf_scores: &leaf_scores,
                     tree: coder.tree(),
                 };
-                let chosen = table.choose_listed(&query, &listed, 1000, budget).unwrap();
-                let parts = in_parts.choose_listed(&query, &listed, 1000, budget);
+                let chosen = table
+                    .choose_listed(&query, &listed, 4, 1000, budget)
+                    .unwrap();
+                let parts = in_parts.choose_listed(&query, &listed, 4, 1000, budget);
                 assert_eq!(parts.unwrap(), chosen);
                 let ranges = chosen.ranges;
                 assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
@@ -510,7 +512,9 @@ mod tests {
             let ranges = table.choose(&query, 6, budget, None).unwrap().ranges;
             // Something is read for a filter even when the scores say nothing
             let listed = Listed::new((0..total as u32).step_by(7).collect(), &table.cells);
-            let of_listed = table.choose_listed(&query, &listed, 100, budget).unwrap();
+            let of_listed = table
+                .choose_listed(&query, &listed, 2, 100, budget)
+                .unwrap();
             let of_listed = of_listed.ranges;
             assert!(!of_listed.is_empty(), "{name}");
             let cost: u32 = of_listed.iter().map(|(first, end)| end - first + 100).sum();

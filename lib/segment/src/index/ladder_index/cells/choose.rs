@@ -11,7 +11,7 @@ use crate::common::operation_error::OperationResult;
 const LAST_LEAVES_SHARE: f64 = 0.1;
 
 /// The leaves scored hold at least this many times the records wanted.
-const HELD_PER_WANTED: f64 = 2.0;
+pub(super) const HELD_PER_WANTED: f64 = 2.0;
 
 /// The part of the records it is otherwise ready to miss that a query misses when none of those
 /// around it pass its filter.

@@ -425,6 +425,7 @@ impl<S: UniversalRead> LadderData<S> {
                 tree: self.coder.tree(),
             },
             &listed.listed,
+            listed.first_leaves,
             listed.pool,
             Budget {
                 request: listed.budget.request,

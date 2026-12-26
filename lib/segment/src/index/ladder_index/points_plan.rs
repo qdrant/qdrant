@@ -58,7 +58,9 @@ pub(super) struct ListedRecords {
     pub(super) listed: Listed,
     /// The points by offset.
     bits: BitVec,
-    /// Points of the filter whose chances are estimated.
+    /// Leaves with points of the filter that a query looks at first.
+    pub(super) first_leaves: usize,
+    /// Points of the filter whose chances are estimated at most.
     pub(super) pool: usize,
     pub(super) budget: Budget,
 }
@@ -174,8 +176,9 @@ impl<S: UniversalRead> LadderData<S> {
             return Ok(PointsPlan::Records(ListedRecords {
                 listed: Listed::new(records, cells),
                 bits: bits_of(&points),
-                // Of the points of the filter as many as the first look of a search without one is
-                // at
+                // As a search without a filter
+                first_leaves: limits.base_probe.saturating_mul(knobs.cell_pool),
+                // As many as the first look of such a search is at
                 pool: limits
                     .base_probe
                     .saturating_mul(limits.leaf_points_mean)
