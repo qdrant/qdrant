@@ -260,7 +260,7 @@ pub fn manhattan_similarity(v1: &[VectorElementType], v2: &[VectorElementType]) 
 
 pub fn cosine_preprocess(vector: DenseVector) -> DenseVector {
     let mut length: f32 = vector.iter().map(|x| x * x).sum();
-    if length.is_infinite() || length < f32::MIN_POSITIVE {
+    if length.is_infinite() || length < f32::EPSILON {
         return normalize_with_f64(vector);
     }
     if is_length_zero_or_normalized(length) {
@@ -373,6 +373,13 @@ mod tests {
                 );
             }
         }
+
+        // Subnormal squared components whose sum exceeds `f32::MIN_POSITIVE` must still
+        // normalize accurately and stay idempotent on repeated preprocessing.
+        let subnormal_sum = vec![1e-20_f32; 128];
+        let once = <CosineMetric as Metric<VectorElementType>>::preprocess(subnormal_sum);
+        let twice = <CosineMetric as Metric<VectorElementType>>::preprocess(once.clone());
+        assert_eq!(once, twice);
     }
 
     /// If we preprocess a vector multiple times, we expect the same result.
