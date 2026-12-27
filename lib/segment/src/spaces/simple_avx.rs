@@ -156,7 +156,7 @@ pub(crate) unsafe fn cosine_preprocess_avx(mut vector: DenseVector) -> DenseVect
         for i in 0..n - m {
             length += (*ptr.add(i)).powi(2);
         }
-        if length.is_infinite() {
+        if length.is_infinite() || length < f32::EPSILON {
             return normalize_with_f64(vector);
         }
         if is_length_zero_or_normalized(length) {

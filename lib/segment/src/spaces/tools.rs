@@ -6,14 +6,17 @@ use crate::data_types::vectors::DenseVector;
 
 /// Normalize a vector using `f64` for the length computation.
 ///
-/// Squaring the components of a large `f32` vector can overflow to infinity, which would
-/// otherwise turn the normalized vector into all zeros.
+/// Squaring the components of a large or tiny `f32` vector can overflow to infinity,
+/// lose precision to subnormals, or underflow to zero.
 pub(super) fn normalize_with_f64(mut vector: DenseVector) -> DenseVector {
     let length = vector
         .iter()
         .map(|&x| f64::from(x).powi(2))
         .sum::<f64>()
         .sqrt();
+    if length == 0.0 {
+        return vector;
+    }
     for x in &mut vector {
         *x = (f64::from(*x) / length) as f32;
     }
@@ -30,7 +33,7 @@ pub(super) fn normalize_with_f64(mut vector: DenseVector) -> DenseVector {
 /// renormalizing stable, while small enough to not affect regular normalizations.
 #[inline]
 pub fn is_length_zero_or_normalized(length: f32) -> bool {
-    length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6
+    length == 0.0 || (length - 1.0).abs() <= 1.0e-6
 }
 
 pub fn peek_top_smallest_iterable<I, E: Ord>(elements: I, top: usize) -> Vec<E>
