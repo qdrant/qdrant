@@ -260,7 +260,7 @@ pub fn manhattan_similarity(v1: &[VectorElementType], v2: &[VectorElementType]) 
 
 pub fn cosine_preprocess(vector: DenseVector) -> DenseVector {
     let mut length: f32 = vector.iter().map(|x| x * x).sum();
-    if length.is_infinite() {
+    if length.is_infinite() || length < f32::MIN_POSITIVE {
         return normalize_with_f64(vector);
     }
     if is_length_zero_or_normalized(length) {
@@ -298,6 +298,80 @@ mod tests {
             let scaled = <CosineMetric as Metric<VectorElementType>>::preprocess(scaled);
             let score = <CosineMetric as Metric<VectorElementType>>::similarity(&base, &scaled);
             assert!((score - 1.0).abs() < 1e-6, "dimension {dim}: {score}");
+        }
+    }
+
+    /// Cosine similarity is invariant to positive scaling, including small norms whose squared
+    /// norm falls below `f32::EPSILON`, becomes subnormal, or underflows to zero in `f32`.
+    /// Cover the scalar, SSE and AVX preprocessing paths.
+    #[test]
+    fn test_cosine_preprocessing_with_small_norm() {
+        for dim in [2, 4, 16, 32] {
+            let mut query = vec![0.0; dim];
+            query[0] = 1.0;
+
+            let mut small = vec![0.0; dim];
+            small[0] = 0.00001;
+
+            let mut competitor = vec![0.0; dim];
+            competitor[0] = 1.0;
+            competitor[1] = 1.0;
+
+            let zero = vec![0.0; dim];
+
+            let query = <CosineMetric as Metric<VectorElementType>>::preprocess(query);
+            let small = <CosineMetric as Metric<VectorElementType>>::preprocess(small);
+            let competitor = <CosineMetric as Metric<VectorElementType>>::preprocess(competitor);
+            let zero_res = <CosineMetric as Metric<VectorElementType>>::preprocess(zero.clone());
+
+            assert!(
+                (small[0] - 1.0).abs() < 1e-6,
+                "dimension {dim}: {:?}",
+                &small[..2]
+            );
+            assert!(small[1..].iter().all(|&x| x == 0.0), "dimension {dim}");
+
+            let small_score =
+                <CosineMetric as Metric<VectorElementType>>::similarity(&query, &small);
+            let competitor_score =
+                <CosineMetric as Metric<VectorElementType>>::similarity(&query, &competitor);
+            assert!(
+                small_score > competitor_score,
+                "dimension {dim}: {small_score} <= {competitor_score}"
+            );
+            assert!(
+                (small_score - 1.0).abs() < 1e-6,
+                "dimension {dim}: {small_score}"
+            );
+            assert_eq!(zero_res, zero, "dimension {dim}");
+        }
+    }
+
+    #[test]
+    fn test_cosine_preprocessing_with_underflow() {
+        for dim in [2, 4, 16, 32] {
+            let base: DenseVector = (0..dim)
+                .map(|i| match i % 4 {
+                    0 => 1.0,
+                    1 => -2.0,
+                    2 => 3.0,
+                    _ => -4.0,
+                })
+                .collect();
+            let base_norm = <CosineMetric as Metric<VectorElementType>>::preprocess(base.clone());
+
+            for scale in [1e-20_f32, 1e-25_f32] {
+                let scaled = base.iter().map(|x| x * scale).collect();
+                let scaled_norm = <CosineMetric as Metric<VectorElementType>>::preprocess(scaled);
+                let score = <CosineMetric as Metric<VectorElementType>>::similarity(
+                    &base_norm,
+                    &scaled_norm,
+                );
+                assert!(
+                    (score - 1.0).abs() < 1e-6,
+                    "dimension {dim}, scale {scale:e}: {score}"
+                );
+            }
         }
     }
 
