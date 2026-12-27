@@ -165,6 +165,18 @@ pub struct Tree {
     pub mse: Vec<f64>,
 }
 
+/// What values with the root mean square `rms` are divided by before they are coded: a positive number
+/// that products with it leave finite, whatever the values are.
+pub fn scale_of(rms: f64) -> f32 {
+    const LARGEST: f32 = 1e37;
+    if rms <= f64::from(LARGEST) {
+        (rms as f32).max(1e-12)
+    } else {
+        // Or not a number
+        LARGEST
+    }
+}
+
 impl Tree {
     pub fn build() -> Self {
         let mut cells = vec![(f64::NEG_INFINITY, f64::INFINITY)];

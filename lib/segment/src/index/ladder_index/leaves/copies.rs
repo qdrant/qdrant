@@ -10,6 +10,10 @@ use super::smallest::Smallest;
 const MAX_COPIES: usize = 2;
 /// Nearest other centers a copy chooses from.
 const CANDIDATES: usize = 48;
+/// A point whose squared distance to the center of its leaf is at most this part of its squared length
+/// gets no copies. Many equal points fill leaves with the same center: all their copies would go to one
+/// of these, and none of them would lead a query to a point it does not find without.
+const AT_CENTER: f32 = 1e-4;
 
 /// A copy a point could get.
 #[derive(Clone, Copy)]
@@ -148,6 +152,9 @@ impl CopyWork {
                 &mut own_score,
             );
             let own_distance = distance(own_score[0], own[0]);
+            if own_distance <= (AT_CENTER * norm).max(f32::MIN_POSITIVE) {
+                continue;
+            }
             dots(centers, Rows::Of(&own), centers, Rows::Of(leaf), products);
             add_overlap(loss, score, products, norm - own_score[0], own_distance);
             for which in 0..MAX_COPIES.min(leaf.len()) {

@@ -26,7 +26,9 @@ use crate::index::query_optimization::filter_checks::FilterChecks;
 use crate::index::struct_payload_index::StructPayloadIndex;
 use crate::index::{VectorIndex, VectorIndexRead};
 use crate::telemetry::VectorIndexSearchesTelemetry;
-use crate::types::{Distance, Filter, SearchParams, VectorDataConfig};
+use crate::types::{
+    Distance, Filter, Indexes, SearchParams, VectorDataConfig, VectorStorageDatatype,
+};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
@@ -41,17 +43,37 @@ pub fn ladder_build_wanted(vector_config: &VectorDataConfig, available_vectors: 
         size: _,
         distance,
         storage_type: _,
-        index: _,
+        index,
         quantization_config: _,
         multivector_config,
-        datatype: _,
+        datatype,
     } = vector_config;
+    let normalized = match datatype.unwrap_or_default() {
+        VectorStorageDatatype::Float32
+        | VectorStorageDatatype::Float16
+        | VectorStorageDatatype::Turbo1
+        | VectorStorageDatatype::Turbo2
+        | VectorStorageDatatype::Turbo4
+        | VectorStorageDatatype::Turbo8
+        | VectorStorageDatatype::Turbo16 => true,
+        // A cosine space of bytes keeps them as they came
+        VectorStorageDatatype::Uint8 => false,
+    };
     // Estimates are dot products
     let distance_supported = match distance {
-        Distance::Cosine | Distance::Dot => true,
+        Distance::Dot => true,
+        Distance::Cosine => normalized,
         Distance::Euclid | Distance::Manhattan => false,
     };
+    // Without links an HNSW is no index, and that is what was asked for
+    let index_wanted = match index {
+        Indexes::Plain {} => false,
+        Indexes::Hnsw(hnsw_config) => {
+            hnsw_config.m > 0 || hnsw_config.payload_m.is_some_and(|m| m > 0)
+        }
+    };
     ladder_enabled()
+        && index_wanted
         && distance_supported
         && multivector_config.is_none()
         && available_vectors >= MIN_POINTS
@@ -181,7 +203,7 @@ impl VectorIndexRead for LadderIndex {
         top: usize,
         params: Option<&SearchParams>,
     ) -> OperationResult<FilterChecks> {
-        // Filtered queries go through the plain scan
+        // As the plain scan: the points of a filter are listed once for all searches that share it
         self.plain
             .filter_checks(query_vectors, cardinality, top, params)
     }

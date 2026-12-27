@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use super::super::tree::{LEVELS, Tree};
+use super::super::tree::{LEVELS, Tree, scale_of};
 use super::scores::CellScores;
 
 /// Principal directions a center is coded along (fewer when the stage codes have fewer).
@@ -53,7 +53,7 @@ impl CellCodes {
         let scales: Vec<f32> = (0..dirs)
             .map(|d| {
                 let sum: f64 = parts.iter().map(|part| part[d]).sum();
-                ((sum / records.max(1.0)).sqrt() as f32).max(1e-12)
+                scale_of((sum / records.max(1.0)).sqrt())
             })
             .collect();
         let bytes = code_bytes(dirs);

@@ -29,6 +29,13 @@ const MAX_RECORDS_PER_POINT: usize = 3;
 /// are the ones a filter keeps out. A larger result takes more of them anyway.
 const CAREFUL_FINALS: usize = 100;
 
+/// Times a query without a filter reads records at most, when it finds deleted points among the nearest.
+const MOST_LOOKS: usize = 4;
+/// It reads again when of the records it looked for fewer than this part are of points that are left,
+/// and then looks for at most so many times as many.
+const LEFT_AS_EXPECTED: f64 = 0.8;
+const MOST_MORE: f64 = 8.0;
+
 /// What the first read round leaves for the second.
 pub(super) struct Candidates {
     /// The places of the final records of points, and the points, in no order.
@@ -78,6 +85,21 @@ pub(super) enum LeafChoice<'a> {
     },
     /// The records of the points of a filter.
     Records(&'a ListedRecords),
+}
+
+/// An estimate of a point, the point, and the index of its record.
+type Estimated = (f32, PointOffsetType, u32);
+
+/// How many of the best `count` records of `found` and `deleted` are of `found`.
+fn left_of_best(found: &[Estimated], deleted: &[Estimated], count: f64) -> f64 {
+    if deleted.is_empty() {
+        return count;
+    }
+    let estimates = |records: &[Estimated]| records.iter().map(|&(x, _, _)| x).collect::<Vec<_>>();
+    let mut all = [estimates(found), estimates(deleted)].concat();
+    let best = (count.ceil() as usize).clamp(1, all.len());
+    let (_, worst, _) = all.select_nth_unstable_by(best - 1, |a, b| b.total_cmp(a));
+    found.iter().filter(|(x, _, _)| *x >= *worst).count() as f64
 }
 
 /// A point scored from its final record.
@@ -137,12 +159,15 @@ impl<S: UniversalRead> LadderData<S> {
                 probe.clamp(1, leaf_count),
             )
         };
+        let codes = self.coder.query(query, &dots);
         let mut care = 1.0;
-        let read = match leaves {
+        let (bytes, mut first) = match leaves {
             LeafChoice::Records(listed) => {
                 let chosen = self.listed_records(query, &dots, listed, thinned);
                 care = chosen.care;
-                chosen.ranges
+                let bytes = self.read_records(chosen.ranges)?;
+                let first = self.first_stage(&codes, &bytes, &may_return);
+                (bytes, first)
             }
             LeafChoice::Cells {
                 probe,
@@ -161,63 +186,46 @@ impl<S: UniversalRead> LadderData<S> {
                     everywhere: passing as f32,
                 });
                 budget.wanted *= thinned;
+                let (wanted, coverage) = (budget.wanted, budget.coverage);
                 if passing_points.is_none() {
                     budget.wanted /= passing;
                 }
-                let chosen =
-                    self.best_cells(query, &dots, first_leaves, budget, passing_points.as_ref());
-                if chosen.ranges.is_empty() {
-                    self.records_of_leaves(best(probe))
-                } else {
-                    care = chosen.care;
-                    chosen.ranges
+                let mut looks = 1;
+                loop {
+                    let chosen = self.best_cells(
+                        query,
+                        &dots,
+                        first_leaves,
+                        budget,
+                        passing_points.as_ref(),
+                    );
+                    let by_cells = !chosen.ranges.is_empty();
+                    let ranges = if by_cells {
+                        care = chosen.care.max(care);
+                        chosen.ranges
+                    } else {
+                        self.records_of_leaves(best(probe))
+                    };
+                    let bytes = self.read_records(ranges)?;
+                    let found = self.first_stage(&codes, &bytes, &may_return);
+                    if !by_cells || passing_points.is_some() || looks == MOST_LOOKS {
+                        break (bytes, found);
+                    }
+                    // Nothing has told the cells which points were deleted. Around some queries there may
+                    // be no others
+                    let deleted = self.first_stage(&codes, &bytes, &|id| !may_return(id));
+                    let left = left_of_best(&found, &deleted, budget.wanted);
+                    if left >= LEFT_AS_EXPECTED * wanted {
+                        break (bytes, found);
+                    }
+                    // As with a filter that keeps out the points around the query
+                    budget.coverage = coverage;
+                    care = budget.take_care(left / budget.wanted / passing);
+                    budget.wanted *= (wanted / left).min(MOST_MORE);
+                    looks += 1;
                 }
             }
         };
-
-        // Neighboring records in one range
-        let record_bytes = self.config.record_bytes();
-        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(read.len());
-        for (start, end) in read {
-            if start == end {
-                continue;
-            }
-            match ranges.last_mut() {
-                Some(last) if last.1 == start => last.1 = end,
-                Some(_) | None => ranges.push((start, end)),
-            }
-        }
-        let total_records: usize = ranges.iter().map(|&(s, e)| (e - s) as usize).sum();
-        let mut arena: Vec<u8> = Vec::with_capacity(total_records * record_bytes);
-        self.records.read_batch::<Random, u8, (), OperationError>(
-            ranges.iter().map(|&(start, end)| {
-                let range = ReadRange::new(
-                    u64::from(start) * record_bytes as u64,
-                    u64::from(end - start) * record_bytes as u64,
-                );
-                ((), range)
-            }),
-            Random,
-            |(), bytes| {
-                arena.extend_from_slice(bytes);
-                Ok(())
-            },
-        )?;
-
-        // First stage: every record read
-        let arena = Arena {
-            bytes: &arena,
-            stride: record_bytes,
-            skip: RECORD_ID_BYTES,
-        };
-        let codes = self.coder.query(query, &dots);
-        let mut first: Vec<(f32, PointOffsetType, u32)> = Vec::with_capacity(total_records);
-        for (index, record) in (0u32..).zip(arena.bytes.chunks_exact(record_bytes)) {
-            let id = PointOffsetType::from_le_bytes([record[0], record[1], record[2], record[3]]);
-            if may_return(id) {
-                first.push((codes.est1(self.stages(&arena, index)[0]), id, index));
-            }
-        }
 
         // The best of them go on, one record per point. The copies of a point carry the same codes, so
         // the best `n` points are among the best `MAX_RECORDS_PER_POINT * n` records.
@@ -234,7 +242,69 @@ impl<S: UniversalRead> LadderData<S> {
         let final_count = knobs.final_count(top);
         let final_count =
             final_count.max(((final_count as f64 * care) as usize).min(CAREFUL_FINALS));
+        let arena = self.arena(&bytes);
         self.best_candidates(&codes, &arena, first, second_count, final_count, ask)
+    }
+
+    /// `bytes` of records of the leaves.
+    fn arena<'a>(&self, bytes: &'a [u8]) -> Arena<'a> {
+        Arena {
+            bytes,
+            stride: self.config.record_bytes(),
+            skip: RECORD_ID_BYTES,
+        }
+    }
+
+    /// The records of the ascending `ranges`, one after the other. One read round.
+    fn read_records(&self, ranges: Vec<(u32, u32)>) -> OperationResult<Vec<u8>> {
+        // Neighboring records in one range
+        let record_bytes = self.config.record_bytes();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if start == end {
+                continue;
+            }
+            match joined.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                Some(_) | None => joined.push((start, end)),
+            }
+        }
+        let total_records: usize = joined.iter().map(|&(s, e)| (e - s) as usize).sum();
+        let mut records: Vec<u8> = Vec::with_capacity(total_records * record_bytes);
+        self.records.read_batch::<Random, u8, (), OperationError>(
+            joined.iter().map(|&(start, end)| {
+                let range = ReadRange::new(
+                    u64::from(start) * record_bytes as u64,
+                    u64::from(end - start) * record_bytes as u64,
+                );
+                ((), range)
+            }),
+            Random,
+            |(), bytes| {
+                records.extend_from_slice(bytes);
+                Ok(())
+            },
+        )?;
+        Ok(records)
+    }
+
+    /// The first stage: the records `bytes` of the points `wants` says yes to, each with its estimate, its
+    /// point and its index.
+    fn first_stage(
+        &self,
+        codes: &QueryCodes,
+        bytes: &[u8],
+        wants: &impl Fn(PointOffsetType) -> bool,
+    ) -> Vec<Estimated> {
+        let arena = self.arena(bytes);
+        let mut found = Vec::new();
+        for (index, record) in (0u32..).zip(bytes.chunks_exact(arena.stride)) {
+            let id = PointOffsetType::from_le_bytes([record[0], record[1], record[2], record[3]]);
+            if wants(id) {
+                found.push((codes.est1(self.stages(&arena, index)[0]), id, index));
+            }
+        }
+        found
     }
 
     /// The codes of every stage of the point of record `index`.

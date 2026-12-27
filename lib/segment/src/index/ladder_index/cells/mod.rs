@@ -10,8 +10,7 @@
 //! - [`Cells::choose`] picks the cells a query reads, [`Cells::choose_listed`] the records of the
 //!   points of a filter.
 //!
-//! The file is optional. The records of a leaf have no order of their own, so an index with cells
-//! can be searched by whole leaves too.
+//! The records of a leaf have no order of their own, so an index can be searched by whole leaves too.
 
 mod chances;
 mod choose;
@@ -399,6 +398,44 @@ mod tests {
         assert!(recall > 0.9, "recall {recall}");
     }
 
+    /// Many equal points, as of a base without vectors of its own: they get no copies, for those would
+    /// all go to one leaf, and a leaf of more equal records than a cell can hold is divided all the same.
+    #[test]
+    fn many_equal_points_are_divided() {
+        let (dim, count, leaves) = (4usize, 140_000usize, 500usize);
+        let rows = vec![0.5f32; count * dim];
+        let points = Matrix { dim, rows: &rows };
+        let stopped = AtomicBool::new(false);
+        let pca = pca(&points, 1000, 1);
+        let coder = Coder::new(pca.mean.clone(), &pca.dirs, &pca.eig);
+        let laid_out = lay_out(&points, leaves, 1.5, 7, &stopped).unwrap();
+        assert!(laid_out.copies.is_empty());
+        let all: Vec<u32> = (0..count as u32).collect();
+        for (mut records, centers) in [
+            (laid_out.own, laid_out.centers),
+            (vec![all], rows[..dim].to_vec()),
+        ] {
+            let router = Router::build(dim, &centers, &pca.mean, &pca.dirs, coder.tree()).unwrap();
+            let by = Divided {
+                centers: &centers,
+                router: &router,
+                mean: &pca.mean,
+                dirs: &pca.dirs,
+                coded: coder.coded(),
+                tree: coder.tree(),
+                cell_records: CELL_RECORDS,
+            };
+            let cells = divide(&points, &mut records, &by, 3, &stopped).unwrap();
+            let mut offsets = vec![0u32];
+            for leaf in &records {
+                offsets.push(offsets[offsets.len() - 1] + leaf.len() as u32);
+            }
+            assert_eq!(offsets.last(), Some(&(count as u32)));
+            let read = Cells::from_bytes(&cells.to_bytes(), cell_dirs(coder.coded()), &offsets);
+            assert!(read.expect("the table of the cells") == cells);
+        }
+    }
+
     /// Bases with nothing to tell the points apart, or with values no base should hold: the build
     /// ends, keeps every point, and a query gets ranges within the records.
     #[test]
@@ -475,6 +512,16 @@ mod tests {
                     .all(|&(first, end)| first < end && end as usize <= total),
                 "{name}"
             );
+            // An index of them can be opened
+            let mut offsets = vec![0u32];
+            for leaf in &records {
+                offsets.push(offsets[offsets.len() - 1] + leaf.len() as u32);
+            }
+            let read = Cells::from_bytes(&cells.to_bytes(), cell_dirs(coder.coded()), &offsets);
+            assert!(read.is_some(), "{name}: the table of the cells");
+            let leaves = laid_out.centers.len() / dim;
+            let read = Router::from_hot_bytes(&router.to_hot_bytes(), dim, leaves, coder.tree());
+            assert!(read.is_ok(), "{name}: {:?}", read.err());
             println!("{name}: {} cells, {} ranges", cells.count(), ranges.len());
         }
     }

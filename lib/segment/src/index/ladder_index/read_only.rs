@@ -106,7 +106,7 @@ impl<S: UniversalReadExt> VectorIndexRead for ReadOnlyLadderIndex<S> {
         top: usize,
         params: Option<&SearchParams>,
     ) -> OperationResult<FilterChecks> {
-        // Filtered queries go through the plain scan
+        // As the plain scan: the points of a filter are listed once for all searches that share it
         self.plain
             .filter_checks(query_vectors, cardinality, top, params)
     }

@@ -40,6 +40,7 @@ use crate::id_tracker::immutable_id_tracker::ImmutableIdTracker;
 use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
 use crate::id_tracker::{IdTracker, IdTrackerEnum, IdTrackerRead, for_each_unique_point};
 use crate::index::field_index::FieldIndex;
+use crate::index::ladder_index::ladder_build_wanted;
 use crate::index::sparse_index::sparse_vector_index::SparseVectorIndexOpenArgs;
 use crate::index::struct_payload_index::{IndexLoadMode, StorageType, StructPayloadIndex};
 use crate::index::{PayloadIndex, PayloadIndexRead, VectorIndexEnum};
@@ -999,7 +1000,7 @@ impl SegmentBuilder {
         Ok(())
     }
 
-    /// Whether the HNSW build of `vector_name` never reads its original vectors.
+    /// Whether the index build of `vector_name` never reads its original vectors.
     fn index_build_reads_only_quantized(&self, vector_name: &VectorNameBuf) -> bool {
         let Some(config) = self.segment_config.vector_data.get(vector_name) else {
             return false;
@@ -1016,6 +1017,11 @@ impl SegmentBuilder {
             Indexes::Plain {} => return false,
         };
         if hnsw_config.inline_storage.unwrap_or(false) {
+            return false;
+        }
+        let vectors = self.vector_data.get(vector_name);
+        let vectors = vectors.map_or(0, |data| data.vector_storage.available_vector_count());
+        if ladder_build_wanted(config, vectors) {
             return false;
         }
         config

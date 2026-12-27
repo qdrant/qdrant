@@ -140,19 +140,49 @@ pub fn sum_in_order(parts: usize, part: impl Fn(usize) -> Vec<f64> + Sync) -> Ve
     sum
 }
 
-/// Reads a point; `false` for one with a value that is not a finite number.
-fn read_finite(points: &impl Points, id: u32, out: &mut [f32]) -> bool {
+/// The squared length of a point is at most this many times the median one, or it has no say in the
+/// directions.
+const LONGEST: f32 = 1e4;
+
+/// Reads a point; `false` for one longer than `longest` squared, or with a value that is not a finite
+/// number.
+fn read_usual(points: &impl Points, id: u32, longest: f32, out: &mut [f32]) -> bool {
     points.read(id as usize, out);
-    out.iter().all(|x| x.is_finite())
+    dot(out, out) <= longest
+}
+
+/// The median squared length of the points of a part of the sample `ids`, if it is a positive number.
+fn median_length(points: &impl Points, ids: &[u32]) -> Option<f32> {
+    const LENGTHS: usize = 1_000;
+    let mut vector = vec![0f32; points.dim()];
+    let mut lengths: Vec<f32> = ids
+        .iter()
+        .step_by(ids.len().div_ceil(LENGTHS).max(1))
+        .map(|&id| {
+            points.read(id as usize, &mut vector);
+            dot(&vector, &vector)
+        })
+        .filter(|length| length.is_finite())
+        .collect();
+    lengths.sort_unstable_by(f32::total_cmp);
+    let median = lengths.get(lengths.len() / 2).copied();
+    median.filter(|&median| median > 0.0)
 }
 
 /// Mean and principal directions of a sample of `sample` of the points. Points with values that are
-/// not finite numbers are left out: one of them would spoil every direction.
+/// not finite numbers are left out, and those many times longer than the others: one of them would
+/// spoil every direction.
 pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
     /// Parts of the sample with a sum of their own: a covariance of `f64` each.
     const PARTS: usize = 32;
     let dim = points.dim();
     let ids = sample_ids(points.count(), sample, seed);
+    // Rows are divided by the usual length of a point: the sums of the squares of large values do not fit
+    // `f32`
+    let (longest, unit) = match median_length(points, &ids) {
+        Some(median) => ((LONGEST * median).min(f32::MAX), median.sqrt()),
+        None => (f32::MAX, 1.0),
+    };
     let parts: Vec<&[u32]> = ids
         .chunks(ids.len().div_ceil(PARTS).next_multiple_of(BLOCK).max(1))
         .collect();
@@ -161,7 +191,7 @@ pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
         let mut acc = vec![0f64; dim + 1];
         let mut v = vec![0f32; dim];
         for &id in parts[part] {
-            if read_finite(points, id, &mut v) {
+            if read_usual(points, id, longest, &mut v) {
                 add_f64(&mut acc[..dim], &v);
                 acc[dim] += 1.0;
             }
@@ -177,8 +207,10 @@ pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
         let mut rows = vec![0f32; BLOCK * dim];
         for ids in parts[part].chunks(BLOCK) {
             for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(dim)) {
-                if read_finite(points, id, row) {
-                    row.iter_mut().zip(&mean).for_each(|(x, m)| *x -= m);
+                if read_usual(points, id, longest, row) {
+                    row.iter_mut()
+                        .zip(&mean)
+                        .for_each(|(x, m)| *x = (*x - m) / unit);
                 } else {
                     row.fill(0.0);
                 }
@@ -219,7 +251,7 @@ pub fn pca(points: &impl Points, sample: usize, seed: u64) -> Pca {
         for (o, v) in dirs[r * dim..(r + 1) * dim].iter_mut().zip(&d) {
             *o = (sign * v / norm) as f32;
         }
-        eig.push(vals[col].max(0.0));
+        eig.push(vals[col].max(0.0) * f64::from(unit).powi(2));
     }
     Pca { mean, dirs, eig }
 }
@@ -541,6 +573,29 @@ mod tests {
                     let dots = f64::from(dot(d, &found.dirs[other * dim..(other + 1) * dim]));
                     assert!((dots - if other == r { 1.0 } else { 0.0 }).abs() < 1e-5);
                 }
+            }
+        }
+    }
+
+    /// A row that is nothing like the others changes neither the directions nor the variances.
+    #[test]
+    fn a_huge_row_does_not_count() {
+        let (dim, count) = (8usize, 3000usize);
+        let mut rng = Rng::new(22);
+        let mut data: Vec<f32> = (0..count * dim)
+            .map(|j| gaussian(&mut rng) as f32 / (1.0 + (j % dim) as f32))
+            .collect();
+        for huge in [1e6f32, 1e20, f32::INFINITY, f32::NAN] {
+            data[17 * dim..18 * dim].fill(huge);
+            let found = pca(&Matrix { dim, rows: &data }, count, 3);
+            for r in 0..dim {
+                let want = 1.0 / (1.0 + r as f64).powi(2);
+                assert!(
+                    (found.eig[r] - want).abs() < 0.2 * want,
+                    "{huge}: {:?}",
+                    found.eig
+                );
+                assert!(found.dirs[r * dim + r] > 0.97, "{huge}: direction {r}");
             }
         }
     }

@@ -53,6 +53,7 @@ static KNOBS: Mutex<()> = Mutex::new(());
 /// shortest one, and none.
 const CHECK_BYTES: [usize; 3] = [1 << 30, 10, 0];
 
+mod odd_requests;
 mod places;
 
 /// Points around `CENTERS` random centers.

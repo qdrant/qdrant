@@ -16,7 +16,7 @@ use super::pca::dot;
 use super::plan_kinds::{FilterPlanKind, count_plan};
 use super::points_plan::PointsPlan;
 use super::split::{DeletedPoints, Known, Split, SplitFilter, has_conditions, split_filter};
-use crate::common::operation_error::{OperationError, OperationResult};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::common::operation_time_statistics::{
     OperationDurationsAggregator, ScopeDurationMeasurer,
 };
@@ -89,8 +89,8 @@ fn dense_nearest(query: &QueryVector) -> Option<&Vec<f32>> {
 /// are listed before any point is scored. A wide one is listed too, or the payload index is asked
 /// about the best candidates, whichever is cheaper, see [`split_filter`].
 ///
-/// The plain scan honours `indexed_only` as on a segment without an index: it returns nothing
-/// for a segment over the threshold.
+/// The plain scan does without `indexed_only`: on a segment without an index it would return nothing,
+/// and this one has an index.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search<S, I, V, Q, P>(
     data: &LadderData<S>,
@@ -111,10 +111,16 @@ where
     Q: QuantizedVectorsRead,
     P: PayloadIndexRead,
 {
+    let plain_params = params.map(|params| {
+        let mut params = params.clone();
+        params.indexed_only = false;
+        params
+    });
+    let plain_params = plain_params.as_ref();
     let exact = params.is_some_and(|params| params.exact);
     let any_through_ladder = vectors.iter().any(|query| dense_nearest(query).is_some());
     if exact || top == 0 || !any_through_ladder {
-        return view.search(vectors, filter, top, params, query_context);
+        return view.search(vectors, filter, top, plain_params, query_context);
     }
     // Every point passes a filter without conditions
     let filter = filter.filter(|filter| has_conditions(filter));
@@ -131,6 +137,9 @@ where
         flags: [point_deleted, view.vector_storage.deleted_vector_bitslice()],
         total_points: view.id_tracker.total_point_count(),
     };
+    // The share of the points of the index that are left
+    let left = view.id_tracker.available_point_count().max(1) as f64;
+    let left = (left / data.config.indexed_vector_count.max(1) as f64).min(1.0);
     let distance = view.vector_storage.distance();
     let dim = data.config.dim;
 
@@ -231,8 +240,9 @@ where
     vectors
         .iter()
         .map(|&query| {
+            check_process_stopped(&query_context.is_stopped())?;
             let Some(dense) = dense_nearest(query) else {
-                let mut found = view.search(&[query], filter, top, params, query_context)?;
+                let mut found = view.search(&[query], filter, top, plain_params, query_context)?;
                 return Ok(found.pop().unwrap_or_default());
             };
             if dense.len() != dim {
@@ -272,7 +282,7 @@ where
                             probe: limits.base_probe,
                             first_leaves: limits.first_leaves(limits.base_probe),
                             budget: limits.cells,
-                            passing: 1.0,
+                            passing: left,
                         },
                         knobs,
                         is_deleted,

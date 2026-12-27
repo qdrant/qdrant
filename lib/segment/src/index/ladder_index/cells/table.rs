@@ -42,8 +42,20 @@ fn running_sums(counts: impl Iterator<Item = u32>) -> Vec<u32> {
 impl Cells {
     /// `cells` holds the cells of every leaf, `counts` the records of every cell.
     pub fn new(cells: &[u16], counts: Vec<u16>, codes: CellCodes, spread: Spread) -> Self {
+        /// The squares of large scores do not fit `f32`.
+        const LARGEST: f32 = 1e37;
         let Spread { variances, factors } = spread;
-        let logs: Vec<f32> = variances.iter().map(|v| v.max(1e-30).ln()).collect();
+        let logs: Vec<f32> = variances
+            .iter()
+            .map(|&variance| {
+                if variance <= LARGEST {
+                    variance.max(1e-30)
+                } else {
+                    LARGEST
+                }
+                .ln()
+            })
+            .collect();
         let (low, high) = logs
             .iter()
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), &x| {

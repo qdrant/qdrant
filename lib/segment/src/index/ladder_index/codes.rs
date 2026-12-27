@@ -13,7 +13,7 @@
 //! sqrt(lambda_i)`; directions without bits contribute nothing.
 
 use super::pca::dot;
-use super::tree::{LEVELS, Tree};
+use super::tree::{LEVELS, Tree, scale_of};
 
 mod second;
 
@@ -34,8 +34,9 @@ impl Field {
     #[inline]
     fn get(&self, rec: &[u8]) -> u8 {
         let (b, sh) = (usize::from(self.bit / 8), u32::from(self.bit % 8));
-        let lo = u16::from(rec[b]);
-        let hi = rec.get(b + 1).map_or(0, |&x| u16::from(x));
+        // A direction without bits in a record has no byte there
+        let byte = |b: usize| rec.get(b).map_or(0, |&x| u16::from(x));
+        let (lo, hi) = (byte(b), byte(b + 1));
         (((lo | (hi << 8)) >> sh) & ((1u16 << self.bits) - 1)) as u8
     }
 
@@ -172,7 +173,7 @@ impl Coder {
         let dirs = dirs[..coded * dim].to_vec();
         let sd = eig[..coded]
             .iter()
-            .map(|&l| (l.max(0.0).sqrt() as f32).max(1e-12))
+            .map(|&l| scale_of(l.max(0.0).sqrt()))
             .collect();
         let cents: Vec<f32> = (1..=LEVELS)
             .flat_map(|level| tree.cents[level - 1].clone())

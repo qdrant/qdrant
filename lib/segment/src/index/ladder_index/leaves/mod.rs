@@ -79,6 +79,7 @@ pub fn lay_out(
         lists = members(&leaf_of, count);
         let centers = means(points, &lists);
         leaf_of = assign(points, &lists, &centers, ASSIGN_PROBES);
+        check_process_stopped(stopped)?;
     }
     done("points to their nearest centers")?;
     split_empty(points, &mut leaf_of, count, seed);

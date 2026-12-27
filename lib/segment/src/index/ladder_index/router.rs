@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::codes::{STAGE_BITS, STAGES};
 use super::pca::dot;
-use super::tree::{LEVELS, Tree};
+use super::tree::{LEVELS, Tree, scale_of};
 
 /// Principal directions a centroid is coded along (fewer when the vectors have fewer components).
 pub const ROUTER_DIRS: usize = 128;
@@ -141,7 +141,7 @@ impl Router {
                         f64::from(projection) * f64::from(projection)
                     })
                     .sum();
-                ((total / leaf_count.max(1) as f64).sqrt() as f32).max(1e-12)
+                scale_of((total / leaf_count.max(1) as f64).sqrt())
             })
             .collect();
 

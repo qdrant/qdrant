@@ -138,6 +138,20 @@ mod tests {
     use super::super::tests::estimate_by_cells;
     use super::*;
 
+    /// With so few directions all bits are in the first record, and the second one is empty.
+    #[test]
+    fn a_query_that_is_not_finite_gets_estimates() {
+        let dim = 32;
+        let mut dirs = vec![0f32; dim * dim];
+        (0..dim).for_each(|i| dirs[i * dim + i] = 1.0);
+        let coder = Coder::new(vec![0.0; dim], &dirs, &vec![1.0; dim]);
+        assert_eq!(coder.bytes(1), 0);
+        let query = vec![f32::INFINITY; dim];
+        let dots = coder.dots(&query, coder.coded());
+        let second = coder.second_stage(&coder.query(&query, &dots));
+        assert!(!second.estimate(&vec![7; coder.bytes(0)], &[]).is_finite());
+    }
+
     #[test]
     fn the_estimates_are_those_by_the_cells() {
         let mut rng = Rng::new(23);

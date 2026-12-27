@@ -259,10 +259,22 @@ fn divide_leaf(
         wanted += cells;
     }
     let mut counts = vec![0u32; wanted];
+    // The table holds the size of a cell as `u16`, and the k-means does not part equal records however
+    // many there are: a full cell goes on as another one
+    let mut goes_on: Vec<u32> = (0..wanted as u32).collect();
+    for cell in &mut cell_of {
+        let at = &mut goes_on[*cell as usize];
+        if counts[*at as usize] == u32::from(u16::MAX) {
+            *at = counts.len() as u32;
+            counts.push(0);
+        }
+        counts[*at as usize] += 1;
+        *cell = *at;
+    }
+    let wanted = counts.len();
     let mut sums = vec![0f32; wanted * dim];
     for (row, &cell) in cell_of.iter().enumerate() {
         let cell = cell as usize;
-        counts[cell] += 1;
         rows.add_to(row, &mut sums[cell * dim..(cell + 1) * dim]);
     }
     let order = axis_order(&sums, &counts, dim);
@@ -462,7 +474,8 @@ fn spread(groups: &[Group], queries: &Queries) -> Spread {
     let mut factors = [1f32; GROUPS];
     for g in 0..GROUPS {
         let [scored, relative] = sums[g];
-        factors[g] = if scored >= GROUP_RECORDS && relative > 0.0 {
+        factors[g] = if scored >= GROUP_RECORDS && relative > 0.0 && relative < f64::from(f32::MAX)
+        {
             (relative / scored) as f32
         } else if g > 0 {
             factors[g - 1]

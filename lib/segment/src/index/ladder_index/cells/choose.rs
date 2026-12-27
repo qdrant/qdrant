@@ -203,7 +203,7 @@ impl Cells {
 impl Budget {
     /// Covers more when the records around the query pass a filter `around` times as often as all
     /// others do. Returns how many times less is missed.
-    pub(super) fn take_care(&mut self, around: f64) -> f64 {
+    pub fn take_care(&mut self, around: f64) -> f64 {
         let missed = around.clamp(LEAST_MISSED, 1.0);
         self.coverage = 1.0 - (1.0 - self.coverage) * missed;
         1.0 / missed
