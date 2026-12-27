@@ -59,7 +59,7 @@ async fn patch_consensus_state(
         auth.check_global_access(AccessRequirements::new().manage(), "patch_consensus_state")?;
 
         if !service_config.enable_consensus_state_patch {
-            return Err(StorageError::forbidden(
+            return Err(StorageError::bad_request(
                 "Consensus state patch API is disabled in the configuration, \
                  enable it with `service.enable_consensus_state_patch`",
             ));

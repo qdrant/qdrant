@@ -66,7 +66,7 @@ def test_consensus_state_patch(tmp_path: pathlib.Path):
 
     # Patch API is disabled by default, reading consensus state is not
     resp = requests.patch(f"{restarted_uri}/cluster/consensus_state", json=diff)
-    assert resp.status_code == 403, resp.text
+    assert resp.status_code == 400, resp.text
     get_consensus_state(restarted_uri)
 
 
