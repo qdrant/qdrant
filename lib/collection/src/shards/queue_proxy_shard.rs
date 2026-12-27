@@ -330,6 +330,11 @@ impl QueueProxyShard {
         }
         Ok(CollectionMemoryReport::default())
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_update_locked(&self) -> bool {
+        self.inner_unchecked().update_lock.try_lock().is_err()
+    }
 }
 
 #[async_trait]
