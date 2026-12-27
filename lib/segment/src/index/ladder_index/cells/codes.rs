@@ -30,8 +30,8 @@ pub fn code_bytes(dirs: usize) -> usize {
 
 impl CellCodes {
     /// Codes the rows of `centers` (`cells x dirs`): the projections of the centers less those of
-    /// their leaves. The cells count by their records (`counts`): the center of a stray with a cell
-    /// of its own is far from the leaf, and would make the codes of all others coarse.
+    /// their leaves. The cells count by their records (`counts`): the center of a few records like
+    /// nothing else in the leaf is far from it, and would make the codes of all others coarse.
     pub fn build(centers: &[f32], counts: &[u16], dirs: usize, tree: &Tree) -> Self {
         /// Rows summed by one task; the sums are added in order.
         const TASK: usize = 4096;

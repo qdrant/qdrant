@@ -182,7 +182,7 @@ where
                 to_pass,
                 filter_knobs.check_bytes,
             )?;
-            let listed = if (in_ram || split.checks_every_point) && limits.is_narrow(expected) {
+            let listed = if in_ram && limits.is_narrow(expected) {
                 Some((payload_index.query_points(filter, &is_stopped)?, None))
             } else {
                 match &split.listed {

@@ -20,7 +20,6 @@ use common::types::{DeferredBehavior, PointOffsetType};
 
 use super::alive::Alive;
 use super::estimates::Estimates;
-use super::limits::REQUEST_BYTES;
 use super::listed_form::listed_form;
 use super::matching::expected_to_ask;
 use crate::common::operation_error::{OperationResult, check_process_stopped};
@@ -35,9 +34,6 @@ use crate::types::{Condition, FieldCondition, Filter, MinShould, PayloadKeyType}
 const RANGE_ENTRY_BYTES: usize = 16;
 const VALUE_ENTRY_BYTES: usize = 4;
 const PLACE_ENTRY_BYTES: usize = 20;
-
-/// Reads to check a candidate by a condition: where its values are, and the values.
-const READS_PER_CHECK: usize = 2;
 
 /// Up to so many conditions every way to split them is tried. Of more, the shortest lists are read.
 const MOST_TO_TRY: usize = 8;
@@ -74,9 +70,6 @@ struct Priced {
 pub(super) struct Split {
     pub(super) listed: Option<ListedPart>,
     pub(super) asked: Option<AskedPart>,
-    /// Whether it is cheaper to check every point of the shortest list there is by all of the filter:
-    /// so few points that asking about the best of all others would take longer.
-    pub(super) checks_every_point: bool,
     /// See [`LadderFilterKnobs::check_bytes`](super::env::LadderFilterKnobs::check_bytes).
     check_bytes: usize,
 }
@@ -180,9 +173,6 @@ pub(super) fn split_filter(
         let first = best.unwrap_or(0);
         Box::new(move |place| place < first)
     };
-    let split = price(&is_listed);
-    let checks_every_point =
-        price_of_every_point(estimates, filter)?.is_some_and(|every| every < split);
     for (place, part) in priced.into_iter().enumerate() {
         if is_listed(place) {
             listed.push(part);
@@ -224,7 +214,6 @@ pub(super) fn split_filter(
     Ok(Split {
         listed,
         asked,
-        checks_every_point,
         check_bytes,
     })
 }
@@ -234,50 +223,6 @@ pub(super) fn split_filter(
 fn asking(wanted: usize, check_bytes: usize, passing: f64, points: f64) -> f64 {
     let candidates = (expected_to_ask(wanted, passing) as f64).min(points);
     candidates * check_bytes as f64
-}
-
-/// The price of the points that pass `filter` when each point of its shortest list is checked by all
-/// of it, in bytes read. `None` if none of its conditions has a list.
-fn price_of_every_point(
-    estimates: &Estimates<'_, impl PayloadIndexRead>,
-    filter: &Filter,
-) -> OperationResult<Option<f64>> {
-    let cardinality = estimates.of(filter)?;
-    if !has_list(&cardinality) {
-        return Ok(None);
-    }
-    let mut list = 0u64;
-    for PrimaryClause { condition, exp } in &cardinality.primary_clauses {
-        let known = match condition {
-            PrimaryCondition::Condition(condition) => estimates.index.list_bytes(condition)?,
-            PrimaryCondition::Ids(_)
-            | PrimaryCondition::HasVector(_)
-            | PrimaryCondition::Points(_) => None,
-        };
-        // Whatever the kind of the list, at most
-        list += known.unwrap_or(exp.saturating_mul(PLACE_ENTRY_BYTES) as u64);
-    }
-    let check = count_conditions(filter) * READS_PER_CHECK * REQUEST_BYTES;
-    let checks = estimates.left_to_check(filter)? as f64 * check as f64;
-    Ok(Some(list as f64 + checks))
-}
-
-/// Conditions of `filter`, those of the filters in it too.
-fn count_conditions(filter: &Filter) -> usize {
-    conditions(filter)
-        .map(|condition| match condition {
-            Condition::Filter(filter) => count_conditions(filter),
-            Condition::Field(_)
-            | Condition::IsEmpty(_)
-            | Condition::IsNull(_)
-            | Condition::HasId(_)
-            | Condition::HasVector(_)
-            | Condition::Slice(_)
-            | Condition::Nested(_)
-            | Condition::CustomIdChecker(_)
-            | Condition::ResolvedPoints(_) => 1,
-        })
-        .sum()
 }
 
 /// Whether the index has lists of the points that `cardinality` was estimated from.

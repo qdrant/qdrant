@@ -8,7 +8,6 @@ use crate::common::operation_error::OperationResult;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::query_estimator::estimate_filter;
-use crate::index::query_optimization::filter_io::FilterIo;
 use crate::types::{Condition, FieldCondition, Filter};
 
 /// A payload index, and the points it expects to pass each condition it was asked about.
@@ -70,19 +69,5 @@ impl<'a, P: PayloadIndexRead> Estimates<'a, P> {
         }
         // No index of the filter is on storage: this reads nothing
         Ok(self.index.filter_context(filter)?.reads_cold_index())
-    }
-
-    /// The points to check by all of `filter` after the shortest of its lists was read: none if that
-    /// list is the answer.
-    pub(super) fn left_to_check(&self, filter: &Filter) -> OperationResult<usize> {
-        let estimation = self.of(filter)?;
-        Ok(match self.index.filter_io(filter, &estimation) {
-            Some(FilterIo {
-                prepare_reads: _,
-                reads_per_check: _,
-                index_checks,
-            }) => index_checks,
-            None => self.index.materialization_cost(&estimation)?,
-        })
     }
 }

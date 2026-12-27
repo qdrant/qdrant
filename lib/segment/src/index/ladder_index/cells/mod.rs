@@ -20,7 +20,6 @@ mod listed;
 mod passing;
 mod scores;
 mod stop;
-mod strays;
 mod table;
 
 pub use self::choose::{CellQuery, Chosen};
