@@ -54,6 +54,7 @@ static KNOBS: Mutex<()> = Mutex::new(());
 const CHECK_BYTES: [usize; 3] = [1 << 30, 10, 0];
 
 mod odd_requests;
+mod old_geo_index;
 mod places;
 
 /// Points around `CENTERS` random centers.

@@ -397,6 +397,11 @@ where
             if !expected_checks.reads_posting(estimation.exp, index.is_cold()) {
                 continue;
             }
+            // Without the lists of its blocks, as in a segment of an older version, every geohash of
+            // the shape would be read and placed one by one
+            if by_geohashes && index.list_bytes(condition)?.is_none() {
+                continue;
+            }
             let context = hint.point_set_context(self.id_tracker.total_point_count());
             // Pushed straight into the set: an index that reads its postings in a callback
             // doesn't collect them for an iterator first.

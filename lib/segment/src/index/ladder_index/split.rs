@@ -750,8 +750,11 @@ fn reach_of_field(
         (None, None) if is_empty.is_some() || is_null.is_some() => return Ok(Reach::Listed(0)),
         (None, None) => return Ok(Reach::ByPoint),
     };
+    let alone = Filter::new_must(Condition::Field(condition.clone()));
     let bytes = match estimates.index.list_bytes(condition)? {
         Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
+        // A cold index without lists checks point by point
+        None if by_place && estimates.reads_storage(&alone)? => return Ok(Reach::ByPoint),
         // As if every point of the list was read with its value
         None => cardinality.exp.saturating_mul(entry_bytes),
     };

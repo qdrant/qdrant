@@ -114,6 +114,8 @@ impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalR
         if !reads_as_it_goes(S::kind())
             && self.push_points_of_blocks(&start_bound, &end_bound, &mut points)?
         {
+            // The reads end in any order, and of points with equal scores a search keeps the first ones
+            points.sort_unstable();
             return Ok(Either::Left(points.into_iter()));
         }
         Ok(Either::Right(self.points_of_pairs(start_bound, end_bound)?))
