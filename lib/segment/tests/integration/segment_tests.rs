@@ -385,3 +385,79 @@ fn test_plain_search_top_zero() {
         )
         .unwrap();
 }
+
+#[test]
+fn test_float_payload_precision_and_strict_range_filter() {
+    use common::types::DeferredBehavior;
+    use segment::entry::entry_point::{NonAppendableSegmentEntry as _, SegmentEntry as _};
+    use segment::json_path::JsonPath;
+    use segment::types::{Payload, PayloadFieldSchema, PayloadSchemaType, PointIdType};
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+
+    let literals = [
+        "0.9999999999999996",
+        "0.9999999999999998",
+        "0.9999999999999999",
+        "1.0",
+        "1.0000000000000002",
+    ];
+    for (id, lit) in literals.iter().enumerate() {
+        let op_num = id as u64 + 1;
+        let point_id: PointIdType = (id as u64).into();
+        let payload: Payload = serde_json::from_str(&format!(r#"{{"x":{lit}}}"#)).unwrap();
+        segment
+            .upsert_point(op_num, point_id, only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        segment
+            .set_full_payload(op_num, point_id, &payload)
+            .unwrap();
+    }
+
+    for (id, lit) in literals.iter().enumerate() {
+        let stored = segment.payload((id as u64).into()).unwrap();
+        assert_eq!(serde_json::to_string(&stored.0["x"]).unwrap(), *lit);
+    }
+
+    let filter: Filter =
+        serde_json::from_str(r#"{"must":[{"key":"x","range":{"lt":1.0}}]}"#).unwrap();
+    let is_stopped = AtomicBool::new(false);
+
+    let unindexed = segment
+        .with_view(|view| {
+            view.filtered_read_by_id_stream(
+                None,
+                Some(10),
+                &filter,
+                &is_stopped,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(unindexed, vec![0.into(), 1.into(), 2.into()]);
+
+    segment
+        .create_field_index(
+            10,
+            &JsonPath::new("x"),
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Float)),
+        )
+        .unwrap();
+
+    let indexed = segment
+        .with_view(|view| {
+            let cardinality = view.estimate_point_count(Some(&filter)).unwrap();
+            view.filtered_read_by_index(
+                None,
+                Some(10),
+                &filter,
+                &cardinality,
+                &is_stopped,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(indexed, vec![0.into(), 1.into(), 2.into()]);
+}
