@@ -542,6 +542,55 @@ def test_weighted_dbsf(collection_name):
         assert isclose(result_by_id[expected["id"]], expected["score"], rel_tol=1e-5)
 
 
+def test_dbsf_offset_invariance(collection_name):
+    """Adding a common offset to a prefetch's scores must not change DBSF ranking (#11780)."""
+    offset_collection = f"{collection_name}_dbsf_offset"
+    drop_collection(collection_name=offset_collection)
+    try:
+        response = request_with_validation(
+            api="/collections/{collection_name}",
+            method="PUT",
+            path_params={"collection_name": offset_collection},
+            body={"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 1},
+        )
+        assert response.ok, response.text
+
+        prefetch = [
+            {"query": axis, "limit": 3, "params": {"exact": True}}
+            for axis in ([1, 0], [0, 1])
+        ]
+        for shift in (0, 1):
+            points = [
+                {"id": ident, "vector": [shift + ident * 2**-23, second_score]}
+                for ident, second_score in enumerate([0.75, 0.5, 0.125], start=1)
+            ]
+            response = request_with_validation(
+                api="/collections/{collection_name}/points",
+                method="PUT",
+                path_params={"collection_name": offset_collection},
+                query_params={"wait": "true"},
+                body={"points": points},
+            )
+            assert response.ok, response.text
+
+            response = request_with_validation(
+                api="/collections/{collection_name}/points/query",
+                method="POST",
+                path_params={"collection_name": offset_collection},
+                body={
+                    "prefetch": prefetch,
+                    "query": {"fusion": "dbsf"},
+                    "limit": 3,
+                },
+            )
+            assert response.ok, response.text
+            hits = response.json()["result"]["points"]
+            ids = [hit["id"] for hit in hits]
+            assert ids == [2, 3, 1], f"shift={shift}: got {ids}"
+    finally:
+        drop_collection(collection_name=offset_collection)
+
+
 def test_nearest_with_mmr(collection_name):
     # Regular nearest neighbor search
     response = request_with_validation(
