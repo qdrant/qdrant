@@ -86,12 +86,14 @@ static SEARCH_KNOBS: RwLock<LadderSearchKnobs> = RwLock::new(LadderSearchKnobs {
     stage2_factor: 64,
     rescore_factor: 4,
     cell_pool: 8,
-    coverage: 950,
+    // At 990k points of 1,536 dimensions 950 found 94.0 % of the 10 nearest points, and with 990 for
+    // a filter 17 of 50 searches found less than 95 %. With 970 and 994 it is 95.2 % and 8 of 50
+    coverage: 970,
 });
 
 static FILTER_KNOBS: RwLock<LadderFilterKnobs> = RwLock::new(LadderFilterKnobs {
     leaf_bytes: 32 << 20,
-    coverage: 990,
+    coverage: 994,
     // Two requests: where the values of the candidate are, and the values. Twice that, for the lists may
     // have to be read after all
     check_bytes: 2 * 2 * REQUEST_BYTES,
