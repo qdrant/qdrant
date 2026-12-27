@@ -1,19 +1,19 @@
 use crate::turboquant::TQBits;
 
 /// 1-bit (2 centroids): Lloyd-Max for N(0,1)
-const CENTROIDS_1BIT: [f32; 2] = [-0.797_884_6, 0.797_884_6];
-const CENTROIDS_1BIT_BOUNDARIES: [f32; 1] = calculate_boundaries(CENTROIDS_1BIT);
+pub(crate) const CENTROIDS_1BIT: [f32; 2] = [-0.797_884_6, 0.797_884_6];
+pub(crate) const CENTROIDS_1BIT_BOUNDARIES: [f32; 1] = calculate_boundaries(CENTROIDS_1BIT);
 
 /// 2-bit (4 centroids): Lloyd-Max for N(0,1)
-const CENTROIDS_2BIT: [f32; 4] = [-1.510, -0.4528, 0.4528, 1.510];
-const CENTROIDS_2BIT_BOUNDARIES: [f32; 3] = calculate_boundaries(CENTROIDS_2BIT);
+pub(crate) const CENTROIDS_2BIT: [f32; 4] = [-1.510, -0.4528, 0.4528, 1.510];
+pub(crate) const CENTROIDS_2BIT_BOUNDARIES: [f32; 3] = calculate_boundaries(CENTROIDS_2BIT);
 
 /// 4-bit (16 centroids): Lloyd-Max for N(0,1)
-const CENTROIDS_4BIT: [f32; 16] = [
+pub(crate) const CENTROIDS_4BIT: [f32; 16] = [
     -2.733, -2.069, -1.618, -1.256, -0.9424, -0.6568, -0.3881, -0.1284, 0.1284, 0.3881, 0.6568,
     0.9424, 1.256, 1.618, 2.069, 2.733,
 ];
-const CENTROIDS_4BIT_BOUNDARIES: [f32; 15] = calculate_boundaries(CENTROIDS_4BIT);
+pub(crate) const CENTROIDS_4BIT_BOUNDARIES: [f32; 15] = calculate_boundaries(CENTROIDS_4BIT);
 
 /// 8-bit: not Lloyd-Max but the uniform integer grid `k − 128`, so that an
 /// unpacked code is its signed grid value. Quantization onto it uses a

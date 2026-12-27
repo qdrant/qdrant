@@ -4,6 +4,7 @@ use crate::DistanceType;
 use crate::turboquant::angular::AngularCorrection;
 use crate::turboquant::encoding::TqVectorExtras;
 use crate::turboquant::rotation::HadamardRotation;
+use crate::turboquant::simd::codebook::{CodebookBackend, CodebookWidth, centroid_sq_sum_with_ec};
 use crate::turboquant::simd::grid::{GridSimd, GridWidth, WriteBack};
 use crate::turboquant::simd::{
     BlockedFactors, CODEBOOK_SCALE_SQ_2BIT, CODEBOOK_SCALE_SQ_4BIT, FoldedBits, FoldedQuery,
@@ -385,6 +386,9 @@ impl TurboQuantizer {
         {
             return self.finish_grid_simd(simd, width, buf, l2_length);
         }
+        if let Some(width) = CodebookWidth::of(self.bits) {
+            return self.finish_codebook(CodebookBackend::detect(), width, buf, l2_length);
+        }
         self.finish_quantize(buf, l2_length)
     }
 
@@ -515,6 +519,78 @@ impl TurboQuantizer {
             DistanceType::L1 => None,
         };
         self.pack_extras_into(l2_length, centroid_norm, None, &mut out);
+        out
+    }
+
+    /// [`Self::finish_quantize`] for the Lloyd-Max codebook widths (1, 1.5, 2,
+    /// and 4 bits): fuses boundary lookup, direct byte packing, centroid-norm
+    /// accumulation, and (for Cosine) the zero-vector guard into a single pass
+    /// with one output allocation.
+    fn finish_codebook(
+        &self,
+        backend: CodebookBackend,
+        width: CodebookWidth,
+        buf: &mut [f64],
+        l2_length: Option<f32>,
+    ) -> Vec<u8> {
+        let xm = self.error_correction.as_ref().map(|ec| {
+            let rescaled_l2_sq: f64 = buf.iter().map(|&x| x * x).sum();
+            if rescaled_l2_sq < 1e-12 {
+                return 0.0_f32;
+            }
+            let xm: f64 = buf
+                .iter()
+                .zip(ec.shift.iter())
+                .map(|(&x, &s)| x * f64::from(-s))
+                .sum();
+            for (i, v) in buf.iter_mut().enumerate() {
+                *v = (*v + f64::from(ec.shift[i])) * f64::from(ec.scale[i]);
+            }
+            xm as f32
+        });
+
+        let code_bytes = width.code_bytes(buf.len());
+        let mut out = Vec::with_capacity(self.quantized_size());
+        out.resize(code_bytes, 0);
+
+        let need_input_sq = self.distance == DistanceType::Cosine;
+        let need_centroid_sq = self.error_correction.is_none() && self.distance != DistanceType::L1;
+        let stats = backend.encode(
+            width,
+            buf,
+            need_centroid_sq,
+            need_input_sq,
+            &mut out[..code_bytes],
+        );
+
+        let compute_norm = || {
+            let sq_sum = match &self.error_correction {
+                Some(ec) => {
+                    centroid_sq_sum_with_ec(width, &out[..code_bytes], &ec.shift, &ec.scale)
+                }
+                None => stats.centroid_sq_sum,
+            };
+            let norm = sq_sum.sqrt() as f32;
+            debug_assert!(
+                norm.is_finite() && norm > 0.0,
+                "centroid_norm must be finite and positive, got {norm}"
+            );
+            norm
+        };
+
+        let centroid_norm = match self.distance {
+            DistanceType::Dot | DistanceType::L2 => Some(compute_norm()),
+            DistanceType::Cosine => {
+                if stats.input_sq_sum < 1e-12 {
+                    Some((self.padded_dim as f32).sqrt())
+                } else {
+                    Some(compute_norm())
+                }
+            }
+            DistanceType::L1 => None,
+        };
+
+        self.pack_extras_into(l2_length, centroid_norm, xm, &mut out);
         out
     }
 
@@ -1351,6 +1427,176 @@ mod tests {
                             raw(&simd_buf),
                             "{simd:?}, {bits:?}, dim {dim}, {distance:?}, case {case}, l2 {l2_length:?}: buffer"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exhaustive parity for `finish_codebook` (both SIMD and scalar backends)
+    /// against `finish_quantize` across all codebook widths, modes (`Normal` and
+    /// `Plus`), distances, non-aligned dimensions, exact decision boundaries,
+    /// subnormals, signed zeros, infinities, and `NaN`.
+    #[test]
+    fn codebook_encode_matches_reference() {
+        let mut backends = vec![CodebookBackend::Scalar];
+        let detected = CodebookBackend::detect();
+        if detected != CodebookBackend::Scalar {
+            backends.push(detected);
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xC0DE_B00F);
+
+        for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
+            let width = CodebookWidth::of(bits).unwrap();
+            let boundaries = bits.get_centroid_boundaries();
+            // Exercise empty, sub-block, exact-block, odd-tail, and large dims.
+            let dims: &[usize] = match bits {
+                TQBits::Bits1 => &[8, 16, 24, 32, 40, 64, 128, 300],
+                TQBits::Bits1_5 => &[6, 16, 22, 32, 64, 128],
+                TQBits::Bits2 => &[4, 8, 12, 16, 20, 28, 32, 36, 128, 300],
+                TQBits::Bits4 => &[2, 4, 6, 8, 14, 16, 30, 32, 34, 62, 64, 66, 128, 300],
+                TQBits::Bits8 | TQBits::Bits16 => unreachable!(),
+            };
+
+            for &dim in dims {
+                let padded_dim = TurboQuantizer::padded_dim(dim, bits);
+                let mut cases: Vec<Vec<f64>> = vec![
+                    vec![0.0; padded_dim],
+                    vec![-0.0; padded_dim],
+                    (0..padded_dim)
+                        .map(|_| rng.random_range(-3.5..3.5))
+                        .collect(),
+                    (0..padded_dim)
+                        .map(|i| f64::from(boundaries[i % boundaries.len()]))
+                        .collect(),
+                    (0..padded_dim)
+                        .map(|i| {
+                            let b = boundaries[i % boundaries.len()];
+                            match i % 3 {
+                                0 => f64::from(b.next_down()),
+                                1 => f64::from(b),
+                                _ => f64::from(b.next_up()),
+                            }
+                        })
+                        .collect(),
+                ];
+                // Subnormal f64 that rounds to +0.0_f32 (tests f64->f32 cast parity),
+                // ±Inf, and NaN in both lane-0 and tail positions.
+                for special in [
+                    1e-50_f64,
+                    -1e-50_f64,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                ] {
+                    let mut mixed = cases[2].clone();
+                    mixed[0] = special;
+                    mixed[padded_dim - 1] = special;
+                    cases.push(mixed);
+                    cases.push(vec![special; padded_dim]);
+                }
+
+                for &mode in &[TQMode::Normal, TQMode::Plus] {
+                    let ec = match mode {
+                        TQMode::Normal => None,
+                        TQMode::Plus => Some(ErrorCorrection::new(
+                            (0..padded_dim)
+                                .map(|_| rng.random_range(-0.25..0.25))
+                                .collect(),
+                            (0..padded_dim)
+                                .map(|_| rng.random_range(0.75..1.25))
+                                .collect(),
+                        )),
+                    };
+                    for &distance in &[
+                        DistanceType::Dot,
+                        DistanceType::Cosine,
+                        DistanceType::L2,
+                        DistanceType::L1,
+                    ] {
+                        let tq = TurboQuantizer::new(
+                            dim,
+                            bits,
+                            mode,
+                            distance,
+                            TQRotation::Padded,
+                            ec.as_ref()
+                                .map(|e| ErrorCorrection::new(e.shift.clone(), e.scale.clone())),
+                        );
+                        let code_bytes = width.code_bytes(padded_dim);
+                        let l2_length = match distance {
+                            DistanceType::Cosine => None,
+                            DistanceType::Dot | DistanceType::L2 | DistanceType::L1 => Some(2.5),
+                        };
+
+                        for (case_idx, values) in cases.iter().enumerate() {
+                            let mut ref_buf = values.clone();
+                            let reference = tq.finish_quantize(&mut ref_buf, l2_length);
+                            let (ref_codes, ref_extras) = tq.split_vector(&reference);
+
+                            let mut prev_backend_out: Option<Vec<u8>> = None;
+                            for &backend in &backends {
+                                let mut got_buf = values.clone();
+                                let got =
+                                    tq.finish_codebook(backend, width, &mut got_buf, l2_length);
+                                let (got_codes, got_extras) = tq.split_vector(&got);
+
+                                // 1. Packed code bytes must be 100% bit-identical to reference.
+                                assert_eq!(
+                                    got_codes, ref_codes,
+                                    "{backend:?} {bits:?} {mode:?} {distance:?} dim={dim} case={case_idx}: codes mismatch"
+                                );
+                                // 2. Buffer mutation must be bit-identical to reference.
+                                let to_bits =
+                                    |b: &[f64]| b.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                                assert_eq!(
+                                    to_bits(&got_buf),
+                                    to_bits(&ref_buf),
+                                    "{backend:?} {bits:?} {mode:?} {distance:?} dim={dim} case={case_idx}: buf mismatch"
+                                );
+                                // 3. All backends (AVX2 and Scalar) must be bit-identical to each other.
+                                if let Some(prev) = &prev_backend_out {
+                                    assert_eq!(
+                                        got, *prev,
+                                        "{backend:?} vs Scalar {bits:?} {mode:?} {distance:?} dim={dim} case={case_idx}: backend divergence"
+                                    );
+                                } else {
+                                    prev_backend_out = Some(got.clone());
+                                }
+                                // 4. Extras: exact for L1 and TQ+ (and exact l2_length / ec_correction),
+                                //    and within <= 1 ULP for histogram-summed Normal scaling_factor.
+                                if distance == DistanceType::L1 || mode == TQMode::Plus {
+                                    assert_eq!(
+                                        got_extras.as_bytes(),
+                                        ref_extras.as_bytes(),
+                                        "{backend:?} {bits:?} {mode:?} {distance:?} dim={dim} case={case_idx}: extras mismatch"
+                                    );
+                                } else {
+                                    let got_sf = got_extras.scaling_factor();
+                                    let ref_sf = ref_extras.scaling_factor();
+                                    assert_eq!(
+                                        got_sf.is_nan(),
+                                        ref_sf.is_nan(),
+                                        "{backend:?} {bits:?} {distance:?} dim={dim} case={case_idx}: NaN mismatch"
+                                    );
+                                    if !got_sf.is_nan() {
+                                        let ulp_diff = got_sf.to_bits().abs_diff(ref_sf.to_bits());
+                                        assert!(
+                                            ulp_diff <= 1,
+                                            "{backend:?} {bits:?} {distance:?} dim={dim} case={case_idx}: scaling_factor ulp diff {ulp_diff} (got={got_sf}, ref={ref_sf})"
+                                        );
+                                    }
+                                    if distance == DistanceType::L2 {
+                                        assert_eq!(
+                                            got_extras.l2_length().to_bits(),
+                                            ref_extras.l2_length().to_bits()
+                                        );
+                                    }
+                                }
+                                assert_eq!(got_codes.len(), code_bytes);
+                            }
+                        }
                     }
                 }
             }
