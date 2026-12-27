@@ -360,40 +360,47 @@ impl ShardReplicaSet {
         // would deadlock with `add_remote`'s `remotes.write()` on the consensus
         // apply path (e.g. when starting a shard transfer concurrently with a
         // wait=true update that's parked on a deferred-points wait).
-        //
-        // Track consensus-updatable replicas separately from non-locally-disabled ones:
-        // locally disabling an unreachable peer avoids hammering it while consensus
-        // deactivates it, but must not silently lower the effective write_consistency_factor.
-        let (updatable_remote_shards, consensus_updatable_remotes) = {
-            let remotes = self.remotes.read().await;
-            let mut updatable = Vec::with_capacity(remotes.len());
-            let mut consensus_updatable = 0usize;
-            for rs in remotes.iter() {
-                if self
-                    .peer_state(rs.peer_id)
-                    .is_some_and(ReplicaState::is_updatable)
-                {
-                    consensus_updatable += 1;
-                    if !self.is_locally_disabled(rs.peer_id) {
-                        updatable.push(rs.clone());
-                    }
-                }
-            }
-            (updatable, consensus_updatable)
-        };
+        let remotes_snapshot = self.remotes.read().await.clone();
 
         let local = self.local.read().await;
-
         let this_peer_id = self.this_peer_id();
 
-        let local_consensus_updatable = local.is_some()
-            && self
-                .peer_state(this_peer_id)
-                .is_some_and(ReplicaState::is_updatable);
+        // Read all consensus states under a single `replica_state` guard so
+        // `consensus_updatable_count` reflects one consistent snapshot, then drop it
+        // before acquiring `locally_disabled_peers` to preserve lock ordering.
+        let (consensus_updatable_remotes, local_consensus_updatable) = {
+            let replica_state = self.replica_state.read();
+            let remotes_updatable: Vec<_> = remotes_snapshot
+                .into_iter()
+                .filter(|rs| {
+                    replica_state
+                        .get_peer_state(rs.peer_id)
+                        .is_some_and(ReplicaState::is_updatable)
+                })
+                .collect();
+            let local_updatable = local.is_some()
+                && replica_state
+                    .get_peer_state(this_peer_id)
+                    .is_some_and(ReplicaState::is_updatable);
+            (remotes_updatable, local_updatable)
+        };
 
-        // Local is defined and can receive updates
-        let local_is_updatable =
-            local_consensus_updatable && !self.is_locally_disabled(this_peer_id);
+        let consensus_updatable_count =
+            usize::from(local_consensus_updatable) + consensus_updatable_remotes.len();
+
+        // Filter out locally disabled peers under a single guard. Locally disabling
+        // an unreachable peer avoids hammering it while consensus deactivates it,
+        // but must not silently lower the effective write_consistency_factor.
+        let (updatable_remote_shards, local_is_updatable) = {
+            let locally_disabled = self.locally_disabled_peers.read();
+            let remotes_attemptable: Vec<_> = consensus_updatable_remotes
+                .into_iter()
+                .filter(|rs| !locally_disabled.is_disabled(rs.peer_id))
+                .collect();
+            let local_attemptable =
+                local_consensus_updatable && !locally_disabled.is_disabled(this_peer_id);
+            (remotes_attemptable, local_attemptable)
+        };
 
         // A resource quota describes this node, not the operation, so it only
         // disqualifies the local replica from taking the write. The other
@@ -416,8 +423,6 @@ impl ShardReplicaSet {
             )));
         }
 
-        let consensus_updatable_count =
-            usize::from(local_consensus_updatable) + consensus_updatable_remotes;
         let minimal_success_count = write_consistency_factor.min(consensus_updatable_count);
         let attemptable_count = updatable_remote_shards.len() + usize::from(local_is_updatable);
 
