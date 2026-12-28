@@ -6,7 +6,8 @@ use validator::{Validate, ValidationErrors};
 
 #[derive(Serialize, Deserialize, PartialEq, Clone, Debug)]
 pub struct Claims {
-    /// The subject ID; can be a subscription ID, cluster ID, or user ID
+    /// The subject ID; can be a subscription ID, cluster ID, or user ID.
+    /// Recorded as the audit log subject.
     pub sub: Option<String>,
 
     /// Expiration time (seconds since UNIX epoch)
@@ -26,7 +27,8 @@ pub struct Claims {
     pub value_exists: Option<ValueExists>,
 
     /// Legacy subject claim used for audit logging when `sub` is absent.
-    /// Prefer the standard `sub` claim.
+    /// Prefer the standard `sub` claim. When both `sub` and `subject` are set
+    /// to different values, audit logs record `sub`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
 }

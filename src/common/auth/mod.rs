@@ -221,8 +221,9 @@ impl AuthKeys {
             } = claims;
 
             // Audit logs record the standard `sub` claim. Keep the legacy `subject`
-            // claim as a fallback for tokens that only set that one.
-            let subject = sub.clone().or(subject);
+            // claim as a fallback for tokens that only set that one. When both claims
+            // are set, `sub` wins.
+            let audit_subject = sub.clone().or_else(|| subject.clone());
 
             if let Some(value_exists) = value_exists {
                 // Route the stateful existence check with the caller's routing token
@@ -246,12 +247,14 @@ impl AuthKeys {
                     ));
                 }
                 None => {
+                    // Keep the service warning on the legacy claim only. A `sub` value
+                    // must not appear in service logs when audit logging is off.
                     warn_missing_access_claim(subject.as_deref());
                     Access::full("JWT without an `access` claim")
                 }
             };
 
-            return Ok((access, InferenceToken(sub), AuthType::Jwt, subject));
+            return Ok((access, InferenceToken(sub), AuthType::Jwt, audit_subject));
         }
 
         // JTW parser exists, but can't decode the token
