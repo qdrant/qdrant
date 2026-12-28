@@ -27,6 +27,7 @@ impl UpdateMetering {
             sparse_vectors: _,
             live_vector_names: _,
             payload_schema: _,
+            large_segment: _,
             cache_after_build: _,
             temp_segment_absorb_max_points: _,
         } = optimizer_config;

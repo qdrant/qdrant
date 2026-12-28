@@ -10,7 +10,7 @@ use segment::segment_constructor::cache_after_build::CacheAfterBuild;
 use segment::types::{
     Distance, HnswConfig, Indexes, Memory, MultiVectorConfig, PayloadFieldSchema, PayloadKeyType,
     PayloadStorageType, QuantizationConfig, SegmentConfig, SparseVectorDataConfig,
-    SparseVectorStorageType, VectorDataConfig, VectorNameBuf, VectorStorageDatatype,
+    SparseVectorStorageType, VectorDataConfig, VectorName, VectorNameBuf, VectorStorageDatatype,
     VectorStorageType,
 };
 
@@ -76,6 +76,13 @@ impl DenseVectorOptimizerConfig {
             datatype: self.datatype,
         }
     }
+}
+
+/// Dense configs for the vectors an optimized segment holds at least `threshold_bytes` of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LargeSegmentConfig {
+    pub threshold_bytes: usize,
+    pub dense_vectors: HashMap<VectorNameBuf, DenseVectorOptimizerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +168,8 @@ pub struct SegmentOptimizerConfig {
     pub live_vector_names: Option<LiveVectorNamesProvider>,
     /// Payload indexes an optimized segment gets instead of its sources' union, when set.
     pub payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
+    /// See [`LargeSegmentConfig`]; `None` builds every segment from `dense_vectors`.
+    pub large_segment: Option<LargeSegmentConfig>,
     /// See [`CacheAfterBuild`].
     pub cache_after_build: CacheAfterBuild,
     /// Moves the points of an optimization's temp segment into another appendable segment when
@@ -186,6 +195,20 @@ impl SegmentOptimizerConfig {
             payload_storage_type: self.payload_storage_type,
             id_tracker_memory: self.id_tracker_memory,
         }
+    }
+
+    /// Config to build `vector_name` with: `indexed_bytes` is how much of it an indexed new
+    /// segment holds, `None` for a plain segment.
+    pub fn dense_config_for(
+        &self,
+        vector_name: &VectorName,
+        indexed_bytes: Option<usize>,
+    ) -> Option<&DenseVectorOptimizerConfig> {
+        self.large_segment
+            .as_ref()
+            .filter(|large| indexed_bytes.is_some_and(|bytes| bytes >= large.threshold_bytes))
+            .and_then(|large| large.dense_vectors.get(vector_name))
+            .or_else(|| self.dense_vectors.get(vector_name))
     }
 
     /// Attach a live read of the collection's vector names (see [`LiveVectorNamesProvider`]).

@@ -337,6 +337,7 @@ impl EdgeConfig {
             sparse_vectors,
             live_vector_names: None,
             payload_schema: None,
+            large_segment: None,
             // The serverless indexer reads the built segment to meter and upload it, then deletes
             // it. Evicting its cache would only make both reads go to disk.
             cache_after_build: if cfg!(feature = "serverless") {

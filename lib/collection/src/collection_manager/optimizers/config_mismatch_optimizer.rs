@@ -95,6 +95,7 @@ mod tests {
             sparse_vectors,
             live_vector_names: None,
             payload_schema: None,
+            large_segment: None,
             cache_after_build: CacheAfterBuild::Drop,
             temp_segment_absorb_max_points: 0,
         }
