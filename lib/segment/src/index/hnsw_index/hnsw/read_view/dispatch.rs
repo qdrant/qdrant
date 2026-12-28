@@ -1,4 +1,5 @@
 use common::condition_checker::ConditionChecker;
+use common::flags::feature_flags;
 use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
 
@@ -18,7 +19,10 @@ use crate::index::query_optimization::resolve_filter::{
     resolve_for_query_vectors, substitute_resolved_has_ids,
 };
 use crate::index::sample_estimation::sample_check_cardinality;
-use crate::types::{ACORN_MAX_SELECTIVITY_DEFAULT, Filter, QuantizationSearchParams, SearchParams};
+use crate::types::{
+    ACORN_MAX_SELECTIVITY_DEFAULT, AcornSearchParams, Filter, QuantizationSearchParams,
+    SearchParams,
+};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::{RawScorerBuilder, VectorStorageRead};
 
@@ -303,12 +307,6 @@ where
         query_cardinality: &CardinalityEstimation,
         params: Option<&SearchParams>,
     ) -> SearchAlgorithm {
-        let Some(acorn) = params.and_then(|params| params.acorn) else {
-            return SearchAlgorithm::Hnsw;
-        };
-        if !acorn.enable {
-            return SearchAlgorithm::Hnsw;
-        }
         // NOTE: technically we also might want to use ACORN for unfiltered
         // searches for segments with a lot of deleted points. But in
         // practice, such segments most likely to be picked by an optimizer
@@ -321,13 +319,45 @@ where
             query_cardinality.exp as f64 / available_vector_count as f64
         };
 
-        let max_selectivity = acorn
-            .max_selectivity
-            .map_or(ACORN_MAX_SELECTIVITY_DEFAULT, |v| *v);
-        if selectivity <= max_selectivity {
-            SearchAlgorithm::Acorn
+        // Without payload links a plain filtered traversal stalls on rare values
+        let payload_links = if feature_flags().serverless_compatible()
+            && self.config.m > 0
+            && self.config.payload_m == Some(0)
+        {
+            PayloadLinks::Missing
         } else {
-            SearchAlgorithm::Hnsw
-        }
+            PayloadLinks::Built
+        };
+        filtered_algorithm(
+            params.and_then(|params| params.acorn),
+            payload_links,
+            selectivity,
+        )
+    }
+}
+
+/// Whether a graph has payload links that keep a filtered traversal on matching points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PayloadLinks {
+    Built,
+    Missing,
+}
+
+pub(super) fn filtered_algorithm(
+    acorn: Option<AcornSearchParams>,
+    payload_links: PayloadLinks,
+    selectivity: f64,
+) -> SearchAlgorithm {
+    let requested = acorn.is_some_and(|acorn| acorn.enable);
+    if !requested && payload_links == PayloadLinks::Built {
+        return SearchAlgorithm::Hnsw;
+    }
+    let max_selectivity = acorn
+        .and_then(|acorn| acorn.max_selectivity)
+        .map_or(ACORN_MAX_SELECTIVITY_DEFAULT, |v| *v);
+    if selectivity <= max_selectivity {
+        SearchAlgorithm::Acorn
+    } else {
+        SearchAlgorithm::Hnsw
     }
 }
