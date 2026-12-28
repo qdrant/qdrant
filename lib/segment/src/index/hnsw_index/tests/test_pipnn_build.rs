@@ -553,11 +553,14 @@ fn healed(progress: &ProgressTree, points: usize) -> bool {
     healed
 }
 
-/// Gives the first `points` points of `segment` one of 8 colors, and indexes them: blocks of at
-/// least 187 points, above the full scan threshold, for up to [`POINTS`] points.
+/// Colors of [`index_colors`].
+const COLORS: usize = 8;
+
+/// Gives the first `points` points of `segment` one of [`COLORS`] colors, and indexes them:
+/// blocks of at least 187 points, above the full scan threshold, for up to [`POINTS`] points.
 fn index_colors(segment: &mut Segment, points: usize) {
     for n in 0..points as u64 {
-        let payload = payload_json! {"color": format!("c{}", n % 8)};
+        let payload = payload_json! {"color": format!("c{}", n % COLORS as u64)};
         segment
             .set_full_payload(n as SeqNumberType, n.into(), &payload)
             .unwrap();
@@ -570,13 +573,19 @@ fn index_colors(segment: &mut Segment, points: usize) {
 }
 
 /// A PiPNN build that replaces an old graph instead of healing it starts the payload blocks
-/// from the old links: points the old graph holds keep many more of their old links than in a
-/// build without it, and filtered search keeps its recall.
-#[test]
-fn pipnn_seeds_payload_blocks_from_an_old_graph() {
+/// from the old links: inside blocks, points the old graph holds keep almost all of their old
+/// links, unlike in a build without it, and filtered search keeps its recall.
+#[rstest]
+// Lacks 30% of the points: not worth healing
+#[case::lacks_points(POINTS * 7 / 10, IndexingEffort::Medium)]
+// The main graph is outdated, the blocks are not: `ef_construct` is explicit
+#[case::other_effort(POINTS, IndexingEffort::XHigh)]
+fn pipnn_seeds_payload_blocks_from_an_old_graph(
+    #[case] old_points: usize,
+    // The old graph is built with `Medium`
+    #[case] effort: IndexingEffort,
+) {
     let _scope = ambient::test_guard();
-    // Lacks 30% of the points: not worth healing
-    let old_points = POINTS * 7 / 10;
     let old_dir = Builder::new().prefix("old_segment_dir").tempdir().unwrap();
     let mut old_segment = make_segment_of(old_dir.path(), Distance::Cosine, 42, old_points);
     index_colors(&mut old_segment, old_points);
@@ -596,26 +605,41 @@ fn pipnn_seeds_payload_blocks_from_an_old_graph() {
         Match::from("c3".to_string()),
     )));
 
-    // Share of the level 0 links of the old graph's points that the old graph has too
+    // Of the level 0 links inside blocks, between points of the old graph: the share that the
+    // old graph has too. Links across blocks come from the main graph.
     let kept_old_links = |index: &HNSWIndex| {
         let (links, _) = graph_links(index);
         let (mut kept, mut total) = (0usize, 0usize);
         for (point, old) in old_links.iter().enumerate().take(old_points) {
             for link in &links[point][0] {
-                total += 1;
-                kept += usize::from(old[0].contains(link));
+                let other = *link as usize;
+                if other < old_points && other % COLORS == point % COLORS {
+                    total += 1;
+                    kept += usize::from(old[0].contains(link));
+                }
             }
         }
         kept as f64 / total as f64
     };
 
+    let build = |path: &Path, old_indices: &[_]| {
+        build_index_with(
+            &segment,
+            path,
+            ANY_SIZE,
+            4,
+            1,
+            old_indices,
+            None,
+            Some(effort),
+        )
+    };
     let seeded_dir = Builder::new().prefix("seeded_dir").tempdir().unwrap();
-    let (seeded, progress) =
-        build_index_from(&segment, seeded_dir.path(), ANY_SIZE, 4, 1, &old_indices);
+    let (seeded, progress) = build(seeded_dir.path(), &old_indices);
     assert!(!healed(&progress, POINTS), "{progress:?}");
 
     let fresh_dir = Builder::new().prefix("fresh_dir").tempdir().unwrap();
-    let (fresh, progress) = build_index_from(&segment, fresh_dir.path(), ANY_SIZE, 4, 1, &[]);
+    let (fresh, progress) = build(fresh_dir.path(), &[]);
     let main_graph = find_progress(&progress, "main_graph").unwrap();
     assert_eq!(method_of(main_graph, POINTS), Method::Pipnn);
 
@@ -628,8 +652,9 @@ fn pipnn_seeds_payload_blocks_from_an_old_graph() {
         "old links kept: seeded {seeded_kept:.3}, fresh {fresh_kept:.3}; \
          filtered recall: seeded {seeded_recall:.3}, fresh {fresh_recall:.3}"
     );
+    // Measured: 0.99 seeded, 0.7 to 0.9 fresh
     assert!(
-        seeded_kept >= fresh_kept + 0.1,
+        seeded_kept >= 0.95,
         "old links kept: seeded {seeded_kept}, fresh {fresh_kept}",
     );
     assert!(

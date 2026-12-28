@@ -61,8 +61,9 @@ pub(super) trait GraphBuilderMethod {
 
 /// What `select` decides with.
 pub(super) struct GraphBuildOptions<'a> {
-    /// The graph of an older segment that `OldIndexCandidate::evaluate` found fit for healing.
-    /// `select` may still build from scratch, see its rule 3.
+    /// The graph of an older segment that `OldIndexCandidate::evaluate` found fit for healing,
+    /// or only for starting payload blocks, see [`OldIndex::healable`]. `select` may still
+    /// build from scratch, see its rule 3.
     pub old_index: Option<&'a OldIndex<'a>>,
     pub gpu_device: Option<&'a LockedGpuDevice<'a>>,
     /// Payload indexes whose blocks will be linked: the indexed fields with HNSW enabled, none
@@ -111,8 +112,8 @@ impl<'a> FromScratchMethod<'a> {
         }
     }
 
-    /// Whether to heal `old` instead. Over HNSW always: healing inserts only the points the old
-    /// graph lacks, HNSW all of them.
+    /// Whether to heal `old` instead, if it is [`OldIndex::healable`]. Over HNSW always: healing
+    /// inserts only the points the old graph lacks, HNSW all of them.
     ///
     /// Over PiPNN, if healing takes at most as long, counted in HNSW insertions: one for each
     /// point the old graph lacks, and [`MISSING_POINT_INSERTIONS`] for each of its points missing
@@ -121,6 +122,9 @@ impl<'a> FromScratchMethod<'a> {
     /// Payload blocks don't change the choice: PiPNN starts them from the links of `old` just
     /// like healing does, see [`PipnnBuilder::seed_blocks_from`].
     fn worth_healing(&self, old: &OldIndex<'_>) -> bool {
+        if !old.healable() {
+            return false;
+        }
         let local = match self {
             Self::Hnsw(_) => return true,
             Self::Pipnn(builder) => &builder.local,
@@ -175,7 +179,8 @@ impl<'a> GraphBuilder<'a> {
     ///    GPU method keeps for the whole build: the old graph is healed if the GPU fails.
     /// 3. An old graph worth healing: healing. Where rule 4 picks PiPNN, only an old graph that
     ///    lacks few of the points and lost few is: healing one that lacks or lost more of them
-    ///    takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`].
+    ///    takes longer than a PiPNN build, see [`FromScratchMethod::worth_healing`]. Never one
+    ///    whose main graph would be built differently now.
     /// 4. PiPNN, if `options.main_graph` is PiPNN and it applies, see [`PipnnBuilder::new`].
     ///    The caller resolves `main_graph` from the `indexing_algorithm` and `indexing_effort`
     ///    of the HNSW config and the `pipnn_graph_building` feature flag. With an old graph not
@@ -220,7 +225,7 @@ impl<'a> GraphBuilder<'a> {
             {
                 // An old graph not worth healing, or covering too few of the points for healing
                 // to pay off locally, is not healed: the indexer builds from scratch
-                if old_index.is_some() {
+                if old_index.is_some_and(OldIndex::healable) {
                     remote_steps::remote_over_healing();
                 }
                 return Ok(remote_steps::remote_builder(

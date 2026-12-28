@@ -215,7 +215,7 @@ impl HNSWIndex {
                     id_tracker_ref.deref(),
                 )
             })
-            .max_by_key(|old_index| old_index.valid_points)
+            .max_by_key(|old_index| (old_index.healable, old_index.valid_points))
             .map(|old_index| old_index.reuse(total_vector_count));
 
         debug!(

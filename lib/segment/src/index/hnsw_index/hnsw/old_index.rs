@@ -26,6 +26,8 @@ pub(super) struct OldIndexCandidate<'a> {
     /// The same graph as `index.graph`, but opened as direct/mmap.
     /// None if `index.graph` is already direct.
     reopened_graph: Option<GraphLayers>,
+    /// See [`OldIndex::healable`].
+    pub(super) healable: bool,
     /// Mapping from old index to new index.
     /// `old_to_new[old_idx] == Some(new_idx)`.
     old_to_new: Vec<Option<PointOffsetType>>,
@@ -43,6 +45,8 @@ pub(in crate::index::hnsw_index) struct OldIndex<'a> {
     /// Guards reading the links of `reopened_graph` into the page cache, see
     /// [`Self::populate_links`].
     links_populated: Once,
+    /// See [`Self::healable`].
+    healable: bool,
     /// Mapping from old index to new index.
     /// `old_to_new[old_idx] == Some(new_idx)`.
     pub old_to_new: Vec<Option<PointOffsetType>>,
@@ -85,12 +89,13 @@ impl<'a> OldIndexCandidate<'a> {
         let configuration_mismatch = config.m != old_index.config.m
             || config.m0 != old_index.config.m0
             || config.ef_construct != old_index.config.ef_construct
-            // Payload blocks are always built by HNSW
-            || (config.m > 0 && main_graph_mismatch(hnsw_config, &old_index.hnsw_config))
             || new_quantization_config != old_quantization_config;
-        // Without a main graph, only payload links can be reused.
-        let nothing_to_reuse =
-            config.m == 0 && !payload_links_reusable(payload_hnsw_m(config), &old_index.config);
+        let has_main_graph = config.m > 0;
+        // Payload blocks are always built by HNSW, whatever builds the main graph
+        let healable = !has_main_graph || !main_graph_mismatch(hnsw_config, &old_index.hnsw_config);
+        // Without a main graph, or with an outdated one, only payload links can be reused.
+        let nothing_to_reuse = (!has_main_graph || !healable)
+            && !payload_links_reusable(payload_hnsw_m(config), &old_index.config);
         // If old graph has vectors, reusing it will cause a lot of random reads,
         // making it slower than building from scratch.
         let old_graph_is_with_vectors = old_index.graph.has_inline_vectors();
@@ -216,6 +221,7 @@ impl<'a> OldIndexCandidate<'a> {
         Some(OldIndexCandidate {
             index: old_index,
             reopened_graph,
+            healable,
             old_to_new,
             valid_points,
             missing_points,
@@ -240,6 +246,7 @@ impl<'a> OldIndexCandidate<'a> {
             index: self.index,
             reopened_graph: self.reopened_graph,
             links_populated: Once::new(),
+            healable: self.healable,
             old_to_new: self.old_to_new,
             new_to_old,
             reused_points: self.valid_points,
@@ -249,6 +256,12 @@ impl<'a> OldIndexCandidate<'a> {
 }
 
 impl OldIndex<'_> {
+    /// Whether the graph can be healed. If not, its main graph would be built differently now,
+    /// and only payload blocks can start from its links.
+    pub fn healable(&self) -> bool {
+        self.healable
+    }
+
     /// Share of `point_count` points of the new index found in the old graph, from 0 to 1.
     #[cfg_attr(not(feature = "remote-indexing"), expect(dead_code))]
     pub fn coverage(&self, point_count: usize) -> f64 {
