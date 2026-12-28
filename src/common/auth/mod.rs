@@ -220,6 +220,10 @@ impl AuthKeys {
                 subject,
             } = claims;
 
+            // Audit logs record the standard `sub` claim. Keep the legacy `subject`
+            // claim as a fallback for tokens that only set that one.
+            let subject = sub.clone().or(subject);
+
             if let Some(value_exists) = value_exists {
                 // Route the stateful existence check with the caller's routing token
                 // (the same header used for their reads) so it lands on the same replica
@@ -635,5 +639,49 @@ mod tests {
                 Access::full_ro("Test"),
             );
         }
+    }
+
+    /// Validate a request that carries `token` as bearer token, and return its audit subject.
+    fn validate_bearer_subject(keys: &AuthKeys, token: &str) -> Option<String> {
+        let header = format!("Bearer {token}");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(
+                keys.validate_request(|name| (name == "authorization").then_some(header.as_str())),
+            )
+            .unwrap()
+            .3
+    }
+
+    #[test]
+    fn jwt_audit_subject_uses_sub_claim() {
+        let (keys, _dir) = jwt_keys("secret", None);
+
+        // The standard `sub` claim is recorded in the audit subject
+        let token = sign_jwt(json!({ "access": "r", "sub": "user-1" }), "secret");
+        assert_eq!(
+            validate_bearer_subject(&keys, &token),
+            Some("user-1".to_string()),
+        );
+
+        // The legacy `subject` claim still works when `sub` is absent
+        let token = sign_jwt(json!({ "access": "r", "subject": "legacy" }), "secret");
+        assert_eq!(
+            validate_bearer_subject(&keys, &token),
+            Some("legacy".to_string()),
+        );
+
+        // `sub` wins when both claims are present
+        let token = sign_jwt(
+            json!({ "access": "r", "sub": "user-1", "subject": "legacy" }),
+            "secret",
+        );
+        assert_eq!(
+            validate_bearer_subject(&keys, &token),
+            Some("user-1".to_string()),
+        );
+
+        let token = sign_jwt(json!({ "access": "r" }), "secret");
+        assert_eq!(validate_bearer_subject(&keys, &token), None);
     }
 }

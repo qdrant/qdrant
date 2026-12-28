@@ -25,7 +25,8 @@ pub struct Claims {
     /// Validate this token by looking for a value inside a collection.
     pub value_exists: Option<ValueExists>,
 
-    /// An arbitrary subject string provided by the client, used for audit logging.
+    /// Legacy subject claim used for audit logging when `sub` is absent.
+    /// Prefer the standard `sub` claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
 }
