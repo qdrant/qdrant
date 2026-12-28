@@ -759,4 +759,93 @@ mod tests {
 
         assert_eq!(sorted_original_indices, sorted_indices);
     }
+
+    #[test]
+    fn test_binary_l1_and_l2_score_signs_and_magnitudes() {
+        for distance_type in [DistanceType::L1, DistanceType::L2] {
+            for invert in [false, true] {
+                for query_encoding in [
+                    QueryEncoding::SameAsStorage,
+                    QueryEncoding::Scalar4bits,
+                    QueryEncoding::Scalar8bits,
+                ] {
+                    let vector_dim = 64;
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+                    let vector_data: Vec<Vec<f32>> = (0..32)
+                        .map(|_| generate_vector(vector_dim, &mut rng))
+                        .collect();
+                    let quantized_vector_size =
+                        encoded_vectors_binary::get_quantized_vector_size_from_params::<u128>(
+                            vector_dim,
+                            Encoding::OneBit,
+                        );
+                    let encoded = EncodedVectorsBin::<u128, _>::encode(
+                        vector_data.iter(),
+                        std::iter::repeat_n(true, vector_data.len()),
+                        TestEncodedStorageBuilder::new(None, quantized_vector_size),
+                        &VectorParameters {
+                            dim: vector_dim,
+                            deprecated_count: None,
+                            distance_type,
+                            invert,
+                        },
+                        Encoding::OneBit,
+                        query_encoding,
+                        None,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+
+                    let query = vector_data[0].clone();
+                    let query_encoded = encoded.encode_query(&query);
+                    let _scope = ambient::test_guard();
+
+                    for (i, vector) in vector_data.iter().enumerate() {
+                        let score = encoded.score_point(&query_encoded, i as u32);
+                        let internal_score = encoded.score_internal(0, i as u32);
+
+                        if invert {
+                            assert!(
+                                score <= 0.0,
+                                "{distance_type:?} {query_encoding:?} invert=true must be <= 0, got {score}"
+                            );
+                            assert!(
+                                internal_score <= 0.0,
+                                "{distance_type:?} internal invert=true must be <= 0, got {internal_score}"
+                            );
+                        } else {
+                            assert!(
+                                score >= 0.0,
+                                "{distance_type:?} {query_encoding:?} invert=false must be >= 0, got {score}"
+                            );
+                            assert!(
+                                internal_score >= 0.0,
+                                "{distance_type:?} internal invert=false must be >= 0, got {internal_score}"
+                            );
+                        }
+
+                        if query_encoding == QueryEncoding::SameAsStorage {
+                            let expected = match distance_type {
+                                DistanceType::L1 => l1_similarity(&query, vector),
+                                DistanceType::L2 => l2_similarity(&query, vector),
+                                DistanceType::Cosine | DistanceType::Dot => unreachable!(),
+                            };
+                            let expected = if invert { -expected } else { expected };
+                            assert!(
+                                (score - expected).abs() < 1e-4,
+                                "{distance_type:?} invert={invert}: score {score} != expected {expected}"
+                            );
+                            assert!(
+                                (internal_score - expected).abs() < 1e-4,
+                                "{distance_type:?} invert={invert}: internal {internal_score} != expected {expected}"
+                            );
+                        }
+                    }
+
+                    // Identical vector must score 0.0 (best possible distance).
+                    assert!(encoded.score_internal(0, 0).abs() < 1e-6);
+                }
+            }
+        }
+    }
 }

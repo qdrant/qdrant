@@ -1251,21 +1251,31 @@ fn xor_metric(params: &VectorParameters, xor_product: f32) -> f32 {
     // | 1 | 0 | 0    | 1
     // | 1 | 1 | 1    | 0
 
-    let dim = params.dim as f32;
-    let zeros_count = dim - xor_product;
-
-    let xor_first = match params.distance_type {
-        // So if `invert` is true we return XOR, otherwise we return (dim - XOR)
-        DistanceType::Dot | DistanceType::Cosine => params.invert,
-        // This also results in exact ordering as L1 and L2 but reversed.
-        DistanceType::L1 | DistanceType::L2 => !params.invert,
-    };
-    // One subtraction with the operands swapped, rather than one per case: the matrix kernels
-    // then branch once per block of pairs instead of blending both results per pair
-    if xor_first {
-        xor_product - zeros_count
-    } else {
-        zeros_count - xor_product
+    match params.distance_type {
+        // Dot/Cosine in [-1; 1]^d is approximated by (dim - 2 * XOR) = (zeros_count - xor_product).
+        DistanceType::Dot | DistanceType::Cosine => {
+            let dim = params.dim as f32;
+            let zeros_count = dim - xor_product;
+            if params.invert {
+                xor_product - zeros_count
+            } else {
+                zeros_count - xor_product
+            }
+        }
+        // L1 distance on {-1, +1}^d is 2 * differing_bits. When `invert` is true, return the
+        // non-positive negated distance so internal search maximizes score <= 0 and
+        // `ManhattanMetric::postprocess(|score|)` preserves ascending distance order.
+        DistanceType::L1 => {
+            let distance = 2.0 * xor_product;
+            if params.invert { -distance } else { distance }
+        }
+        // Squared L2 distance on {-1, +1}^d is 4 * differing_bits. When `invert` is true, return
+        // the non-positive negated squared distance so internal search maximizes score <= 0 and
+        // `EuclidMetric::postprocess(sqrt(|score|))` preserves ascending distance order.
+        DistanceType::L2 => {
+            let distance = 4.0 * xor_product;
+            if params.invert { -distance } else { distance }
+        }
     }
 }
 
