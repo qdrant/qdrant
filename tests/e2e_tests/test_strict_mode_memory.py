@@ -56,8 +56,9 @@ NNZ_PER_VECTOR = 512
 BATCH_SIZE = 100
 
 # The gate re-samples memory only every 5s; without pacing, inserts OOM the
-# container before it trips. Slow growth so it trips cleanly near the threshold.
-INSERT_PACING_SECS = 1.5
+# container before it trips. At this pace memory grows by ~30 MB between samples,
+# while the cap is 120 MB above the threshold.
+INSERT_PACING_SECS = 0.5
 
 COLLECTION_NAME = "strict_mode_memory_test"
 
