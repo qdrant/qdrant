@@ -525,7 +525,8 @@ impl KernelParameters {
         };
         match score {
             RowScore::Form(form) => {
-                // Rows of bits have no values, so they score by the dot product alone
+                // Rows of bits have no per-vector values, so they support Dot (`dot + offset`)
+                // and Euclid (`2 * (dot - CODE_BITS) = -4 * differing_bits`), not CosineInvNorms.
                 let fits = match (format, form.metric) {
                     (
                         RowFormat::Halves { dim: _ },
@@ -536,14 +537,14 @@ impl KernelParameters {
                             bits: _,
                             code_bytes: _,
                         },
-                        F32Metric::Dot,
+                        F32Metric::Dot | F32Metric::Euclid,
                     ) => true,
                     (
                         RowFormat::Bits {
                             bits: _,
                             code_bytes: _,
                         },
-                        F32Metric::CosineInvNorms | F32Metric::Euclid,
+                        F32Metric::CosineInvNorms,
                     )
                     | (
                         RowFormat::Bytes { dim: _ },
@@ -819,7 +820,8 @@ mod tests {
 
         assert!(defines(&form(F32Metric::Euclid), HALVES, quotient).is_ok());
         assert!(defines(&form(F32Metric::Dot), BITS, quotient).is_ok());
-        assert!(defines(&form(F32Metric::Euclid), BITS, quotient).is_err());
+        assert!(defines(&form(F32Metric::Euclid), BITS, quotient).is_ok());
+        assert!(defines(&form(F32Metric::CosineInvNorms), BITS, quotient).is_err());
         assert!(defines(&form(F32Metric::Dot), BYTES, quotient).is_err());
     }
 }

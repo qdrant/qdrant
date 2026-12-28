@@ -231,7 +231,13 @@ float combine(float dot, vec4 value_a, vec4 value_b) {
 #elif defined(METRIC_COSINE_INV_NORMS)
     precise float score = dot * value_a.x * value_b.x;
 #elif defined(METRIC_EUCLID)
+#ifdef ELEM_BITS
+    // For sign vectors in {-1, +1}^CODE_BITS, every vector has squared norm CODE_BITS, so
+    // 2 * dot - CODE_BITS - CODE_BITS = 2 * (dot - CODE_BITS) = -4 * differing_bits.
+    precise float score = 2.0 * (dot - float(CODE_BITS));
+#else
     precise float score = 2.0 * dot - value_a.x - value_b.x;
+#endif
 #else
 #error "no score defined"
 #endif
