@@ -9,6 +9,9 @@
 //! refused update is not applied by this replica at all, but other shards may have applied their
 //! part of it. The same is possible for replicas of one shard if they are out of sync right at the
 //! limit. In both cases the user gets the error, and completes the update by splitting it.
+//!
+//! Replicas that are not active don't check the limit. They receive the update after an active
+//! replica accepted it, see `ShardReplicaSet::update_impl`.
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +19,7 @@ mod tests;
 use std::num::NonZeroU32;
 
 use common::ambient::hw;
-use segment::types::{Condition, Filter};
+use segment::types::{Condition, Filter, StrictModeConfig};
 
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::operation_effect::{EstimateOperationEffectArea, OperationEffectArea};
@@ -55,39 +58,43 @@ impl FilterUpdateLimitCheck {
 }
 
 /// Limit for one update by filter.
-pub(super) struct FilterUpdateLimit {
+pub(in crate::shards) struct FilterUpdateLimit {
     max_points: usize,
     /// Total of the `slice` condition the filter already has, 1 if it has none.
     current_slices: u32,
 }
 
 impl LocalShard {
-    /// Limit for the given operation. `None` if there is no limit, or if the operation doesn't
-    /// select points by filter. Conditional updates of given points are bounded by the request.
+    /// See [`FilterUpdateLimit::new`].
     pub(super) async fn filter_update_limit(
         &self,
         operation: &CollectionUpdateOperations,
     ) -> Option<FilterUpdateLimit> {
-        let max_points = self
-            .collection_config
-            .read()
-            .await
-            .strict_mode_config
-            .as_ref()
+        let config = self.collection_config.read().await;
+        FilterUpdateLimit::new(config.strict_mode_config.as_ref(), operation)
+    }
+}
+
+impl FilterUpdateLimit {
+    /// Limit for the given operation. `None` if there is no limit, or if the operation doesn't
+    /// select points by filter. Conditional updates of given points are bounded by the request.
+    pub(in crate::shards) fn new(
+        strict_mode_config: Option<&StrictModeConfig>,
+        operation: &CollectionUpdateOperations,
+    ) -> Option<Self> {
+        let max_points = strict_mode_config
             .filter(|config| config.enabled == Some(true))
             .and_then(|config| config.max_filter_update_points)?;
 
         match operation.estimate_effect_area() {
-            OperationEffectArea::Filter(filter) => Some(FilterUpdateLimit {
+            OperationEffectArea::Filter(filter) => Some(Self {
                 max_points,
                 current_slices: current_slices(filter),
             }),
             OperationEffectArea::Points(_) | OperationEffectArea::Empty => None,
         }
     }
-}
 
-impl FilterUpdateLimit {
     /// Check the operation after its filter was resolved into point ids.
     pub(super) fn check(&self, resolved: &CollectionUpdateOperations) -> CollectionResult<()> {
         let Self {

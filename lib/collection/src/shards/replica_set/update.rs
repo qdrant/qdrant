@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Deref as _;
@@ -18,10 +19,8 @@ use super::{RemoteShard, ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
-use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
-#[cfg(feature = "staging")]
-use crate::shards::local_shard::shard_ops::SubmitOutcome;
-use crate::shards::local_shard::shard_ops::await_update_result;
+use crate::shards::local_shard::filter_update_limit::{FilterUpdateLimit, FilterUpdateLimitCheck};
+use crate::shards::local_shard::shard_ops::{SubmitOutcome, await_update_result};
 use crate::shards::replica_set::clock_set::ClockGuard;
 use crate::shards::replica_set::replica_set_state::{ReplicaSetState, ReplicaState};
 use crate::shards::shard::{PeerId, Shard};
@@ -411,22 +410,56 @@ impl ShardReplicaSet {
 
         let update_concurrency = self.shared_storage_config.update_concurrency;
 
-        // Build remote update futures up front; they're identical between the
-        // two local-dispatch paths and don't borrow from the local read guard.
-        let remote_futures: Vec<_> = updatable_remote_shards
+        // An update by filter may be refused by active replicas, see `max_filter_update_points`.
+        // Other replicas don't check the limit, so they must not get the update before an active
+        // replica accepted it. Otherwise a refused update would stay on a replica that is being
+        // recovered, and the transfer doesn't fix points it has already sent.
+        let checks_limit = |peer_id| match self.peer_state(peer_id) {
+            Some(state) => match FilterUpdateLimitCheck::for_replica_state(state) {
+                FilterUpdateLimitCheck::Enforce => true,
+                FilterUpdateLimitCheck::Skip => false,
+            },
+            None => false,
+        };
+        let local_checks_limit = local_is_updatable && checks_limit(this_peer_id);
+        let (checking_remotes, other_remotes): (Vec<_>, Vec<_>) = updatable_remote_shards
             .into_iter()
-            .map(|remote| {
-                let operation = operation.clone();
-                async move {
-                    let peer_id = remote.peer_id;
-                    remote
-                        .update(operation, wait, timeout)
-                        .await
-                        .map(|ok| (peer_id, ok))
-                        .map_err(|err| (peer_id, err))
-                }
-            })
-            .collect();
+            .partition(|remote| checks_limit(remote.peer_id));
+
+        let has_checking_replicas = local_checks_limit || !checking_remotes.is_empty();
+        let has_other_replicas =
+            (local_is_updatable && !local_checks_limit) || !other_remotes.is_empty();
+        let hold_other_replicas = has_checking_replicas
+            && has_other_replicas
+            && FilterUpdateLimit::new(
+                self.collection_config
+                    .read()
+                    .await
+                    .strict_mode_config
+                    .as_ref(),
+                &operation.operation,
+            )
+            .is_some();
+
+        // Build remote update futures up front; they're identical between all
+        // local-dispatch paths and don't borrow from the local read guard.
+        let remote_future = |remote: RemoteShard| {
+            let operation = operation.clone();
+            async move {
+                let peer_id = remote.peer_id;
+                remote
+                    .update(operation, wait, timeout)
+                    .await
+                    .map(|ok| (peer_id, ok))
+                    .map_err(|err| (peer_id, err))
+            }
+        };
+        let mut remote_futures: Vec<_> = checking_remotes.into_iter().map(remote_future).collect();
+        let mut held_remote_futures: Vec<_> =
+            other_remotes.into_iter().map(remote_future).collect();
+        if !hold_other_replicas {
+            remote_futures.append(&mut held_remote_futures);
+        }
 
         // For a plain `Shard::Local`, submit the operation while the read
         // guard is held (brief), then drop the guard before awaiting
@@ -435,6 +468,37 @@ impl ShardReplicaSet {
         // Proxy variants are transient and keep the inline-await path.
         let mut all_res: Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>> =
             match local.deref() {
+                // The local replica has to wait for a remote one, don't hold the guard meanwhile
+                Some(_) if local_is_updatable && hold_other_replicas && !local_checks_limit => {
+                    drop(local);
+
+                    let local_update = async move {
+                        self.update_local(operation, local_wait, timeout, false)
+                            .await
+                            .and_then(|result| {
+                                // The state has changed while we waited, same error as from a remote
+                                result.ok_or_else(|| {
+                                    CollectionError::pre_condition_failed(format!(
+                                        "Shard {} on peer {this_peer_id} does not accept updates",
+                                        self.shard_id,
+                                    ))
+                                })
+                            })
+                            .map(|ok| (this_peer_id, ok))
+                            .map_err(|err| (this_peer_id, err))
+                    };
+
+                    let update_futures = remote_futures.into_iter().map(|f| f.right_future());
+                    let held_futures = std::iter::once(local_update.left_future())
+                        .chain(held_remote_futures.into_iter().map(|f| f.right_future()));
+
+                    run_update_futures(
+                        update_futures.collect(),
+                        held_futures.collect(),
+                        update_concurrency,
+                    )
+                    .await
+                }
                 Some(Shard::Local(local_shard)) if local_is_updatable => {
                     #[cfg(feature = "staging")]
                     let abort_after_local_update =
@@ -451,7 +515,6 @@ impl ShardReplicaSet {
 
                     // A rejected clock tick is not written to the local WAL,
                     // so we don't abort and let the update retry with a newer tick
-                    #[cfg(feature = "staging")]
                     let is_written_to_wal = match &outcome {
                         SubmitOutcome::Submitted { .. } => true,
                         SubmitOutcome::ClockRejected { .. } => false,
@@ -470,6 +533,11 @@ impl ShardReplicaSet {
 
                     drop(local);
 
+                    // Accepted already, no need to hold other replicas until it is applied
+                    if is_written_to_wal {
+                        remote_futures.append(&mut held_remote_futures);
+                    }
+
                     let mut update_futures = Vec::with_capacity(remote_futures.len() + 1);
                     let local_update = async move {
                         await_update_result(outcome, timeout)
@@ -479,8 +547,10 @@ impl ShardReplicaSet {
                     };
                     update_futures.push(local_update.left_future());
                     update_futures.extend(remote_futures.into_iter().map(|f| f.right_future()));
+                    let held_futures = held_remote_futures.into_iter().map(|f| f.right_future());
 
-                    run_update_futures(update_futures, update_concurrency).await
+                    run_update_futures(update_futures, held_futures.collect(), update_concurrency)
+                        .await
                 }
                 None
                 | Some(Shard::Local(_))
@@ -504,7 +574,14 @@ impl ShardReplicaSet {
                     }
                     update_futures.extend(remote_futures.into_iter().map(|f| f.right_future()));
 
-                    let res = run_update_futures(update_futures, update_concurrency).await;
+                    let held_futures = held_remote_futures.into_iter().map(|f| f.right_future());
+
+                    let res = run_update_futures(
+                        update_futures,
+                        held_futures.collect(),
+                        update_concurrency,
+                    )
+                    .await;
                     drop(local);
                     res
                 }
@@ -572,7 +649,8 @@ impl ShardReplicaSet {
         // 1. there are not enough successes for the operation to be accepted
         // 2. any replica refused an update by filter because it affects too many points. The
         //    replica is healthy, so it is not deactivated. The user has to split the update and
-        //    retry, which also applies it to the replica that refused it.
+        //    retry, which also applies it to the replica that refused it. If no active replica
+        //    accepted it, replicas in other states did not receive it.
 
         let failure_error = if let Some((peer_id, collection_error)) = failures.first() {
             format!("Failed peer: {peer_id}, error: {collection_error}")
@@ -972,22 +1050,73 @@ impl ShardReplicaSet {
     }
 }
 
+type ReplicaUpdateResult = Result<(PeerId, UpdateResult), (PeerId, CollectionError)>;
+
 /// Drive a batch of update futures, optionally limiting concurrency.
+///
+/// `held_futures` start once any of `update_futures` accepts the update. If none of them does, they
+/// are dropped without being started when the update was refused, or when it has to be retried with
+/// a newer clock tick, because the retry may be refused. After other errors they still run: the
+/// update may have been applied even though we didn't get the confirmation.
 async fn run_update_futures<F>(
     update_futures: Vec<F>,
+    mut held_futures: Vec<F>,
     update_concurrency: Option<NonZeroUsize>,
-) -> Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>>
+) -> Vec<ReplicaUpdateResult>
 where
-    F: Future<Output = Result<(PeerId, UpdateResult), (PeerId, CollectionError)>>,
+    F: Future<Output = ReplicaUpdateResult>,
 {
-    match update_concurrency {
-        Some(concurrency) => {
-            futures::stream::iter(update_futures)
-                .buffer_unordered(concurrency.get())
-                .collect()
-                .await
+    let concurrency = update_concurrency.map_or(usize::MAX, NonZeroUsize::get);
+
+    let mut results = Vec::with_capacity(update_futures.len() + held_futures.len());
+    let mut queued = VecDeque::from(update_futures);
+    let mut running = FuturesUnordered::new();
+    let mut is_blocked = false;
+
+    loop {
+        if queued.is_empty() && running.is_empty() && !is_blocked {
+            queued.extend(held_futures.drain(..));
         }
-        None => FuturesUnordered::from_iter(update_futures).collect().await,
+
+        while running.len() < concurrency
+            && let Some(future) = queued.pop_front()
+        {
+            running.push(future);
+        }
+
+        let Some(result) = running.next().await else {
+            return results;
+        };
+
+        match HeldUpdates::after(&result) {
+            HeldUpdates::Start => queued.extend(held_futures.drain(..)),
+            HeldUpdates::Block => is_blocked = true,
+            HeldUpdates::Undecided => (),
+        }
+
+        results.push(result);
+    }
+}
+
+/// What the result of one replica means for updates held in [`run_update_futures`]
+enum HeldUpdates {
+    Start,
+    Block,
+    Undecided,
+}
+
+impl HeldUpdates {
+    fn after(result: &ReplicaUpdateResult) -> Self {
+        match result {
+            Ok((_, result)) => match result.status {
+                UpdateStatus::Acknowledged
+                | UpdateStatus::Completed
+                | UpdateStatus::WaitTimeout => Self::Start,
+                UpdateStatus::ClockRejected => Self::Block,
+            },
+            Err((_, err)) if err.is_filter_update_limit_exceeded() => Self::Block,
+            Err(_) => Self::Undecided,
+        }
     }
 }
 
@@ -1076,6 +1205,99 @@ mod tests {
         assert_eq!(merged.status, UpdateStatus::Completed);
         assert_eq!(merged.operation_id, Some(20));
         assert_eq!(merged.clock_tag.unwrap().clock_tick, 11);
+    }
+
+    /// Peers 1 and 2 get the update first, held peer 3 depends on their results.
+    #[tokio::test]
+    async fn test_held_updates() {
+        let ok = |status| {
+            Ok(UpdateResult {
+                operation_id: None,
+                status,
+                clock_tag: None,
+            })
+        };
+        let accepted = || ok(UpdateStatus::Completed);
+        let timed_out = || ok(UpdateStatus::WaitTimeout);
+        let clock_rejected = || ok(UpdateStatus::ClockRejected);
+        let refused = || {
+            Err(CollectionError::FilterUpdateLimitExceeded {
+                description: String::new(),
+            })
+        };
+        let failed = || Err(CollectionError::service_error("failed"));
+
+        let cases = [
+            (accepted(), accepted(), true),
+            (accepted(), refused(), true),
+            (refused(), accepted(), true),
+            (timed_out(), refused(), true),
+            (failed(), failed(), true),
+            (refused(), refused(), false),
+            (refused(), failed(), false),
+            (failed(), refused(), false),
+            (clock_rejected(), clock_rejected(), false),
+            (clock_rejected(), failed(), false),
+            (clock_rejected(), accepted(), true),
+        ];
+
+        for (first, second, is_started) in cases {
+            for concurrency in [None, NonZeroUsize::new(1), NonZeroUsize::new(2)] {
+                let case = format!("{first:?}, {second:?}, concurrency {concurrency:?}");
+                let update = |peer_id: PeerId, result: CollectionResult<UpdateResult>| async move {
+                    yield_now().await;
+                    match result {
+                        Ok(ok) => Ok((peer_id, ok)),
+                        Err(err) => Err((peer_id, err)),
+                    }
+                };
+
+                let results = run_update_futures(
+                    vec![update(1, first.clone()), update(2, second.clone())],
+                    vec![update(3, accepted())],
+                    concurrency,
+                )
+                .await;
+
+                let mut peers: Vec<_> = results
+                    .iter()
+                    .map(|result| match result {
+                        Ok((peer_id, _)) | Err((peer_id, _)) => *peer_id,
+                    })
+                    .collect();
+                peers.sort_unstable();
+                let expected: &[PeerId] = if is_started { &[1, 2, 3] } else { &[1, 2] };
+                assert_eq!(peers, expected, "{case}");
+            }
+        }
+    }
+
+    /// Held updates don't wait for the slowest replica
+    #[tokio::test]
+    async fn test_held_updates_start_after_first_accepted() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let ok = |peer_id| {
+            let result = UpdateResult {
+                operation_id: None,
+                status: UpdateStatus::Completed,
+                clock_tag: None,
+            };
+            Ok((peer_id, result))
+        };
+
+        let slow = async move {
+            receiver.await.expect("started by the held update");
+            ok(1)
+        };
+        let fast = async move { ok(2) };
+        let held = async move {
+            sender.send(()).unwrap();
+            ok(3)
+        };
+
+        let update_futures = vec![slow.boxed(), fast.boxed()];
+        let results = run_update_futures(update_futures, vec![held.boxed()], None).await;
+        assert_eq!(results.len(), 3);
     }
 
     #[tokio::test]
