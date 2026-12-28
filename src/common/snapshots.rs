@@ -453,7 +453,7 @@ pub async fn try_take_partial_snapshot_recovery_lock(
     shard_id: ShardId,
     auth: &Auth,
     pass: &VerificationPass,
-) -> Result<Option<OwnedRwLockWriteGuard<()>>, StorageError> {
+) -> Result<OwnedRwLockWriteGuard<()>, StorageError> {
     let collection_pass = auth
         .check_global_access(
             AccessRequirements::new().manage(),
@@ -465,7 +465,7 @@ pub async fn try_take_partial_snapshot_recovery_lock(
         .toc(auth, pass)
         .get_collection(&collection_pass)
         .await?
-        .try_take_partial_snapshot_recovery_lock(shard_id, RecoveryType::Partial)
+        .try_take_partial_snapshot_recovery_lock(shard_id)
         .await?;
 
     Ok(recovery_lock)

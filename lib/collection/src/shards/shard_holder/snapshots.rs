@@ -384,19 +384,10 @@ impl ShardHolder {
     pub fn try_take_partial_snapshot_recovery_lock(
         &self,
         shard_id: ShardId,
-        recovery_type: RecoveryType,
-    ) -> CollectionResult<Option<tokio::sync::OwnedRwLockWriteGuard<()>>> {
-        match recovery_type {
-            RecoveryType::Full => Ok(None),
-            RecoveryType::Partial => {
-                let lock = self
-                    .get_shard(shard_id)
-                    .ok_or_else(|| shard_not_found_error(shard_id))?
-                    .try_take_partial_snapshot_recovery_lock()?;
-
-                Ok(Some(lock))
-            }
-        }
+    ) -> CollectionResult<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.get_shard(shard_id)
+            .ok_or_else(|| shard_not_found_error(shard_id))?
+            .try_take_partial_snapshot_recovery_lock()
     }
 
     /// # Cancel safety
