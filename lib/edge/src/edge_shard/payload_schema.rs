@@ -11,9 +11,10 @@ use common::budget::ResourceBudget;
 use common::reason::Reason;
 use segment::common::operation_error::{OperationResult, check_process_stopped};
 use segment::types::{PayloadFieldSchema, PayloadKeyType};
+use shard::optimizers::config::LargeSegmentConfig;
 use shard::segment_holder::SegmentId;
 
-use crate::{EdgeScope, EdgeShard, Scoped};
+use crate::{EdgeLargeSegment, EdgeScope, EdgeShard, Scoped};
 
 #[derive(Clone, Copy)]
 enum Conform<'a> {
@@ -35,6 +36,21 @@ impl EdgeShard {
     ) -> OperationResult<bool> {
         self.with(&EdgeScope::new())
             .optimize_with_payload_schema(budget, payload_schema)
+    }
+
+    /// Like [`optimize_with_payload_schema`](Self::optimize_with_payload_schema), and vectors
+    /// a new segment holds at least `large_segment`'s threshold of get its params.
+    pub fn optimize_with_large_segment(
+        &self,
+        budget: ResourceBudget,
+        payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
+        large_segment: EdgeLargeSegment,
+    ) -> OperationResult<bool> {
+        self.with(&EdgeScope::new()).optimize_with_large_segment(
+            budget,
+            payload_schema,
+            large_segment,
+        )
     }
 
     /// Gives every segment exactly `payload_schema`'s indexes at the segment's own version, so
@@ -94,11 +110,32 @@ impl Scoped<'_, EdgeShard> {
         budget: ResourceBudget,
         payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
     ) -> OperationResult<bool> {
+        self.optimize_conforming(budget, payload_schema, None)
+    }
+
+    /// [`EdgeShard::optimize_with_large_segment`] in this scope.
+    pub fn optimize_with_large_segment(
+        &self,
+        budget: ResourceBudget,
+        payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
+        large_segment: EdgeLargeSegment,
+    ) -> OperationResult<bool> {
+        let large_segment = large_segment.optimizer_config(&self.shard.config());
+        self.optimize_conforming(budget, payload_schema, Some(large_segment))
+    }
+
+    fn optimize_conforming(
+        &self,
+        budget: ResourceBudget,
+        payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
+        large_segment: Option<LargeSegmentConfig>,
+    ) -> OperationResult<bool> {
         let shard = self.shard;
         let existing: HashSet<SegmentId> = shard.segments.read().iter().map(|(id, _)| id).collect();
         let optimized_any = shard.optimize_with(
             budget,
             Some(payload_schema.clone()),
+            large_segment,
             self.scope.is_stopped(),
         )?;
 
