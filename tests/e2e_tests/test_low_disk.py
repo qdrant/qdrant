@@ -93,12 +93,13 @@ class TestLowDisk:
         # Create ClientUtils instance for this container
         client = ClientUtils(host=container_info.host, port=container_info.http_port)
         collection_name = "low-disk"
-        points_amount = 2000
 
         if test_mode == "search":
-            self.insert_points_and_search(client, collection_name, points_amount)
+            # The default WAL doesn't fit on the disk, so every batch fails
+            self.insert_points_and_search(client, collection_name, points_amount=500)
         elif test_mode == "indexing":
-            self.insert_points_then_index(client, collection_name, points_amount)
+            # The disk is full after about 300 batches, and the test stops inserting
+            self.insert_points_then_index(client, collection_name, points_amount=2000)
 
         # Give some time for logs to be written
         time.sleep(5)
