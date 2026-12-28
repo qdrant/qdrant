@@ -237,8 +237,21 @@ pub trait SegmentOptimizer: Sync {
                 "Segment has deferred points, but doesn't exceed indexing threshold. It will be optimized with HNSW index and quantization."
             );
         }
-        let mut vector_data: HashMap<_, _> = segment_optimizer_config
+        // The vector's own bytes, not the max over vectors: a small second vector stays regular
+        let chosen: HashMap<_, _> = segment_optimizer_config
             .dense_vectors
+            .keys()
+            .filter_map(|vector_name| {
+                let bytes = bytes_count_by_vector_name
+                    .get(vector_name)
+                    .copied()
+                    .unwrap_or(0);
+                segment_optimizer_config
+                    .dense_config_for(vector_name, indexed.then_some(bytes))
+                    .map(|config| (vector_name.clone(), config))
+            })
+            .collect();
+        let mut vector_data: HashMap<_, _> = chosen
             .iter()
             .map(|(vector_name, config)| {
                 let config = if indexed {
@@ -257,16 +270,13 @@ pub trait SegmentOptimizer: Sync {
         if threshold_is_on_disk || threshold_is_indexed {
             vector_data.iter_mut().for_each(|(vector_name, config)| {
                 // Requested memory placement: explicit `memory`, or the deprecated `on_disk`
-                let config_memory = segment_optimizer_config
-                    .dense_vectors
-                    .get(vector_name)
-                    .and_then(|cfg| {
-                        Memory::resolve_or_warn(
-                            cfg.memory,
-                            cfg.on_disk.map(Memory::from_on_disk),
-                            &format_args!("dense vector `{vector_name}`"),
-                        )
-                    });
+                let config_memory = chosen.get(vector_name).and_then(|cfg| {
+                    Memory::resolve_or_warn(
+                        cfg.memory,
+                        cfg.on_disk.map(Memory::from_on_disk),
+                        &format_args!("dense vector `{vector_name}`"),
+                    )
+                });
 
                 match config_memory {
                     // Both agree, but prefer mmap storage type
