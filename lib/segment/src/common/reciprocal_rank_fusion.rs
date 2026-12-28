@@ -5,10 +5,10 @@ use std::collections::hash_map::Entry;
 
 use ahash::AHashMap;
 use itertools::Either;
-use ordered_float::OrderedFloat;
 
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::types::{ExtendedPointId, ScoredPoint};
+use crate::utils::scored_point_ties::ScoredPointTies;
 
 /// Mitigates the impact of high rankings by outlier systems
 pub const DEFAULT_RRF_K: usize = 2;
@@ -50,7 +50,7 @@ fn position_score(position: usize, k: usize, weight: f32) -> f32 {
 ///   If None, all sources are weighted equally (weight = 1.0).
 ///
 /// The output is a single sorted list of ScoredPoint.
-/// Does not break ties.
+/// Score ties are broken by point id (`ScoredPointTies`) so fused ranking is repeatable.
 pub fn rrf_scoring(
     responses: Vec<Vec<ScoredPoint>>,
     k: usize,
@@ -90,10 +90,8 @@ pub fn rrf_scoring(
     }
 
     let mut scores: Vec<_> = points_by_id.into_values().collect();
-    scores.sort_unstable_by(|a, b| {
-        // sort by score descending
-        OrderedFloat(b.score).cmp(&OrderedFloat(a.score))
-    });
+    // Higher fused score first; equal scores fall back to point id (same as shard merge).
+    scores.sort_unstable_by(|a, b| ScoredPointTies(b).cmp(&ScoredPointTies(a)));
 
     Ok(scores)
 }
@@ -115,6 +113,21 @@ mod tests {
             location: None,
             prefetch: None,
         }
+    }
+
+    #[test]
+    fn test_rrf_scoring_breaks_equal_scores_by_point_id() {
+        // Same rank in different sources → identical RRF scores. HashMap iteration order
+        // used to shuffle them, which then changed later fusion when this list is an input.
+        let responses = vec![
+            vec![make_scored_point(10, 0.9)],
+            vec![make_scored_point(2, 0.9)],
+        ];
+        let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
+        assert_eq!(scored_points.len(), 2);
+        assert_eq!(scored_points[0].score, scored_points[1].score);
+        assert_eq!(scored_points[0].id, 10.into());
+        assert_eq!(scored_points[1].id, 2.into());
     }
 
     #[test]
@@ -153,11 +166,9 @@ mod tests {
         let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
         assert_eq!(scored_points.len(), 4);
         // assert that the list is sorted
-        assert!(
-            scored_points
-                .array_windows()
-                .all(|[a, b]| a.score >= b.score),
-        );
+        assert!(scored_points
+            .array_windows()
+            .all(|[a, b]| a.score >= b.score),);
 
         assert_eq!(scored_points.len(), 4);
         assert_eq!(scored_points[0].id, 1.into());

@@ -124,3 +124,43 @@ impl BatchResultAggregator {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scored(id: u64, score: f32) -> ScoredPoint {
+        ScoredPoint {
+            id: id.into(),
+            version: 0,
+            score,
+            payload: None,
+            vector: None,
+            shard_key: None,
+            order_value: None,
+            location: None,
+            prefetch: None,
+        }
+    }
+
+    #[test]
+    fn equal_scores_are_ordered_by_point_id() {
+        let mut aggregator = SearchResultAggregator::new(2);
+        aggregator.push(scored(2, 0.5));
+        aggregator.push(scored(10, 0.5));
+        aggregator.push(scored(3, 0.1));
+        let out = aggregator.into_vec();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, 10.into());
+        assert_eq!(out[1].id, 2.into());
+
+        let mut reversed = SearchResultAggregator::new(2);
+        reversed.push(scored(10, 0.5));
+        reversed.push(scored(2, 0.5));
+        reversed.push(scored(3, 0.1));
+        assert_eq!(
+            reversed.into_vec().iter().map(|p| p.id).collect::<Vec<_>>(),
+            out.iter().map(|p| p.id).collect::<Vec<_>>(),
+        );
+    }
+}

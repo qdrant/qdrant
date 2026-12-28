@@ -34,3 +34,31 @@ impl PartialEq for ScoredPointTies<'_> {
         self.cmp(other).is_eq()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ScoredPoint;
+
+    fn scored(id: u64, score: f32) -> ScoredPoint {
+        ScoredPoint {
+            id: id.into(),
+            version: 0,
+            score,
+            payload: None,
+            vector: None,
+            shard_key: None,
+            order_value: None,
+            location: None,
+            prefetch: None,
+        }
+    }
+
+    #[test]
+    fn equal_scores_order_by_point_id() {
+        let low = scored(2, 0.5);
+        let high = scored(10, 0.5);
+        assert!(high > low);
+        assert_eq!(ScoredPointTies(&high).cmp(&ScoredPointTies(&low)), Ordering::Greater);
+    }
+}
