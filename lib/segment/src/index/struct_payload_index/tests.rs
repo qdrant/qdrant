@@ -11,6 +11,7 @@ use ahash::AHashSet;
 use atomic_refcell::AtomicRefCell;
 use common::ambient;
 use common::condition_checker::{ConditionChecker, assert_congruence};
+use common::progress_tracker::ProgressTracker;
 use common::types::DeferredBehavior;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -19,6 +20,7 @@ use tempfile::Builder;
 use uuid::Uuid;
 
 use super::{IndexLoadMode, MaterializationHint, StorageType, StructPayloadIndex};
+use crate::common::operation_error::OperationError;
 use crate::common::utils::IndexesMap;
 use crate::data_types::index::IntegerIndexParams;
 use crate::data_types::vectors::only_default_vector;
@@ -1036,4 +1038,39 @@ fn payload_checks_batched_agree_with_single() {
             }
         });
     }
+}
+
+/// A bulk build keeps the indexes that already exist, and applies no new one when cancelled.
+#[test]
+fn bulk_build_keeps_existing_indexes_and_can_be_cancelled() {
+    let dir = Builder::new().prefix("payload_index").tempdir().unwrap();
+    let mut index = create_struct_payload_index(dir.path(), 1000, 42);
+    let _scope = ambient::test_guard();
+
+    let existing = JsonPath::from_str(INT_KEY).unwrap();
+    let new = JsonPath::from_str("new").unwrap();
+    let fields = || {
+        [&existing, &new]
+            .map(|field| {
+                (
+                    field.clone(),
+                    PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+                    ProgressTracker::new_for_test(),
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let indexed = |index: &StructPayloadIndex, field| index.field_indexes.contains_key(field);
+    let count_before = index.config.indices.len();
+
+    let result = index.set_indexed_bulk(fields(), 2, &AtomicBool::new(true));
+    assert!(matches!(result, Err(OperationError::Cancelled { .. })));
+    assert_eq!(index.config.indices.len(), count_before);
+    assert!(indexed(&index, &existing) && !indexed(&index, &new));
+
+    index
+        .set_indexed_bulk(fields(), 2, &AtomicBool::new(false))
+        .unwrap();
+    assert!(indexed(&index, &existing) && indexed(&index, &new));
 }
