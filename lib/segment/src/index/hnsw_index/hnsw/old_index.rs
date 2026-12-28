@@ -8,13 +8,14 @@ use itertools::EitherOrBoth;
 use log::debug;
 
 use super::HNSWIndex;
+use super::build::main_graph_algorithm;
 use crate::id_tracker::{IdTrackerEnum, IdTrackerRead};
 use crate::index::VectorIndexEnum;
 use crate::index::hnsw_index::HnswM;
 use crate::index::hnsw_index::config::HnswGraphConfig;
 use crate::index::hnsw_index::graph_layers::GraphLayers;
 use crate::index::hnsw_index::graph_links::GraphLinksResidency;
-use crate::types::HnswGlobalConfig;
+use crate::types::{HnswConfig, HnswGlobalConfig};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
@@ -56,9 +57,11 @@ pub(in crate::index::hnsw_index) struct OldIndex<'a> {
 
 impl<'a> OldIndexCandidate<'a> {
     /// Evaluate whether we can use the old index.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn evaluate(
         feature_flags: &FeatureFlags,
         old_index: &'a Arc<AtomicRefCell<VectorIndexEnum>>,
+        hnsw_config: &HnswConfig,
         config: &HnswGraphConfig,
         hnsw_global_config: &HnswGlobalConfig,
         vector_storage: &VectorStorageEnum,
@@ -82,6 +85,8 @@ impl<'a> OldIndexCandidate<'a> {
         let configuration_mismatch = config.m != old_index.config.m
             || config.m0 != old_index.config.m0
             || config.ef_construct != old_index.config.ef_construct
+            // Payload blocks are always built by HNSW
+            || (config.m > 0 && main_graph_mismatch(hnsw_config, &old_index.hnsw_config))
             || new_quantization_config != old_quantization_config;
         // Without a main graph, only payload links can be reused.
         let nothing_to_reuse =
@@ -288,6 +293,17 @@ impl OldIndex<'_> {
             None => self.index.graph.as_direct().expect("opened in `evaluate`"),
         }
     }
+}
+
+/// Whether `new` asks for another main graph algorithm, or other parameters of it, than `old`.
+///
+/// Compares what they resolve to: the effort changes nothing for HNSW, whose `ef_construct` is
+/// compared on its own.
+fn main_graph_mismatch(new: &HnswConfig, old: &HnswConfig) -> bool {
+    let algorithm = |config: &HnswConfig| {
+        main_graph_algorithm(config.indexing_algorithm(), config.indexing_effort())
+    };
+    algorithm(new) != algorithm(old)
 }
 
 /// `m` of the payload links of a graph built with `config`.
