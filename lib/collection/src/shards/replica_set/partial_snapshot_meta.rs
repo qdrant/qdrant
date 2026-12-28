@@ -44,6 +44,12 @@ pub struct PartialSnapshotMeta {
     /// Timestamp of the last successful snapshot recovery.
     recovery_timestamp: AtomicU64,
 
+    /// Timestamp of when the last snapshot recovery started, whether it succeeded or not.
+    last_recovery_attempt: AtomicU64,
+
+    /// Snapshot recoveries that failed since the last successful one.
+    failed_recoveries: Arc<AtomicU64>,
+
     /// Partial snapshots received and applied to this replica since the node started.
     recoveries_count: AtomicU64,
 
@@ -63,13 +69,22 @@ impl PartialSnapshotMeta {
             .measure_scope()
     }
 
-    pub fn try_take_recovery_lock(
-        &self,
-    ) -> CollectionResult<tokio::sync::OwnedRwLockWriteGuard<()>> {
-        self.recovery_lock
+    /// Start a recovery, or return an error if another one is in progress.
+    pub fn try_take_recovery_lock(&self) -> CollectionResult<PartialSnapshotRecoveryGuard> {
+        let lock = self
+            .recovery_lock
             .clone()
             .try_write_owned()
-            .map_err(|_| recovery_in_progress())
+            .map_err(|_| recovery_in_progress())?;
+
+        self.last_recovery_attempt
+            .store(unix_timestamp(), Ordering::Relaxed);
+
+        Ok(PartialSnapshotRecoveryGuard {
+            failed_recoveries: self.failed_recoveries.clone(),
+            is_successful: false,
+            _lock: lock,
+        })
     }
 
     pub fn is_recovery_lock_taken(&self) -> bool {
@@ -93,12 +108,16 @@ impl PartialSnapshotMeta {
     }
 
     pub fn snapshot_recovered(&self) {
-        let timestamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
+        self.recovery_timestamp
+            .store(unix_timestamp(), Ordering::Relaxed);
+    }
 
-        self.recovery_timestamp.store(timestamp, Ordering::Relaxed);
+    pub fn last_recovery_attempt(&self) -> u64 {
+        self.last_recovery_attempt.load(Ordering::Relaxed)
+    }
+
+    pub fn failed_recoveries(&self) -> u64 {
+        self.failed_recoveries.load(Ordering::Relaxed)
     }
 
     pub fn recoveries_count(&self) -> u64 {
@@ -120,6 +139,72 @@ impl PartialSnapshotMeta {
     }
 }
 
+/// Holds the recovery lock while a partial snapshot is downloaded and applied.
+///
+/// If the guard is dropped without calling [`Self::succeed`], the recovery counts as failed.
+/// So a recovery that is cancelled or panics is counted too.
+#[derive(Debug)]
+#[must_use = "dropping this guard counts the recovery as failed"]
+pub struct PartialSnapshotRecoveryGuard {
+    failed_recoveries: Arc<AtomicU64>,
+    is_successful: bool,
+    _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl PartialSnapshotRecoveryGuard {
+    /// Finish the recovery, after the snapshot was applied or the replica was up to date.
+    pub fn succeed(mut self) {
+        self.is_successful = true;
+    }
+}
+
+impl Drop for PartialSnapshotRecoveryGuard {
+    fn drop(&mut self) {
+        // The lock is released after this, so once the recovery isn't in progress anymore,
+        // its result is already counted
+        if self.is_successful {
+            self.failed_recoveries.store(0, Ordering::Relaxed);
+        } else {
+            self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+}
+
 fn recovery_in_progress() -> CollectionError {
     CollectionError::shard_unavailable("partial snapshot recovery is in progress")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_failed_recoveries() {
+        let meta = PartialSnapshotMeta::default();
+        assert_eq!(meta.last_recovery_attempt(), 0);
+
+        // Dropped without success
+        drop(meta.try_take_recovery_lock().unwrap());
+        assert_eq!(meta.failed_recoveries(), 1);
+        assert_ne!(meta.last_recovery_attempt(), 0);
+
+        // A request rejected during another recovery is not an attempt
+        let recovery = meta.try_take_recovery_lock().unwrap();
+        assert!(meta.try_take_recovery_lock().is_err());
+        assert_eq!(meta.failed_recoveries(), 1);
+
+        drop(recovery);
+        assert_eq!(meta.failed_recoveries(), 2);
+
+        meta.try_take_recovery_lock().unwrap().succeed();
+        assert_eq!(meta.failed_recoveries(), 0);
+        assert!(!meta.is_recovery_lock_taken());
+    }
 }

@@ -474,6 +474,40 @@ def test_partial_snapshot_metrics(tmp_path: pathlib.Path):
     # Without the flag, the write peer reports none of them
     assert not any("collection_partial_snapshot_" in line for line in get_metrics_lines(write_peer))
 
+def test_partial_snapshot_failed_recoveries(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    write_peer, read_peer = bootstrap_peers(tmp_path, bootstrap_points = 100, recover_read = True, wait_for_green = True)
+    wait_collection_green(read_peer, COLLECTION)
+
+    # Every failed recovery counts and updates the time of the last attempt,
+    # but not the time of the last successful recovery
+    for failed in range(1, 3):
+        # Nothing listens on this port
+        resp = try_recover_partial_snapshot_from(read_peer, "http://127.0.0.1:1")
+        assert not resp.ok
+
+        telemetry = partial_snapshot_telemetry(read_peer)
+        assert telemetry['failed_recoveries'] == failed
+        assert telemetry['last_recovery_attempt'] > 0
+        assert telemetry['recovery_timestamp'] == 0
+
+    # The replica is up to date, so the snapshot is empty, which is still a success
+    assert not recover_partial_snapshot_from(read_peer, write_peer)
+    telemetry = partial_snapshot_telemetry(read_peer)
+    assert telemetry['failed_recoveries'] == 0
+    assert telemetry['recovery_timestamp'] >= telemetry['last_recovery_attempt']
+
+    resp = try_recover_partial_snapshot_from(read_peer, "http://127.0.0.1:1")
+    assert not resp.ok
+    assert partial_snapshot_telemetry(read_peer)['failed_recoveries'] == 1
+
+    # Applying a snapshot resets the count too
+    upsert(write_peer, 100, offset = 100)
+    wait_collection_green(write_peer, COLLECTION)
+    assert recover_partial_snapshot_from(read_peer, write_peer)
+    assert partial_snapshot_telemetry(read_peer)['failed_recoveries'] == 0
+
 def get_metrics_lines(peer_url: str) -> list[str]:
     resp = requests.get(f"{peer_url}/metrics")
     assert_http_ok(resp)

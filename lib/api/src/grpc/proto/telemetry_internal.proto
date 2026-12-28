@@ -206,6 +206,10 @@ message PartialSnapshotTelemetry {
   uint64 recoveries_count = 4;
   // Bytes of the partial snapshots counted in `recoveries_count`
   uint64 recoveries_received_bytes = 5;
+  // Timestamp of when the last recovery started, whether it succeeded or not
+  uint64 last_recovery_attempt = 6;
+  // Recoveries that failed since the last successful one, or since the node started
+  uint64 failed_recoveries = 7;
 }
 
 message ClusterTelemetry {

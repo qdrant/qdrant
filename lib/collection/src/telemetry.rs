@@ -723,6 +723,8 @@ mod internal_conversions {
                 recovery_timestamp,
                 recoveries_count,
                 recoveries_received_bytes,
+                last_recovery_attempt,
+                failed_recoveries,
             } = value;
 
             grpc::PartialSnapshotTelemetry {
@@ -731,6 +733,8 @@ mod internal_conversions {
                 recovery_timestamp,
                 recoveries_count,
                 recoveries_received_bytes,
+                last_recovery_attempt,
+                failed_recoveries,
             }
         }
     }
@@ -892,6 +896,8 @@ mod internal_conversions {
                 recovery_timestamp: value.recovery_timestamp,
                 recoveries_count: value.recoveries_count,
                 recoveries_received_bytes: value.recoveries_received_bytes,
+                last_recovery_attempt: value.last_recovery_attempt,
+                failed_recoveries: value.failed_recoveries,
             })
         }
     }

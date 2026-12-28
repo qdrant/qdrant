@@ -23,7 +23,7 @@ use crate::operations::snapshot_ops::{SnapshotDescription, unique_snapshot_times
 use crate::operations::types::{CollectionError, CollectionResult, NodeType};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::remote_shard::RemoteShard;
-use crate::shards::replica_set::ShardReplicaSet;
+use crate::shards::replica_set::{PartialSnapshotRecoveryGuard, ShardReplicaSet};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_config::{self, ShardConfig};
 use crate::shards::shard_holder::recovery_guard::{RecoveryProgressHandle, ShardRecoveryGuard};
@@ -561,7 +561,7 @@ impl Collection {
     pub async fn try_take_partial_snapshot_recovery_lock(
         &self,
         shard_id: ShardId,
-    ) -> CollectionResult<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    ) -> CollectionResult<PartialSnapshotRecoveryGuard> {
         self.shards_holder
             .read()
             .await

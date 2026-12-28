@@ -106,6 +106,14 @@ pub struct PartialSnapshotTelemetry {
     /// Bytes of the partial snapshots counted in `recoveries_count`
     #[anonymize(false)]
     pub recoveries_received_bytes: u64,
+    /// Timestamp of when the last partial snapshot recovery of this replica started,
+    /// whether it succeeded or not. 0 if there was none since the node started
+    #[anonymize(false)]
+    pub last_recovery_attempt: u64,
+    /// Partial snapshot recoveries of this replica that failed since the last successful one,
+    /// or since the node started
+    #[anonymize(false)]
+    pub failed_recoveries: u64,
 }
 
 impl PartialSnapshotTelemetry {
@@ -116,6 +124,8 @@ impl PartialSnapshotTelemetry {
             recovery_timestamp: 0,
             recoveries_count: 0,
             recoveries_received_bytes: 0,
+            last_recovery_attempt: 0,
+            failed_recoveries: 0,
         }
     }
 }

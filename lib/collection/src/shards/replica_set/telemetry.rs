@@ -42,6 +42,8 @@ impl ShardReplicaSet {
                 recovery_timestamp: self.partial_snapshot_meta.recovery_timestamp(),
                 recoveries_count: self.partial_snapshot_meta.recoveries_count(),
                 recoveries_received_bytes: self.partial_snapshot_meta.recoveries_received_bytes(),
+                last_recovery_attempt: self.partial_snapshot_meta.last_recovery_attempt(),
+                failed_recoveries: self.partial_snapshot_meta.failed_recoveries(),
             }),
         })
     }
