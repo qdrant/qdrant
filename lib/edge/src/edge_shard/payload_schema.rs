@@ -120,7 +120,7 @@ impl Scoped<'_, EdgeShard> {
         payload_schema: HashMap<PayloadKeyType, PayloadFieldSchema>,
         large_segment: EdgeLargeSegment,
     ) -> OperationResult<bool> {
-        let large_segment = large_segment.optimizer_config(&self.shard.config());
+        let large_segment = large_segment.optimizer_config(&self.shard.config())?;
         self.optimize_conforming(budget, payload_schema, Some(large_segment))
     }
 
