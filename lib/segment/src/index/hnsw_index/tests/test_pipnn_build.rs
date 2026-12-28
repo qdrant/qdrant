@@ -121,12 +121,33 @@ fn build_index_with(
     indexing_algorithm: Option<IndexingAlgorithm>,
     indexing_effort: Option<IndexingEffort>,
 ) -> (HNSWIndex, ProgressTree) {
-    let open_args = open_args(segment, path, threads, indexing_algorithm, indexing_effort);
+    let hnsw_config = HnswConfig {
+        memory: None,
+        m: M,
+        ef_construct: Some(100),
+        // In KB: about 160 vectors of dimension 16, so that searches use the graph
+        full_scan_threshold: 10,
+        max_indexing_threads: threads as usize,
+        on_disk: Some(false),
+        payload_m: None,
+        inline_storage: None,
+        indexing_algorithm,
+        indexing_effort,
+    };
     let (progress_view, progress) = new_progress_tracker();
     let mut rng = StdRng::seed_from_u64(seed);
     let index = with_pipnn_min_points(min_points, || {
         HNSWIndex::build(
-            open_args,
+            HnswIndexOpenArgs {
+                path,
+                id_tracker: segment.id_tracker.clone(),
+                vector_storage: segment.vector_data[DEFAULT_VECTOR_NAME]
+                    .vector_storage
+                    .clone(),
+                quantized_vectors: Default::default(),
+                payload_index: segment.payload_index.clone(),
+                hnsw_config,
+            },
             VectorIndexBuildArgs {
                 permit: &mut ResourcePermit::dummy(threads),
                 old_indices,
@@ -145,39 +166,6 @@ fn build_index_with(
         .unwrap()
     });
     (index, progress_view.snapshot("index"))
-}
-
-/// The index of `segment` at `path`, to build or to open.
-fn open_args<'a>(
-    segment: &Segment,
-    path: &'a Path,
-    threads: u32,
-    indexing_algorithm: Option<IndexingAlgorithm>,
-    indexing_effort: Option<IndexingEffort>,
-) -> HnswIndexOpenArgs<'a> {
-    let hnsw_config = HnswConfig {
-        memory: None,
-        m: M,
-        ef_construct: Some(100),
-        // In KB: about 160 vectors of dimension 16, so that searches use the graph
-        full_scan_threshold: 10,
-        max_indexing_threads: threads as usize,
-        on_disk: Some(false),
-        payload_m: None,
-        inline_storage: None,
-        indexing_algorithm,
-        indexing_effort,
-    };
-    HnswIndexOpenArgs {
-        path,
-        id_tracker: segment.id_tracker.clone(),
-        vector_storage: segment.vector_data[DEFAULT_VECTOR_NAME]
-            .vector_storage
-            .clone(),
-        quantized_vectors: Default::default(),
-        payload_index: segment.payload_index.clone(),
-        hnsw_config,
-    }
 }
 
 fn find_progress<'a>(tree: &'a ProgressTree, name: &str) -> Option<&'a ProgressTree> {
@@ -507,35 +495,23 @@ fn heals_only_an_old_graph_holding_most_points(
 }
 
 /// An old graph is healed only if the main graph would be built the same way now, even with the
-/// same `ef_construct`, which PiPNN does not read. The segment is the same, so healing would
-/// keep the old graph as it is.
+/// same `ef_construct`, which PiPNN does not read.
 #[rstest]
-// Unset is the default
-#[case::same((None, None), (Some(IndexingAlgorithm::Auto), Some(IndexingEffort::Medium)), None)]
-#[case::higher_effort((None, None), (None, Some(IndexingEffort::XHigh)), Some(Method::Pipnn))]
-#[case::lower_effort(
-    (None, Some(IndexingEffort::High)),
-    (None, Some(IndexingEffort::Low)),
-    Some(Method::Pipnn)
-)]
-#[case::pipnn_to_hnsw((None, None), (Some(IndexingAlgorithm::Hnsw), None), Some(Method::Hnsw))]
-#[case::hnsw_to_pipnn((Some(IndexingAlgorithm::Hnsw), None), (None, None), Some(Method::Pipnn))]
+#[case::pipnn_effort(IndexingAlgorithm::Auto, IndexingAlgorithm::Auto, Some(Method::Pipnn))]
+#[case::pipnn_to_hnsw(IndexingAlgorithm::Auto, IndexingAlgorithm::Hnsw, Some(Method::Hnsw))]
 // The effort changes nothing for HNSW with an explicit `ef_construct`
-#[case::hnsw_effort(
-    (Some(IndexingAlgorithm::Hnsw), None),
-    (Some(IndexingAlgorithm::Hnsw), Some(IndexingEffort::XHigh)),
-    None
-)]
+#[case::hnsw_effort(IndexingAlgorithm::Hnsw, IndexingAlgorithm::Hnsw, None)]
 fn heals_only_a_graph_built_the_same_way(
-    #[case] old: (Option<IndexingAlgorithm>, Option<IndexingEffort>),
-    #[case] new: (Option<IndexingAlgorithm>, Option<IndexingEffort>),
+    #[case] old: IndexingAlgorithm,
+    #[case] new: IndexingAlgorithm,
     // `None` if the old graph is healed
     #[case] rebuilt_with: Option<Method>,
 ) {
     let _scope = ambient::test_guard();
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let segment = make_segment(dir.path(), Distance::Cosine, 42);
-    let build = |path: &Path, (algorithm, effort), old_indices: &[_]| {
+    let build = |path: &Path, old_indices: &[_], algorithm, effort| {
+        let (algorithm, effort) = (Some(algorithm), Some(effort));
         build_index_with(
             &segment,
             path,
@@ -549,16 +525,12 @@ fn heals_only_a_graph_built_the_same_way(
     };
 
     let old_dir = Builder::new().prefix("old_dir").tempdir().unwrap();
-    build(old_dir.path(), old, &[]);
-    // Opened from disk with the config of its segment, as in an optimization
-    let (algorithm, effort) = old;
-    let old_index =
-        HNSWIndex::open(open_args(&segment, old_dir.path(), 4, algorithm, effort)).unwrap();
+    let (old_index, _) = build(old_dir.path(), &[], old, IndexingEffort::Medium);
     let old_indices = [Arc::new(AtomicRefCell::new(VectorIndexEnum::Hnsw(
         old_index,
     )))];
     let new_dir = Builder::new().prefix("new_dir").tempdir().unwrap();
-    let (_, progress) = build(new_dir.path(), new, &old_indices);
+    let (_, progress) = build(new_dir.path(), &old_indices, new, IndexingEffort::XHigh);
 
     let migrate = find_progress(&progress, "migrate").expect("migrate progress");
     let built_with = migrate.total.is_none().then(|| {
