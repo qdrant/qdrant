@@ -890,6 +890,8 @@ fn main() -> anyhow::Result<()> {
     }
     drop(toc_arc);
     drop(settings);
+    #[cfg(feature = "otel")]
+    crate::tracing::otel::shutdown();
     Ok(())
 }
 
