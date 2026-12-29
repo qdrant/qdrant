@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 
 use ahash::HashMap;
-use common::bitvec::{BitSlice, DeletedBitVec};
+use common::bitvec::{BitSlice, BitVec, DeletedBitVec};
 use common::fs::{atomic_save_json, clear_disk_cache};
 use common::mmap::AdviceSetting;
 use common::persisted_hashmap::{Key, UniversalHashMap, serialize_hashmap};
@@ -169,13 +169,19 @@ where
         // (the id-tracker is the source of truth for deletions, and a shorter
         // mask just means it doesn't yet know about those higher offsets).
         deleted.resize(point_to_values.len(), false);
+        // The build-time mask of points without values, read on its own first: its
+        // count tells whether every point with values holds exactly one.
+        let mut empty_at_build = BitVec::repeat(false, point_to_values.len());
         let compact_deleted_mask = bitor_deleted_mask(
             fs,
             path,
             DELETED_PATH,
             Self::open_options(Populate::No),
-            &mut deleted,
+            &mut empty_at_build,
         )?;
+        let points_with_values = point_to_values.len() - empty_at_build.count_ones();
+        let single_valued = config.total_key_value_pairs == points_with_values;
+        deleted |= empty_at_build.as_bitslice();
 
         Ok(Some(Self {
             path: path.to_path_buf(),
@@ -186,6 +192,7 @@ where
                 prefix_index,
             },
             total_key_value_pairs: config.total_key_value_pairs,
+            single_valued,
             compact_deleted_mask,
             cold: memory.is_cold(),
         }))
@@ -242,6 +249,7 @@ where
             path,
             storage,
             total_key_value_pairs: _,
+            single_valued: _,
             compact_deleted_mask,
             cold: _,
         } = self;

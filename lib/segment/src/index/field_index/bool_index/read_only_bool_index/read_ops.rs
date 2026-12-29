@@ -94,6 +94,22 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyBoolIndex<S> {
         Ok(read_ops::condition_checker(self, condition)
             .map(|x| UniversalReadExt::condition_checker_bool(x)))
     }
+
+    fn is_single_valued(&self) -> bool {
+        crate::index::field_index::bool_index::read_ops::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        crate::index::field_index::bool_index::read_ops::points_without_values_into(
+            self,
+            total_points,
+            sink,
+        )
+    }
 }
 
 /// Faceting over the read-only bool index mirrors the `FacetIndex` impl for

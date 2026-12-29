@@ -91,6 +91,18 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         idx: PointOffsetType,
     ) -> OperationResult<Option<impl Iterator<Item = Cow<'a, N>> + 'a>>;
 
+    /// Whether `idx` is live and holds at least one value: the same as
+    /// [`Self::check_values_any`] with a predicate that accepts every value.
+    /// Variants that can answer from memory, without reading the values, override it.
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        self.check_values_any(idx, |_| true)
+    }
+
+    /// Whether every point is known to hold at most one value. `false` if unknown.
+    fn is_single_valued(&self) -> bool {
+        false
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>>;
 
     fn get_indexed_points(&self) -> usize;
@@ -411,6 +423,22 @@ where
             MapIndex::Mutable(index) => index.for_each_matching_value(items, check_fn, on_match),
             MapIndex::Immutable(index) => index.for_each_matching_value(items, check_fn, on_match),
             MapIndex::OnDisk(index) => index.for_each_matching_value(items, check_fn, on_match),
+        }
+    }
+
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            MapIndex::Mutable(index) => index.has_values(idx),
+            MapIndex::Immutable(index) => index.has_values(idx),
+            MapIndex::OnDisk(index) => index.has_values(idx),
+        }
+    }
+
+    fn is_single_valued(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.is_single_valued(),
+            MapIndex::Immutable(index) => index.is_single_valued(),
+            MapIndex::OnDisk(index) => index.is_single_valued(),
         }
     }
 

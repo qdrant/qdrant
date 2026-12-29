@@ -35,6 +35,9 @@ pub struct OnDiskMapIndex<N: MapIndexKey + Key + ?Sized, S: UniversalRead = Mmap
     pub(super) path: PathBuf,
     pub(super) storage: Storage<N, S>,
     pub(super) total_key_value_pairs: usize,
+    /// Whether every point held at most one value at build time, so a point holding
+    /// one value never holds another. Derived at open from the build-time counts.
+    pub(super) single_valued: bool,
     /// Whether the "no values" mask was read from the compact
     /// `deleted_mask.bin` or the legacy `deleted.bin`.
     pub(super) compact_deleted_mask: bool,

@@ -1,16 +1,17 @@
-//! Reading small secondary conditions into point sets on the plain filtering path.
+//! Reading secondary conditions up front, into point sets.
 //!
 //! When the caller knows how many points it will check against a filter, a `match` or
-//! `range` field condition whose posting list is small relative to that is read up front.
-//! All such posting lists of one clause are then merged into a single [`PointSet`], so a
-//! clause pays for at most one set, and that set is a sorted list unless a bitset is cheaper.
-
-use std::sync::Arc;
+//! `range` field condition is read up front if one of its sides is small relative to
+//! that: the points it accepts, or the points it rejects (see
+//! [`materialize_plan`](crate::index::query_optimization::materialize_plan)). All such
+//! sets of one clause are then merged into a single [`Materialized`], so a clause pays for
+//! at most one set, and that set is a sorted list unless a bitset is cheaper.
 
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
-use crate::index::query_optimization::point_set::{PointSet, PointSetContext};
+use crate::index::query_optimization::materialized::Materialized;
+use crate::index::query_optimization::point_set::PointSetContext;
 use crate::types::{Condition, FieldCondition};
 
 /// What the caller of `optimize_filter` knows about how the filter will be used.
@@ -28,6 +29,26 @@ impl MaterializationHint<'_> {
             .is_some_and(|estimation| estimation.is_primary(condition))
     }
 
+    /// The hint for the conditions checked after a set of `points` points in a `must`
+    /// clause: only its points reach them, so batched consumers check at most that many.
+    pub(super) fn narrowed_to(self, points: usize) -> Self {
+        let Self {
+            expected_checks,
+            primary,
+        } = self;
+        let expected_checks = match expected_checks {
+            ExpectedChecks::Batched { count } => ExpectedChecks::Batched {
+                count: count.min(points),
+            },
+            // One at a time, as the walk meets them: no count to narrow.
+            ExpectedChecks::Serial => ExpectedChecks::Serial,
+        };
+        Self {
+            expected_checks,
+            primary,
+        }
+    }
+
     pub(super) fn point_set_context(&self, total_points: usize) -> PointSetContext {
         PointSetContext {
             total_points,
@@ -36,46 +57,46 @@ impl MaterializationHint<'_> {
     }
 }
 
-/// A condition converted for one clause: either a per-point checker or a posting list
-/// read up front into a set, which the clause merges with its other posting lists.
+/// A condition converted for one clause: either a per-point checker or a set read up
+/// front, which the clause merges with its other sets.
 pub(super) enum ConvertedCondition<'b> {
     Checker(ConditionCheckerEnum<'b>),
-    Posting(PointSet),
+    Materialized(Materialized),
 }
 
-/// How a clause combines its posting lists.
+/// How a clause combines its sets.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PostingMerge {
-    /// `must`: a point must be in every list.
+    /// `must`: a point must be accepted by every set.
     Intersection,
-    /// `should` / `must_not`: a point must be in at least one list.
+    /// `should` / `must_not`: a point must be accepted by at least one set.
     Union,
 }
 
 /// Split converted conditions (already in check order) into per-point checkers and one
-/// merged point set, placed first: it's a cheap check and, for `must`, the most selective.
+/// merged set, placed first: it's a cheap check and, for `must`, the most selective.
 pub(super) fn merge_postings<'b>(
     converted: Vec<ConvertedCondition<'b>>,
     merge: PostingMerge,
     context: Option<PointSetContext>,
 ) -> Vec<ConditionCheckerEnum<'b>> {
-    let mut postings = Vec::new();
+    let mut sets = Vec::new();
     let mut checkers = Vec::with_capacity(converted.len() + 1);
     checkers.push(None); // slot for the merged set
     for condition in converted {
         match condition {
             ConvertedCondition::Checker(checker) => checkers.push(Some(checker)),
-            ConvertedCondition::Posting(posting) => postings.push(posting),
+            ConvertedCondition::Materialized(set) => sets.push(set),
         }
     }
     if let Some(context) = context
-        && !postings.is_empty()
+        && !sets.is_empty()
     {
         let set = match merge {
-            PostingMerge::Intersection => PointSet::intersection_sets(postings, context),
-            PostingMerge::Union => PointSet::union_sets(postings, context),
+            PostingMerge::Intersection => Materialized::and_all(sets, context),
+            PostingMerge::Union => Materialized::or_all(sets, context),
         };
-        checkers[0] = Some(ConditionCheckerEnum::Points(Arc::new(set)));
+        checkers[0] = Some(set.into_checker());
     }
     checkers.into_iter().flatten().collect()
 }

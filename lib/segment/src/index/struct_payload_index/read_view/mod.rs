@@ -3,12 +3,15 @@ mod filter_io;
 pub use condition_converter::IdsConditionChecker;
 mod filtering;
 mod materialization;
+mod materialize;
 mod nested;
 pub use materialization::MaterializationHint;
 mod optimizer;
 mod payload_index_read;
 mod value_retriever;
 
+#[cfg(test)]
+mod materialize_tests;
 #[cfg(test)]
 #[cfg(feature = "testing")]
 mod tests;

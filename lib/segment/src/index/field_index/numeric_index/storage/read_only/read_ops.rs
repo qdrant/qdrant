@@ -86,6 +86,14 @@ where
         }
     }
 
+    fn has_values(&self, idx: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            ReadOnlyNumericIndexInner::Appendable(index) => index.has_values(idx),
+            ReadOnlyNumericIndexInner::Immutable(index) => index.has_values(idx),
+            ReadOnlyNumericIndexInner::OnDisk(index) => index.has_values(idx),
+        }
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         match self {
             ReadOnlyNumericIndexInner::Appendable(index) => index.values_count(idx),

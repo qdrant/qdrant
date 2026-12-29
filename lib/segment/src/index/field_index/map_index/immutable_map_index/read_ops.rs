@@ -46,6 +46,11 @@ where
         Ok(values.map(|values| values.map(|v| Cow::Borrowed(v.borrow()))))
     }
 
+    /// Known from the build-time counts of the backing storage: deletions keep it true.
+    fn is_single_valued(&self) -> bool {
+        self.storage.single_valued
+    }
+
     fn values_count(&self, idx: PointOffsetType) -> OperationResult<Option<usize>> {
         Ok(self.point_to_values.get_values(idx).map(Iterator::count))
     }

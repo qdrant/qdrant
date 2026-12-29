@@ -154,6 +154,18 @@ impl PayloadFieldIndexRead for BoolIndex {
             BoolIndex::Immutable(index) => index.condition_checker(condition),
         }
     }
+
+    fn is_single_valued(&self) -> bool {
+        read_ops::is_single_valued(self)
+    }
+
+    fn points_without_values_into(
+        &self,
+        total_points: usize,
+        sink: &mut impl PointSink,
+    ) -> OperationResult<bool> {
+        read_ops::points_without_values_into(self, total_points, sink)
+    }
 }
 
 impl PayloadFieldIndex for BoolIndex {
