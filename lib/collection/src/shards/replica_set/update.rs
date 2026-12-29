@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use tokio::task::yield_now;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{RemoteShard, ShardReplicaSet, clock_set};
+use super::{ShardReplicaSet, clock_set};
 use crate::operations::point_ops::WriteOrdering;
 use crate::operations::types::{CollectionError, CollectionResult, UpdateResult, UpdateStatus};
 use crate::operations::{ClockTag, CollectionUpdateOperations, OperationWithClockTag};
@@ -346,28 +346,60 @@ impl ShardReplicaSet {
         // multiple parallel updates in a way that is *guaranteed* not to introduce inconsistencies
         // between nodes, so this method is not cancel safe.
 
+        let write_consistency_factor = self
+            .collection_config
+            .read()
+            .await
+            .params
+            .write_consistency_factor
+            .get() as usize;
+
         // Snapshot the remote shards into owned values, then drop the read guard so
         // we don't hold `remotes.read()` across the long update await. Holding it
         // would deadlock with `add_remote`'s `remotes.write()` on the consensus
         // apply path (e.g. when starting a shard transfer concurrently with a
         // wait=true update that's parked on a deferred-points wait).
-        let (updatable_remote_shards, total_remotes) = {
-            let remotes = self.remotes.read().await;
-            let updatable: Vec<RemoteShard> = remotes
-                .iter()
-                .filter(|rs| self.is_peer_updatable(rs.peer_id))
-                .cloned()
-                .collect();
-            (updatable, remotes.len())
-        };
+        let remotes_snapshot = self.remotes.read().await.clone();
 
         let local = self.local.read().await;
-        let replica_count = usize::from(local.is_some()) + total_remotes;
-
         let this_peer_id = self.this_peer_id();
 
-        // Local is defined and can receive updates
-        let local_is_updatable = local.is_some() && self.is_peer_updatable(this_peer_id);
+        // Read all consensus states under a single `replica_state` guard so
+        // `consensus_updatable_count` reflects one consistent snapshot, then drop it
+        // before acquiring `locally_disabled_peers` to preserve lock ordering.
+        let (consensus_updatable_remotes, local_consensus_updatable) = {
+            let replica_state = self.replica_state.read();
+            let remotes_updatable: Vec<_> = remotes_snapshot
+                .into_iter()
+                .filter(|rs| {
+                    replica_state
+                        .get_peer_state(rs.peer_id)
+                        .is_some_and(ReplicaState::is_updatable)
+                })
+                .collect();
+            let local_updatable = local.is_some()
+                && replica_state
+                    .get_peer_state(this_peer_id)
+                    .is_some_and(ReplicaState::is_updatable);
+            (remotes_updatable, local_updatable)
+        };
+
+        let consensus_updatable_count =
+            usize::from(local_consensus_updatable) + consensus_updatable_remotes.len();
+
+        // Filter out locally disabled peers under a single guard. Locally disabling
+        // an unreachable peer avoids hammering it while consensus deactivates it,
+        // but must not silently lower the effective write_consistency_factor.
+        let (updatable_remote_shards, local_is_updatable) = {
+            let locally_disabled = self.locally_disabled_peers.read();
+            let remotes_attemptable: Vec<_> = consensus_updatable_remotes
+                .into_iter()
+                .filter(|rs| !locally_disabled.is_disabled(rs.peer_id))
+                .collect();
+            let local_attemptable =
+                local_consensus_updatable && !locally_disabled.is_disabled(this_peer_id);
+            (remotes_attemptable, local_attemptable)
+        };
 
         // A resource quota describes this node, not the operation, so it only
         // disqualifies the local replica from taking the write. The other
@@ -386,6 +418,22 @@ impl ShardReplicaSet {
 
             return Err(CollectionError::service_error(format!(
                 "The replica set for shard {} on peer {this_peer_id} has no active replica",
+                self.shard_id,
+            )));
+        }
+
+        let minimal_success_count = write_consistency_factor.min(consensus_updatable_count);
+        let attemptable_count = updatable_remote_shards.len() + usize::from(local_is_updatable);
+
+        if attemptable_count < minimal_success_count {
+            if let Some(err) = local_quota_failure {
+                return Err(err.into());
+            }
+
+            return Err(CollectionError::service_error(format!(
+                "Cannot apply operation to shard {}: only {attemptable_count} updatable replica(s) available, \
+                 but write_consistency_factor requires {minimal_success_count} \
+                 (out of {consensus_updatable_count} updatable replicas in consensus)",
                 self.shard_id,
             )));
         }
@@ -593,16 +641,6 @@ impl ShardReplicaSet {
         if let Some(err) = local_quota_failure {
             all_res.push(Err((this_peer_id, err.into())));
         }
-
-        let write_consistency_factor = self
-            .collection_config
-            .read()
-            .await
-            .params
-            .write_consistency_factor
-            .get() as usize;
-
-        let minimal_success_count = write_consistency_factor.min(replica_count);
 
         let (successes, failures): (Vec<_>, Vec<_>) = all_res.into_iter().partition_result();
 
@@ -824,17 +862,6 @@ impl ShardReplicaSet {
             })
             .await?;
         Ok(())
-    }
-
-    /// Whether to send updates to the given peer
-    ///
-    /// A peer in dead state, or a locally disabled peer, will not accept updates.
-    fn is_peer_updatable(&self, peer_id: PeerId) -> bool {
-        let Some(state) = self.peer_state(peer_id) else {
-            return false;
-        };
-
-        state.is_updatable() && !self.is_locally_disabled(peer_id)
     }
 
     fn peer_is_resharding(&self, peer_id: PeerId) -> bool {
@@ -1126,6 +1153,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::Arc;
 
+    use common::ambient::AmbientContext;
     use common::budget::ResourceBudget;
     use common::save_on_disk::SaveOnDisk;
     use segment::types::Distance;
@@ -1136,6 +1164,9 @@ mod tests {
     use super::*;
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
     use crate::config::*;
+    use crate::operations::point_ops::{
+        PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
+    };
     use crate::operations::types::VectorsConfig;
     use crate::operations::vector_params_builder::VectorParamsBuilder;
     use crate::optimizers_builder::OptimizersConfig;
@@ -1320,6 +1351,187 @@ mod tests {
         assert_eq!(rs.highest_alive_replica_peer_id(), Some(4));
     }
 
+    fn upsert_point_op(id: u64) -> CollectionUpdateOperations {
+        CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(vec![PointStructPersisted {
+                id: id.into(),
+                vector: VectorStructPersisted::Single(vec![1.0, 2.0, 3.0, 4.0]),
+                payload: None,
+            }]),
+        ))
+    }
+
+    /// Regression test for qdrant/qdrant#12413:
+    /// With 3 Active replicas and write_consistency_factor=2, when the lowest-id peer
+    /// restarts alone and medium-ordered writes locally disable both unreachable higher-id peers,
+    /// subsequent writes must still be rejected rather than confirmed by the lone local replica.
+    #[tokio::test]
+    async fn test_medium_ordering_rejects_write_below_consistency_factor_when_peers_locally_disabled()
+     {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let rs =
+            new_shard_replica_set_with_config(&collection_dir, true, HashSet::from([2, 3]), 3, 2)
+                .await;
+
+        // Simulate stale restarted state: all 3 replicas are Active in consensus.
+        rs.set_replica_state(1, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(2, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(3, ReplicaState::Active).await.unwrap();
+
+        // Write 1 forwards to highest peer (3), fails, and locally disables peer 3.
+        let res1 = rs
+            .update_with_consistency(
+                upsert_point_op(1),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(matches!(res1, Err(CollectionError::ServiceError { .. })));
+
+        // Write 2 forwards to next highest peer (2), fails, and locally disables peer 2.
+        let res2 = rs
+            .update_with_consistency(
+                upsert_point_op(2),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(matches!(res2, Err(CollectionError::ServiceError { .. })));
+
+        // Write 3: peer 1 is now the leader, but only 1 of 3 consensus-active replicas is updatable,
+        // which is below write_consistency_factor=2. Must fail without writing to local shard.
+        let res3 = rs
+            .update_with_consistency(
+                upsert_point_op(3),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            matches!(res3, Err(CollectionError::ServiceError { .. })),
+            "expected ServiceError when fewer than write_consistency_factor replicas are updatable, got {res3:?}",
+        );
+
+        // wait=false (WaitUntil::Wal) and Weak ordering must also respect write_consistency_factor.
+        let res4 = rs
+            .update_with_consistency(
+                upsert_point_op(4),
+                WaitUntil::Wal,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            matches!(res4, Err(CollectionError::ServiceError { .. })),
+            "expected ServiceError for wait=false, got {res4:?}",
+        );
+
+        let res5 = rs
+            .update_with_consistency(
+                upsert_point_op(5),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Weak,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            matches!(res5, Err(CollectionError::ServiceError { .. })),
+            "expected ServiceError for Weak ordering, got {res5:?}",
+        );
+
+        // None of the rejected writes should have been applied to the local shard.
+        let local_info = rs.info(true).await.unwrap();
+        assert_eq!(local_info.points_count, Some(0));
+    }
+
+    /// Replicas already marked Dead in consensus are not counted against write_consistency_factor.
+    #[tokio::test]
+    async fn test_write_succeeds_when_other_replicas_dead_in_consensus() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let rs =
+            new_shard_replica_set_with_config(&collection_dir, true, HashSet::from([2, 3]), 3, 2)
+                .await;
+
+        rs.set_replica_state(1, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(2, ReplicaState::Dead).await.unwrap();
+        rs.set_replica_state(3, ReplicaState::Dead).await.unwrap();
+
+        let res = rs
+            .update_with_consistency(
+                upsert_point_op(1),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            res.is_ok(),
+            "expected write to succeed when other replicas are Dead in consensus, got {res:?}"
+        );
+
+        let local_info = rs.info(true).await.unwrap();
+        assert_eq!(local_info.points_count, Some(1));
+    }
+
+    /// In a 2-node cluster with write_consistency_factor=2, a medium-ordered forward failure
+    /// locally disables the remote peer, but subsequent writes must still be rejected.
+    #[tokio::test]
+    async fn test_two_node_write_consistency_factor_2_rejects_after_medium_forward_failure() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let rs = new_shard_replica_set_with_config(&collection_dir, true, HashSet::from([2]), 2, 2)
+            .await;
+
+        rs.set_replica_state(1, ReplicaState::Active).await.unwrap();
+        rs.set_replica_state(2, ReplicaState::Active).await.unwrap();
+
+        // Write 1 forwards to peer 2, fails, and locally disables peer 2.
+        let res1 = rs
+            .update_with_consistency(
+                upsert_point_op(1),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(matches!(res1, Err(CollectionError::ServiceError { .. })));
+
+        // Write 2: peer 1 is now leader, but write_consistency_factor=2 cannot be met.
+        let res2 = rs
+            .update_with_consistency(
+                upsert_point_op(2),
+                WaitUntil::Visible,
+                None,
+                WriteOrdering::Medium,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            matches!(res2, Err(CollectionError::ServiceError { .. })),
+            "expected ServiceError in 2-node WCF=2 cluster, got {res2:?}",
+        );
+
+        let local_info = rs.info(true).await.unwrap();
+        assert_eq!(local_info.points_count, Some(0));
+    }
+
     const TEST_OPTIMIZERS_CONFIG: OptimizersConfig = OptimizersConfig {
         deleted_threshold: 0.9,
         vacuum_min_vector_number: 1000,
@@ -1334,6 +1546,17 @@ mod tests {
     };
 
     async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
+        new_shard_replica_set_with_config(collection_dir, false, HashSet::from([2, 3, 4, 5]), 3, 2)
+            .await
+    }
+
+    async fn new_shard_replica_set_with_config(
+        collection_dir: &TempDir,
+        init_local_shard: bool,
+        remotes: HashSet<PeerId>,
+        replication_factor: u32,
+        write_consistency_factor: u32,
+    ) -> ShardReplicaSet {
         let update_runtime = Handle::current();
         let search_runtime = AdaptiveSearchHandle::current_for_tests();
 
@@ -1346,8 +1569,8 @@ mod tests {
         let collection_params = CollectionParams {
             vectors: VectorsConfig::Single(VectorParamsBuilder::new(4, Distance::Dot).build()),
             shard_number: NonZeroU32::new(4).unwrap(),
-            replication_factor: NonZeroU32::new(3).unwrap(),
-            write_consistency_factor: NonZeroU32::new(2).unwrap(),
+            replication_factor: NonZeroU32::new(replication_factor).unwrap(),
+            write_consistency_factor: NonZeroU32::new(write_consistency_factor).unwrap(),
             ..CollectionParams::empty()
         };
 
@@ -1370,13 +1593,12 @@ mod tests {
             Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
 
         let shared_config = Arc::new(RwLock::new(config.clone()));
-        let remotes = HashSet::from([2, 3, 4, 5]);
         ShardReplicaSet::build(
             1,
             None,
             "test_collection".to_string(),
             1,
-            false,
+            init_local_shard,
             remotes,
             dummy_on_replica_failure(),
             dummy_abort_shard_transfer(),
