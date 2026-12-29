@@ -145,6 +145,12 @@ impl CollectionContainer for TableOfContent {
                     ReplicaState::Active,
                     Some(ReplicaState::Listener),
                 );
+                let convert_from_listener_to_dead_callback = Self::change_peer_state_callback(
+                    self.consensus_proposal_sender.clone(),
+                    collection.name().to_string(),
+                    ReplicaState::Dead,
+                    Some(ReplicaState::Listener),
+                );
 
                 collection
                     .sync_local_state(
@@ -153,6 +159,7 @@ impl CollectionContainer for TableOfContent {
                         finish_shard_initialize,
                         convert_to_listener_callback,
                         convert_from_listener_to_active_callback,
+                        convert_from_listener_to_dead_callback,
                     )
                     .await?;
             }

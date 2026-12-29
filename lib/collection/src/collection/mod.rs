@@ -858,6 +858,7 @@ impl Collection {
         on_finish_init: ChangePeerState,
         on_convert_to_listener: ChangePeerState,
         on_convert_from_listener: ChangePeerState,
+        on_recover_listener: ChangePeerState,
     ) -> CollectionResult<()> {
         // Check for disabled replicas
         let shard_holder = self.shards_holder.read().await;
@@ -943,8 +944,18 @@ impl Collection {
                     continue;
                 }
             } else if this_peer_state == Some(Listener) {
-                // Convert listener node to active
-                on_convert_from_listener(this_peer_id, shard_id);
+                // A listener may hold or miss writes the active replicas don't have, so if
+                // there is another active replica, mark it dead to recover through a transfer
+                let has_other_active = peers
+                    .iter()
+                    .any(|(&peer_id, &state)| peer_id != this_peer_id && state.is_active());
+
+                if has_other_active {
+                    on_recover_listener(this_peer_id, shard_id);
+                } else {
+                    // Convert listener node to active
+                    on_convert_from_listener(this_peer_id, shard_id);
+                }
                 continue;
             }
 
