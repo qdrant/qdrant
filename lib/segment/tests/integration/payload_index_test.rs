@@ -1720,3 +1720,60 @@ fn test_mmap_keyword_facet_filtered(test_segments: &TestSegments) -> Result<()> 
     }
     Ok(())
 }
+
+/// Numeric indexes hold no strings, so they must not answer a match on a UUID string.
+#[test]
+fn test_match_uuid_string_with_numeric_index() {
+    let _scope = ambient::test_guard();
+    let uuid = "00000000-0000-0000-0000-000000000005";
+    let key = JsonPath::new("ref");
+    let condition = Condition::Field(FieldCondition::new_match(
+        key.clone(),
+        Match::new_value(ValueVariants::String(uuid.to_string())),
+    ));
+
+    for schema in [
+        PayloadSchemaType::Integer,
+        PayloadSchemaType::Float,
+        PayloadSchemaType::Datetime,
+    ] {
+        let dir = Builder::new().prefix("segment").tempdir().unwrap();
+        let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+        let payloads = [
+            payload_json! { "ref": uuid },
+            payload_json! { "ref": 5 },
+            payload_json! { "ref": "1970-01-01T00:00:00.000005Z" },
+        ];
+        for (id, payload) in (1u64..).zip(&payloads) {
+            segment
+                .upsert_point(id, id.into(), only_default_vector(&[1.0, 1.0]))
+                .unwrap();
+            segment.set_full_payload(id, id.into(), payload).unwrap();
+        }
+        segment
+            .create_field_index(4, &key, Some(&FieldType(schema)))
+            .unwrap();
+
+        let select = |filter: Filter| {
+            segment
+                .read_filtered(
+                    None,
+                    None,
+                    Some(&filter),
+                    &AtomicBool::new(false),
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            select(Filter::new_must(condition.clone())),
+            vec![1.into()],
+            "{schema:?} index",
+        );
+        assert_eq!(
+            select(Filter::new_must_not(condition.clone())),
+            vec![2.into(), 3.into()],
+            "{schema:?} index",
+        );
+    }
+}
