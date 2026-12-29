@@ -31,6 +31,16 @@ impl Registry {
         self.locally_disabled_peers.entry(peer_id).or_default();
     }
 
+    pub fn disable_peer_with_from_state(
+        &mut self,
+        peer_id: PeerId,
+        from_state: Option<ReplicaState>,
+    ) {
+        self.locally_disabled_peers
+            .entry(peer_id)
+            .or_insert_with(|| (Backoff::default(), from_state));
+    }
+
     pub fn disable_peer_and_notify_if_elapsed(
         &mut self,
         peer_id: PeerId,
@@ -53,6 +63,17 @@ impl Registry {
 
     pub fn clear(&mut self) {
         self.locally_disabled_peers.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.locally_disabled_peers.is_empty()
+    }
+
+    pub fn disabled_peers(&self) -> HashMap<PeerId, Option<ReplicaState>> {
+        self.locally_disabled_peers
+            .iter()
+            .map(|(&peer_id, &(_backoff, from_state))| (peer_id, from_state))
+            .collect()
     }
 
     pub fn notify_elapsed(&mut self) -> impl Iterator<Item = (PeerId, Option<ReplicaState>)> + '_ {

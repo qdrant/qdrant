@@ -215,6 +215,7 @@ impl ShardReplicaSet {
 
         replica_state.write(|state| {
             state.switch_peer_id(this_peer_id);
+            state.set_pending_deactivations(Default::default());
             if !is_distributed {
                 state.force_local_active()
             }
