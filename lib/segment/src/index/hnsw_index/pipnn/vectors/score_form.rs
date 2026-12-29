@@ -182,16 +182,26 @@ fn quantized_form(
 ) -> Option<F32ScoreForm> {
     let parameters = &quantized.config().vector_parameters;
     match quantized.get_storage() {
-        // The score is `dim - 2 * differing bits` for every distance, and the reader's vectors
-        // are signs over the symmetric dimension `n`, which is `dim` only at one bit
+        // The reader's vectors are signs in `{-1, +1}^n` over `n = symmetric_dim`, whose dot
+        // product is `n - 2 * differing_bits` and squared norm is `n`.
         QuantizedVectorStorage::BinaryRam(_)
         | QuantizedVectorStorage::BinaryMmap(_)
         | QuantizedVectorStorage::BinaryChunkedMmap(_) => {
             let symmetric_dim = source.f32_reader()?.dim();
-            Some(F32ScoreForm {
-                metric: F32Metric::Dot,
-                offset: parameters.dim as f32 - symmetric_dim as f32,
-            })
+            match parameters.distance_type {
+                // Dot/Cosine score is `dim - 2 * differing_bits = dot + (dim - n)`.
+                DistanceType::Dot | DistanceType::Cosine => Some(F32ScoreForm {
+                    metric: F32Metric::Dot,
+                    offset: parameters.dim as f32 - symmetric_dim as f32,
+                }),
+                // Negated squared L2 score is `-4 * differing_bits = 2 * dot - n - n`.
+                DistanceType::L2 => Some(F32ScoreForm::new(F32Metric::Euclid)),
+                // Negated L1 score is `-2 * differing_bits = dot - n`.
+                DistanceType::L1 => Some(F32ScoreForm {
+                    metric: F32Metric::Dot,
+                    offset: -(symmetric_dim as f32),
+                }),
+            }
         }
         QuantizedVectorStorage::ScalarRam(_)
         | QuantizedVectorStorage::ScalarMmap(_)
@@ -410,10 +420,9 @@ mod tests {
         }
         let _scope = ambient::test_guard();
         let fixture = Fixture::new(&config, distance, false);
-        let expected = match (is_binary, distance) {
-            (true, _) => F32Metric::Dot,
-            (false, Distance::Euclid) => F32Metric::Euclid,
-            (false, _) => F32Metric::Dot,
+        let expected = match distance {
+            Distance::Euclid => F32Metric::Euclid,
+            Distance::Dot | Distance::Cosine | Distance::Manhattan => F32Metric::Dot,
         };
         assert_scores_as_the_cpu(fixture.source(), expected, CpuRounding::F32);
     }
