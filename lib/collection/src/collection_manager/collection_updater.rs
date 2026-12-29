@@ -7,6 +7,7 @@ use shard::update::*;
 
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::shards::stray_point_filter::StrayPointFilter;
 use crate::shards::update_tracker::UpdateTracker;
 
 /// Implementation of the update operation
@@ -49,6 +50,7 @@ impl CollectionUpdater {
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        stray_filter: Option<&StrayPointFilter>,
     ) -> CollectionResult<usize> {
         Self::apply(
             segments,
@@ -57,6 +59,7 @@ impl CollectionUpdater {
             update_operation_lock,
             update_tracker,
             max_segment_size_bytes,
+            stray_filter,
             false,
         )
     }
@@ -73,6 +76,7 @@ impl CollectionUpdater {
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        stray_filter: Option<&StrayPointFilter>,
     ) -> CollectionResult<usize> {
         Self::apply(
             segments,
@@ -81,19 +85,38 @@ impl CollectionUpdater {
             update_operation_lock,
             update_tracker,
             max_segment_size_bytes,
+            stray_filter,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         segments: &LockedSegmentHolder,
         op_num: SeqNumberType,
-        operation: CollectionUpdateOperations,
+        mut operation: CollectionUpdateOperations,
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
+        stray_filter: Option<&StrayPointFilter>,
         replay: bool,
     ) -> CollectionResult<usize> {
+        // Drop inserted points that the shard's current hash ring doesn't route to this shard.
+        // The WAL keeps the operation as it came, replay filters again with the ring it has then.
+        //
+        // Runs before taking any lock. The ring may change right after, while this operation is
+        // applied with the older one. That's fine: a cleanup after a ring change first waits for
+        // the update queue to drain, so it sees every point this operation inserts.
+        if let Some(stray_filter) = stray_filter {
+            let dropped = stray_filter.retain_routed(&mut operation);
+            if dropped > 0 {
+                log::debug!(
+                    "Dropped {dropped} points of operation {op_num} that the hash ring doesn't \
+                     route to this shard",
+                );
+            }
+        }
+
         // Use block_in_place here to avoid blocking the current async executor
         let operation_result = tokio::task::block_in_place(|| {
             // Allow only one update at a time, ensure no data races between segments.

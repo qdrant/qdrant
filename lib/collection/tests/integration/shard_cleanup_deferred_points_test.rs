@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use collection::operations::point_ops::{
     BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
-    WriteOrdering,
+    PointSyncOperation, WriteOrdering,
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::operations::types::UpdateStatus;
@@ -41,8 +41,10 @@ async fn test_shard_cleanup_does_not_wait_for_deferred_points() {
     let collection = collection_fixture(dir.path(), 2, optimizer_config).await;
 
     // Write every point into both shards, so each shard holds the points of
-    // the other one. `WaitUntil::Segment`: the setup itself must not wait on
-    // the disabled optimizer.
+    // the other one. Upserts would drop those points, because the hash ring
+    // doesn't route them to the shard, but `SyncPoints` keeps them.
+    // `WaitUntil::Segment`: the setup itself must not wait on the disabled
+    // optimizer.
     for shard_id in [0, 1] {
         let batch = BatchPersisted {
             ids: (0..N_POINTS).map(u64::into).collect_vec(),
@@ -53,12 +55,16 @@ async fn test_shard_cleanup_does_not_wait_for_deferred_points() {
             ),
             payloads: None,
         };
-        let insert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
-            PointInsertOperationsInternal::from(batch),
+        let sync = CollectionUpdateOperations::PointOperation(PointOperations::SyncPoints(
+            PointSyncOperation {
+                from_id: None,
+                to_id: None,
+                points: PointInsertOperationsInternal::from(batch).into_point_vec(),
+            },
         ));
         collection
             .update_from_peer(
-                OperationWithClockTag::from(insert),
+                OperationWithClockTag::from(sync),
                 shard_id,
                 WaitUntil::Segment,
                 None,
@@ -66,7 +72,7 @@ async fn test_shard_cleanup_does_not_wait_for_deferred_points() {
             )
             .measured(AmbientContext::new())
             .await
-            .expect("insert must succeed");
+            .expect("sync must succeed");
     }
 
     let info = collection.info(&ShardSelectorInternal::All).await.unwrap();

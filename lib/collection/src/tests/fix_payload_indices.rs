@@ -42,6 +42,7 @@ async fn test_fix_payload_indices() {
         current_runtime.clone(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -100,6 +101,7 @@ async fn test_fix_payload_indices() {
         update_runtime.clone(),
         current_runtime,
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();

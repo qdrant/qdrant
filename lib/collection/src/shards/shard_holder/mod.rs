@@ -1,11 +1,13 @@
 pub mod cleanup_marker;
 pub mod recovery_guard;
 mod resharding;
+mod rings;
 mod routing;
 mod shard_management;
 mod snapshots;
 mod transfers;
 pub(crate) use resharding::{OperationsByMode, ReshardingCheck};
+pub use rings::RingCells;
 pub mod shard_mapping;
 pub mod shared_shard_holder;
 
@@ -32,6 +34,7 @@ use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::replica_set::ShardReplicaSet;
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_holder::recovery_guard::ActiveRecoveries;
+use crate::shards::stray_point_filter::ShardRingCell;
 use crate::shards::transfer::{ShardTransfer, ShardTransferKey};
 
 const SHARD_TRANSFERS_FILE: &str = "shard_transfers";
@@ -53,11 +56,8 @@ pub struct ShardHolder {
     pub(crate) resharding_state: SaveOnDisk<Option<ReshardState>>,
     /// Marker files of local shards that must be cleaned
     pub(crate) cleanup_markers: CleanupMarkers,
-    /// Hash rings per shard key
-    ///
-    /// In case of auto sharding, this only hash a `None` hash ring. In case of custom sharding,
-    /// this only has hash rings for defined shard keys excluding `None`.
-    pub(crate) rings: HashMap<Option<ShardKey>, HashRingRouter>,
+    /// Hash rings per shard key, and the ring cell of each shard
+    pub(crate) rings: rings::Rings,
     key_mapping: SaveOnDisk<ShardKeyMapping>,
     // Duplicates the information from `key_mapping` for faster access, does not use locking
     shard_id_to_key_mapping: AHashMap<ShardId, ShardKey>,
@@ -106,7 +106,7 @@ impl ShardHolder {
             shard_transfer_changes,
             resharding_state,
             cleanup_markers: CleanupMarkers::default(),
-            rings,
+            rings: rings::Rings::new(rings),
             key_mapping,
             shard_id_to_key_mapping,
             sharding_method,
@@ -123,6 +123,23 @@ impl ShardHolder {
 
     pub fn get_shard_id_to_key_mapping(&self) -> &AHashMap<ShardId, ShardKey> {
         &self.shard_id_to_key_mapping
+    }
+
+    /// Ring cell of a shard, local shards filter stray points with it
+    pub fn ring_cell(&self, shard_id: ShardId) -> ShardRingCell {
+        self.rings.cell(shard_id, &self.shard_id_to_key_mapping)
+    }
+
+    /// Ring cells of all shards, shared with the collection
+    pub fn ring_cells(&self) -> Arc<RingCells> {
+        self.rings.cells()
+    }
+
+    /// Set the hash ring of a shard key
+    pub fn set_ring(&mut self, shard_key: Option<ShardKey>, ring: HashRingRouter) {
+        self.rings.update(&self.shard_id_to_key_mapping, |rings| {
+            rings.insert(shard_key, ring)
+        });
     }
 
     pub fn get_shard_key_to_ids_mapping(&self) -> ShardKeyMapping {

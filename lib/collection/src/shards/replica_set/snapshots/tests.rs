@@ -1138,6 +1138,7 @@ async fn new_shard_replica_set_with_optimizers(
         search_runtime,
         ResourceBudget::default(),
         Some(ReplicaState::Active),
+        crate::shards::stray_point_filter::ShardRingCell::default(),
     )
     .await
     .unwrap()

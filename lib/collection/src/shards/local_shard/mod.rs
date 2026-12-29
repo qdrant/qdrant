@@ -100,6 +100,7 @@ use crate::optimizers_builder::{OptimizersConfig, build_optimizers, clear_temp_s
 use crate::shards::CollectionId;
 use crate::shards::shard::ShardId;
 use crate::shards::shard_config::ShardConfig;
+use crate::shards::stray_point_filter::StrayPointFilter;
 use crate::update_handler::{OperationData, Optimizer, UpdateHandler, UpdateSignal};
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::wal_delta::RecoverableWal;
@@ -176,6 +177,10 @@ pub struct LocalShard {
     /// list in a `common::save_on_disk::SaveOnDisk`, so that the file and the memory stay in step
     /// and concurrent changes take turns.
     generations: ShardGenerations,
+
+    /// Drops inserted points that this shard's hash ring doesn't route to it, see
+    /// [`StrayPointFilter`]. Used by WAL replay here, and by the update workers.
+    stray_filter: Option<StrayPointFilter>,
 }
 
 /// Shard holds information about segments and WAL.
@@ -305,6 +310,7 @@ impl LocalShard {
         generations: ShardGenerations,
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
+        stray_filter: Option<StrayPointFilter>,
     ) -> Self {
         let segment_holder = LockedSegmentHolder::new(segment_holder);
         let config = collection_config.read().await;
@@ -350,6 +356,7 @@ impl LocalShard {
             scroll_read_lock.clone(),
             update_tracker.clone(),
             applied_seq_handler.clone(),
+            stray_filter.clone(),
         );
 
         let (update_sender, update_receiver) =
@@ -387,6 +394,7 @@ impl LocalShard {
             applied_seq_handler,
             effective_optimizers_config,
             generations,
+            stray_filter,
         }
     }
 
@@ -410,6 +418,7 @@ impl LocalShard {
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
+        stray_filter: Option<StrayPointFilter>,
     ) -> CollectionResult<LocalShard> {
         let total_started = Instant::now();
 
@@ -622,6 +631,7 @@ impl LocalShard {
             generations,
             update_runtime,
             search_runtime,
+            stray_filter,
         )
         .await;
 
@@ -664,6 +674,7 @@ impl LocalShard {
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
         effective_optimizers_config: OptimizersConfig,
+        stray_filter: Option<StrayPointFilter>,
     ) -> CollectionResult<LocalShard> {
         // initialize local shard config file
         let local_shard_config = ShardConfig::new_replica_set();
@@ -678,6 +689,7 @@ impl LocalShard {
             search_runtime,
             optimizer_resource_budget,
             effective_optimizers_config,
+            stray_filter,
         )
         .await?;
         local_shard_config.save(shard_path)?;
@@ -697,6 +709,7 @@ impl LocalShard {
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
         effective_optimizers_config: OptimizersConfig,
+        stray_filter: Option<StrayPointFilter>,
     ) -> CollectionResult<LocalShard> {
         let config = collection_config.read().await;
 
@@ -803,6 +816,7 @@ impl LocalShard {
             generations,
             update_runtime,
             search_runtime,
+            stray_filter,
         )
         .await;
 
@@ -986,6 +1000,7 @@ impl LocalShard {
                     self.update_operation_lock.clone(),
                     self.update_tracker.clone(),
                     max_segment_size_bytes,
+                    self.stray_filter.as_ref(),
                 )
             }) {
                 Err(err @ CollectionError::ServiceError { error, backtrace }) => {
@@ -1864,4 +1879,5 @@ common::impl_send_sync_checked!(LocalShard {
     applied_seq_handler,
     effective_optimizers_config,
     generations,
+    stray_filter,
 });

@@ -59,6 +59,7 @@ async fn fixture(enabled: bool, limit: Option<usize>) -> (LocalShard, TempDir) {
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .measured(AmbientContext::new())
     .await

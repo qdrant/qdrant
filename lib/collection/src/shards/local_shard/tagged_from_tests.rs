@@ -65,6 +65,7 @@ async fn test_tagged_from_survives_restart() {
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
         config.optimizer_config.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -148,6 +149,7 @@ async fn test_tagged_from_survives_restart() {
         Handle::current(),
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
+        None,
     )
     .await
     .unwrap();

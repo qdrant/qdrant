@@ -29,6 +29,7 @@ use crate::collection_manager::optimizers::{
 };
 use crate::common::stoppable_task::{StoppableTaskHandle, spawn_stoppable};
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::shards::stray_point_filter::StrayPointFilter;
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_handler::{Optimizer, OptimizerSignal};
 use crate::update_workers::UpdateWorkers;
@@ -57,6 +58,7 @@ impl UpdateWorkers {
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         optimization_finished_sender: watch::Sender<()>,
+        stray_filter: Option<StrayPointFilter>,
     ) {
         let Some(some_optimizer) = optimizers.first() else {
             debug_assert!(false, "No optimizers configured");
@@ -150,6 +152,7 @@ impl UpdateWorkers {
                 update_operation_lock.clone(),
                 update_tracker.clone(),
                 some_optimizer.threshold_config().max_segment_size_bytes(),
+                stray_filter.as_ref(),
             )
             .await
             .is_err()
@@ -533,6 +536,7 @@ impl UpdateWorkers {
         update_operation_lock: Arc<tokio::sync::RwLock<()>>,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<std::num::NonZeroUsize>,
+        stray_filter: Option<&StrayPointFilter>,
     ) -> CollectionResult<usize> {
         // Try to re-apply everything starting from the first failed operation
         let first_failed_operation_option = segments.read().failed_operation.iter().cloned().min();
@@ -554,6 +558,7 @@ impl UpdateWorkers {
                             update_operation_lock.clone(),
                             update_tracker.clone(),
                             max_segment_size_bytes,
+                            stray_filter,
                         )
                     })?;
                 }
