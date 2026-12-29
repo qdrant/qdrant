@@ -603,19 +603,28 @@ pub struct CreateNamedVector {
 impl CreateNamedVector {
     /// Validate the new vector's name, with the same rules as
     /// [`CreateCollectionOperation::validate_vector_names`].
-    ///
+    pub fn validate_vector_name(&self) -> StorageResult<()> {
+        self.validate_vector_name_format()?;
+        self.validate_sparse_vector_name()
+    }
+
+    /// Validate the name format, the same for dense and sparse vectors
+    pub fn validate_vector_name_format(&self) -> StorageResult<()> {
+        let vector_name = &self.vector_name;
+
+        common::validation::validate_vector_name(vector_name).map_err(|err| {
+            StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
+        })
+    }
+
     /// Sparse vectors can't use the empty name: it is the name of the unnamed dense vector,
     /// and both would share a storage directory in a segment.
-    pub fn validate_vector_name(&self) -> StorageResult<()> {
+    pub fn validate_sparse_vector_name(&self) -> StorageResult<()> {
         let Self {
             collection_name: _,
             vector_name,
             config,
         } = self;
-
-        common::validation::validate_vector_name(vector_name).map_err(|err| {
-            StorageError::bad_input(format!("Invalid vector name `{vector_name}`: {err}"))
-        })?;
 
         match config {
             shard::operations::vector_name_ops::VectorNameConfig::Dense(_) => {}
