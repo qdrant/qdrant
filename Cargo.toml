@@ -48,6 +48,7 @@ serde_urlencoded = "0.7"
 common = { path = "lib/common/common", features = ["testing"] }
 mockito = { workspace = true }
 tempfile = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rusty-hook = "^0.11.2"
 nix = { workspace = true, features = ["process"] }
 fs-err = { workspace = true, features = ["debug", "debug_tokio", "tokio"] } # for nicer error messages

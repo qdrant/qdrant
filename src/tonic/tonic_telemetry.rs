@@ -4,6 +4,9 @@ use std::task::{Context, Poll};
 use futures_util::future::BoxFuture;
 use tower::Service;
 use tower_layer::Layer;
+use tracing::Instrument as _;
+#[cfg(feature = "otel")]
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::common::telemetry_ops::requests_telemetry::{
     CollectionName, TonicTelemetryCollector, TonicWorkerTelemetryCollector,
@@ -46,39 +49,61 @@ where
 
     fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
         let method_name = request.uri().path().to_string();
+
+        let span = tracing::info_span!(
+            "grpc.request",
+            otel.name = %method_name,
+            otel.kind = "server",
+            rpc.system = "grpc",
+            rpc.method = %method_name,
+            rpc.grpc.status_code = tracing::field::Empty,
+        );
+        // `set_parent` fails when the span is disabled, when no OpenTelemetry layer is
+        // installed, or when the span already started. None of those can be fixed here.
+        #[cfg(feature = "otel")]
+        let _ = span.set_parent(crate::tracing::otel::parent_from_http(request.headers()));
+
         let future = self.service.call(request);
         let telemetry_data = self.telemetry_data.clone();
-        Box::pin(async move {
-            let instant = std::time::Instant::now();
-            let response = future.await?;
+        let response_span = span.clone();
+        Box::pin(
+            async move {
+                let instant = std::time::Instant::now();
+                let response = future.await?;
 
-            // For gRPC, HTTP status is usually 200, check grpc-status header instead
-            // grpc-status: 0 = OK, non-zero = error
-            let status_code = response
-                .headers()
-                .get(GRPC_STATUS_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<i32>().ok())
-                .unwrap_or_else(|| {
-                    if response.status().is_success() {
-                        DEFAULT_SUCCESS_GRPC_STATUS_CODE
-                    } else {
-                        DEFAULT_FAILURE_GRPC_STATUS_CODE
-                    }
-                });
+                // For gRPC, HTTP status is usually 200, check grpc-status header instead
+                // grpc-status: 0 = OK, non-zero = error
+                let status_code = response
+                    .headers()
+                    .get(GRPC_STATUS_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or_else(|| {
+                        if response.status().is_success() {
+                            DEFAULT_SUCCESS_GRPC_STATUS_CODE
+                        } else {
+                            DEFAULT_FAILURE_GRPC_STATUS_CODE
+                        }
+                    });
+                response_span.record("rpc.grpc.status_code", status_code);
 
-            // Collection name is attached to response extensions by
-            // telemetry wrappers (see telemetry_wrapper.rs).
-            let collection_name = response
-                .extensions()
-                .get::<CollectionName>()
-                .map(|cn| cn.0.clone());
+                // Collection name is attached to response extensions by
+                // telemetry wrappers (see telemetry_wrapper.rs).
+                let collection_name = response
+                    .extensions()
+                    .get::<CollectionName>()
+                    .map(|cn| cn.0.clone());
 
-            telemetry_data
-                .lock()
-                .add_response(method_name, instant, status_code, collection_name);
-            Ok(response)
-        })
+                telemetry_data.lock().add_response(
+                    method_name,
+                    instant,
+                    status_code,
+                    collection_name,
+                );
+                Ok(response)
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -103,5 +128,57 @@ impl<S> Layer<S> for TonicTelemetryLayer {
                 .lock()
                 .create_grpc_telemetry_collector(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "otel"))]
+mod span_tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tower::{Service as _, service_fn};
+    use tower_layer::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::TonicTelemetryLayer;
+    use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
+
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const METHOD: &str = "/qdrant.Points/Query";
+
+    #[tokio::test]
+    async fn grpc_request_span_joins_the_inbound_traceparent() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        // The tokio test runtime is current-thread, so the thread-local default applies.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let collector = Arc::new(parking_lot::Mutex::new(TonicTelemetryCollector {
+            workers: vec![],
+        }));
+        let mut service = TonicTelemetryLayer::new(collector).layer(service_fn(
+            |_request: http::Request<()>| async { Ok::<_, Infallible>(http::Response::new(())) },
+        ));
+        let request = http::Request::builder()
+            .uri(METHOD)
+            .header("traceparent", format!("00-{TRACE_ID}-00f067aa0ba902b7-01"))
+            .body(())
+            .unwrap();
+        let response = service.call(request).await.unwrap();
+        assert!(response.status().is_success());
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let span = spans
+            .iter()
+            .find(|span| span.name == METHOD)
+            .expect("the gRPC request span is exported");
+        assert_eq!(span.span_context.trace_id().to_string(), TRACE_ID);
+        assert!(span.parent_span_is_remote);
     }
 }

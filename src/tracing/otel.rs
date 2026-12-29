@@ -6,9 +6,11 @@
 use std::sync::OnceLock;
 
 use anyhow::Context as _;
-use opentelemetry::KeyValue;
+use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::{Context, KeyValue};
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::Subscriber;
 use tracing_subscriber::registry::LookupSpan;
@@ -66,9 +68,48 @@ pub fn shutdown() {
     }
 }
 
+/// Extracts the remote parent named by a W3C `traceparent` header, or an empty context.
+pub fn parent_from_http(headers: &http::HeaderMap) -> Context {
+    TraceContextPropagator::new().extract(&HttpHeaders(headers))
+}
+
+/// Extracts the remote parent named by a W3C `traceparent` header, or an empty context.
+pub fn parent_from_actix(headers: &actix_web::http::header::HeaderMap) -> Context {
+    TraceContextPropagator::new().extract(&ActixHeaders(headers))
+}
+
+struct HttpHeaders<'a>(&'a http::HeaderMap);
+
+impl Extractor for HttpHeaders<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.to_str().ok()
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|key| key.as_str()).collect()
+    }
+}
+
+struct ActixHeaders<'a>(&'a actix_web::http::header::HeaderMap);
+
+impl Extractor for ActixHeaders<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.to_str().ok()
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|key| key.as_str()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use opentelemetry::trace::TraceContextExt as _;
+
     use super::*;
+
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
     #[test]
     fn layer_is_absent_without_an_endpoint() {
@@ -88,5 +129,33 @@ mod tests {
         unsafe { std::env::set_var(ENDPOINT_ENV, "http://localhost:4317") };
         let layer = layer::<tracing_subscriber::Registry>().unwrap();
         assert!(layer.is_some());
+    }
+
+    #[test]
+    fn extracts_remote_parent_from_traceparent() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("traceparent", TRACEPARENT.parse().unwrap());
+        let cx = parent_from_http(&headers);
+        let sc = cx.span().span_context().clone();
+        assert_eq!(sc.trace_id().to_string(), TRACE_ID);
+        assert!(sc.is_remote());
+    }
+
+    #[test]
+    fn actix_headers_give_the_same_parent_as_http_headers() {
+        let mut headers = actix_web::http::header::HeaderMap::new();
+        headers.insert(
+            actix_web::http::header::HeaderName::from_static("traceparent"),
+            actix_web::http::header::HeaderValue::from_static(TRACEPARENT),
+        );
+        let cx = parent_from_actix(&headers);
+        assert_eq!(cx.span().span_context().trace_id().to_string(), TRACE_ID);
+    }
+
+    #[test]
+    fn missing_traceparent_gives_no_parent() {
+        let headers = http::HeaderMap::new();
+        let cx = parent_from_http(&headers);
+        assert!(!cx.span().span_context().is_valid());
     }
 }
