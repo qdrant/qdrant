@@ -58,6 +58,9 @@ pub struct HNSWIndex {
     vector_storage: Arc<AtomicRefCell<VectorStorageEnum>>,
     quantized_vectors: Arc<AtomicRefCell<Option<QuantizedVectors>>>,
     payload_index: Arc<AtomicRefCell<StructPayloadIndex>>,
+    /// The config of the segment, with the settings the graph was requested with.
+    hnsw_config: HnswConfig,
+    /// The parameters of the graph, saved with it.
     config: HnswGraphConfig,
     path: PathBuf,
     graph: HnswGraph<HnswLinksStorage>,
@@ -96,6 +99,7 @@ impl HNSWIndex {
             vector_storage,
             quantized_vectors,
             payload_index,
+            hnsw_config,
             config,
             path: path.to_owned(),
             graph,
@@ -137,6 +141,7 @@ impl HNSWIndex {
             vector_storage: _,
             quantized_vectors: _,
             payload_index: _,
+            hnsw_config: _,
             config: _,
             path: _,
             graph,

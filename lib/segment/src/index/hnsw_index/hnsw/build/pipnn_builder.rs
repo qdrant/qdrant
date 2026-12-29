@@ -49,7 +49,7 @@ thread_local! {
 /// The main graph algorithm of a build started on this thread, also sent to a remote indexer:
 /// HNSW if the HNSW config asks for [`IndexingAlgorithm::Hnsw`] or PiPNN is switched off,
 /// otherwise PiPNN with the settings of `effort`.
-pub(super) fn main_graph_algorithm(
+pub(in crate::index::hnsw_index::hnsw) fn main_graph_algorithm(
     algorithm: IndexingAlgorithm,
     effort: IndexingEffort,
 ) -> MainGraphAlgorithm {

@@ -59,6 +59,7 @@ use self::payload_blocks::{
     BlockLoader, FieldBlocks, field_over_budget_without_main_graph, field_payload_blocks,
     payload_block_fields,
 };
+pub(super) use self::pipnn_builder::main_graph_algorithm;
 #[cfg(feature = "testing")]
 pub use self::pipnn_builder::with_pipnn_min_points;
 #[cfg(all(feature = "gpu", feature = "testing"))]
@@ -206,6 +207,7 @@ impl HNSWIndex {
                 OldIndexCandidate::evaluate(
                     &feature_flags,
                     old_index,
+                    &hnsw_config,
                     &config,
                     hnsw_global_config,
                     &vector_storage_ref,
@@ -213,7 +215,7 @@ impl HNSWIndex {
                     id_tracker_ref.deref(),
                 )
             })
-            .max_by_key(|old_index| old_index.valid_points)
+            .max_by_key(|old_index| (old_index.healable, old_index.valid_points))
             .map(|old_index| old_index.reuse(total_vector_count));
 
         debug!(
@@ -242,10 +244,7 @@ impl HNSWIndex {
                     .as_ref()
                     .map_or(0, |(_, fields)| fields.len()),
                 remote,
-                main_graph: pipnn_builder::main_graph_algorithm(
-                    hnsw_config.indexing_algorithm(),
-                    effort,
-                ),
+                main_graph: main_graph_algorithm(hnsw_config.indexing_algorithm(), effort),
             },
         )?;
 
@@ -365,6 +364,7 @@ impl HNSWIndex {
             vector_storage,
             quantized_vectors,
             payload_index,
+            hnsw_config,
             config,
             path: path.to_owned(),
             graph: HnswGraph::Direct(Arc::new(graph)),
