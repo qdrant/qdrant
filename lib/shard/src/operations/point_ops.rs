@@ -240,16 +240,76 @@ impl PointInsertOperationsInternal {
         }
     }
 
-    pub fn retain_point_ids<F>(&mut self, filter: F)
+    pub fn retain_point_ids<F>(&mut self, mut filter: F)
     where
-        F: Fn(&PointIdType) -> bool,
+        F: FnMut(&PointIdType) -> bool,
+    {
+        self.retain_entries(|_, id| filter(id));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::PointsBatch(batch) => batch.ids.len(),
+            Self::PointsList(points) => points.len(),
+        }
+    }
+
+    pub(crate) fn point_id_at(&self, index: usize) -> PointIdType {
+        match self {
+            Self::PointsBatch(batch) => batch.ids[index],
+            Self::PointsList(points) => points[index].id,
+        }
+    }
+
+    pub(crate) fn payload_at(&self, index: usize) -> Option<&Payload> {
+        match self {
+            Self::PointsBatch(batch) => batch
+                .payloads
+                .as_ref()
+                .and_then(|payloads| payloads.get(index))
+                .and_then(Option::as_ref),
+            Self::PointsList(points) => points[index].payload.as_ref(),
+        }
+    }
+
+    pub(crate) fn has_vector_at(&self, index: usize, vector_name: &str) -> bool {
+        match self {
+            Self::PointsBatch(batch) => match &batch.vectors {
+                BatchVectorStructPersisted::Single(vectors) => {
+                    vector_name == DEFAULT_VECTOR_NAME && index < vectors.len()
+                }
+                BatchVectorStructPersisted::MultiDense(vectors) => {
+                    vector_name == DEFAULT_VECTOR_NAME && index < vectors.len()
+                }
+                BatchVectorStructPersisted::Named(vectors) => vectors
+                    .get(vector_name)
+                    .is_some_and(|vecs| index < vecs.len()),
+            },
+            Self::PointsList(points) => match &points[index].vector {
+                VectorStructPersisted::Single(_) | VectorStructPersisted::MultiDense(_) => {
+                    vector_name == DEFAULT_VECTOR_NAME
+                }
+                VectorStructPersisted::Named(vectors) => vectors.contains_key(vector_name),
+            },
+        }
+    }
+
+    pub(crate) fn retain_by_index<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.retain_entries(|index, _| predicate(index));
+    }
+
+    fn retain_entries<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(usize, &PointIdType) -> bool,
     {
         match self {
             Self::PointsBatch(batch) => {
                 let mut retain_indices = HashSet::new();
-
                 retain_with_index(&mut batch.ids, |index, id| {
-                    if filter(id) {
+                    if predicate(index, id) {
                         retain_indices.insert(index);
                         true
                     } else {
@@ -277,8 +337,9 @@ impl PointInsertOperationsInternal {
                     retain_with_index(payload, |index, _| retain_indices.contains(&index));
                 }
             }
-
-            Self::PointsList(points) => points.retain(|point| filter(&point.id)),
+            Self::PointsList(points) => {
+                retain_with_index(points, |index, point| predicate(index, &point.id));
+            }
         }
     }
 }
