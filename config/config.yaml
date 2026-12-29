@@ -486,10 +486,11 @@ service:
   # jwt_rbac: true
 
   # Reject JWT tokens that have no `access` claim.
-  # By default, a token without an `access` claim gets manage access.
+  # Enabled by default. If disabled, a token without an `access` claim gets
+  # manage access.
   #
-  # Uncomment to enable.
-  # jwt_require_access_claim: true
+  # Uncomment to disable.
+  # jwt_require_access_claim: false
 
   # Secret to sign JWT tokens with, instead of `api_key`.
   # If set, tokens signed with `api_key` or `alt_api_key` are no longer valid,

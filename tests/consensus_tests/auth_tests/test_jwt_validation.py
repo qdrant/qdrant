@@ -70,6 +70,7 @@ def value_exists_claim_check(secret):
     value = "token_42"
 
     claims = {
+        "access": "r",
         "value_exists": {
             "collection": validation_collection,
             "matches": [{"key": key, "value": value}],
