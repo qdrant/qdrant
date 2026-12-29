@@ -252,14 +252,14 @@ impl FieldIndexRead for FieldIndex {
         // This dispatch is mechanical — adding a `FieldIndex` variant
         // forces a compile error here.
         Ok(match self {
-            FieldIndex::IntIndex(index) => Some(index.value_retriever()),
-            FieldIndex::DatetimeIndex(index) => Some(index.value_retriever()),
+            FieldIndex::IntIndex(index) => Some(index.value_retriever(queried_points)?),
+            FieldIndex::DatetimeIndex(index) => Some(index.value_retriever(queried_points)?),
             FieldIndex::IntMapIndex(index) => Some(index.value_retriever(queried_points)?),
             FieldIndex::KeywordIndex(index) => Some(index.value_retriever(queried_points)?),
-            FieldIndex::FloatIndex(index) => Some(index.value_retriever()),
+            FieldIndex::FloatIndex(index) => Some(index.value_retriever(queried_points)?),
             FieldIndex::GeoIndex(index) => Some(index.value_retriever()),
             FieldIndex::BoolIndex(index) => Some(index.value_retriever()?),
-            FieldIndex::UuidIndex(index) => Some(index.value_retriever()),
+            FieldIndex::UuidIndex(index) => Some(index.value_retriever(queried_points)?),
             FieldIndex::UuidMapIndex(index) => Some(index.value_retriever(queried_points)?),
             // FullTextIndex: caller falls back to payload — text values
             // are easier to read directly than reconstruct from the
