@@ -11,8 +11,8 @@ use segment::common::operation_error::{OperationError, OperationResult};
 use segment::types::{HnswGlobalConfig, PayloadFieldSchema, PayloadKeyType};
 use shard::files::SEGMENTS_PATH;
 use shard::optimizers::config::{
-    DEFAULT_DELETED_THRESHOLD, DEFAULT_VACUUM_MIN_VECTOR_NUMBER, LiveVectorNamesProvider,
-    TEMP_SEGMENTS_PATH,
+    DEFAULT_DELETED_THRESHOLD, DEFAULT_VACUUM_MIN_VECTOR_NUMBER, LargeSegmentConfig,
+    LiveVectorNamesProvider, TEMP_SEGMENTS_PATH,
 };
 use shard::optimizers::config_mismatch_optimizer::ConfigMismatchOptimizer;
 use shard::optimizers::indexing_optimizer::IndexingOptimizer;
@@ -50,10 +50,11 @@ impl EdgeShard {
         &self,
         budget: ResourceBudget,
         payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
+        large_segment: Option<LargeSegmentConfig>,
         stopped: &AtomicBool,
     ) -> OperationResult<bool> {
         let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
-        let optimizers = self.build_blocking_optimizers(payload_schema.clone());
+        let optimizers = self.build_blocking_optimizers(payload_schema.clone(), large_segment);
         let mut optimized_any = false;
 
         let run = |optimizer: &Arc<Optimizer>, segment_ids| -> OperationResult<usize> {
@@ -120,6 +121,7 @@ impl EdgeShard {
     fn build_blocking_optimizers(
         &self,
         payload_schema: Option<HashMap<PayloadKeyType, PayloadFieldSchema>>,
+        large_segment: Option<LargeSegmentConfig>,
     ) -> Vec<Arc<Optimizer>> {
         let segments_path = self.path.join(SEGMENTS_PATH);
         let temp_segments_path = self.path.join(TEMP_SEGMENTS_PATH);
@@ -140,6 +142,7 @@ impl EdgeShard {
             .segment_optimizer_config()
             .with_live_vector_names(live_vector_names);
         segment_optimizer_config.payload_schema = payload_schema;
+        segment_optimizer_config.large_segment = large_segment;
         let global_hnsw_config = cfg.hnsw_config();
         let optimizers_config = cfg.optimizers();
         let hnsw_global_config = HnswGlobalConfig::default();
@@ -207,7 +210,7 @@ impl Scoped<'_, EdgeShard> {
     /// [`EdgeShard::optimize_with_budget`] in this scope, see [`optimize`](Self::optimize).
     pub fn optimize_with_budget(&self, budget: ResourceBudget) -> OperationResult<bool> {
         self.shard
-            .optimize_with(budget, None, self.scope.is_stopped())
+            .optimize_with(budget, None, None, self.scope.is_stopped())
     }
 }
 
@@ -1005,7 +1008,7 @@ mod tests {
             .unwrap();
 
         let shard = EdgeShard::new(dir.path(), two_vector_config()).unwrap();
-        let optimizers = shard.build_blocking_optimizers(None);
+        let optimizers = shard.build_blocking_optimizers(None, None);
 
         for optimizer in &optimizers {
             let names = optimizer

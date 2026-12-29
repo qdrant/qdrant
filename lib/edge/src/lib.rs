@@ -26,6 +26,8 @@ pub use builders::{
     ScrollRequestBuilder, SearchMatrixRequestBuilder, SearchRequestBuilder, TextIndexParamsBuilder,
     TextQueryBuilder, UuidIndexParamsBuilder,
 };
+#[cfg(feature = "serverless")]
+pub use config::large_segment::EdgeLargeSegment;
 pub use config::optimizers::EdgeOptimizersConfig;
 pub use config::shard::EdgeConfig;
 pub use config::vectors::{EdgeSparseVectorParams, EdgeVectorParams};

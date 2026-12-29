@@ -7,9 +7,9 @@ use parking_lot::Mutex;
 use segment::common::operation_time_statistics::OperationDurationsAggregator;
 use segment::entry::ReadSegmentEntry;
 use segment::index::sparse_index::sparse_index_config::SparseIndexType;
-use segment::types::{HnswConfig, HnswGlobalConfig, Indexes, Memory, VectorName};
+use segment::types::{HnswConfig, HnswGlobalConfig, Indexes, Memory, VectorDataConfig, VectorName};
 
-use super::config::SegmentOptimizerConfig;
+use super::config::{DenseVectorOptimizerConfig, SegmentOptimizerConfig};
 use super::segment_optimizer::{OptimizationPlanner, SegmentOptimizer};
 use crate::operations::optimization::OptimizerThresholds;
 
@@ -48,14 +48,6 @@ impl ConfigMismatchOptimizer {
         }
     }
 
-    /// Memory placement the current configuration requests for original vectors, if configured
-    fn requested_vectors_memory(&self, vector_name: &VectorName) -> Option<Memory> {
-        self.segment_optimizer_config
-            .dense_vectors
-            .get(vector_name)
-            .and_then(|cfg| cfg.memory_placement())
-    }
-
     /// Memory placement the current configuration requests for the sparse vector index,
     /// if configured
     fn requested_sparse_index_memory(&self, vector_name: &VectorName) -> Option<Memory> {
@@ -63,6 +55,79 @@ impl ConfigMismatchOptimizer {
             .sparse_vectors
             .get(vector_name)
             .and_then(|cfg| cfg.memory_placement())
+    }
+
+    /// A segment built with the large variant stays, whatever its size is now.
+    pub(crate) fn vector_has_mismatch(
+        &self,
+        vector_name: &VectorName,
+        vector_data: &VectorDataConfig,
+    ) -> bool {
+        let regular = self.segment_optimizer_config.dense_vectors.get(vector_name);
+        if !self.mismatch_against(vector_data, regular) {
+            return false;
+        }
+        let large = self
+            .segment_optimizer_config
+            .large_segment
+            .as_ref()
+            .and_then(|large| large.dense_vectors.get(vector_name));
+        !(vector_data.index.is_indexed()
+            && large.is_some_and(|large| !self.mismatch_against(vector_data, Some(large))))
+    }
+
+    fn mismatch_against(
+        &self,
+        vector_data: &VectorDataConfig,
+        target: Option<&DenseVectorOptimizerConfig>,
+    ) -> bool {
+        // Check HNSW mismatch
+        match &vector_data.index {
+            Indexes::Plain {} => {}
+            Indexes::Hnsw(effective_hnsw) => {
+                // Select segment if we have an HNSW mismatch that requires rebuild
+                let target_hnsw = target
+                    .map(|cfg| cfg.hnsw_config)
+                    .unwrap_or(self.global_hnsw_config);
+                if effective_hnsw.mismatch_requires_rebuild(&target_hnsw) {
+                    return true;
+                }
+            }
+        }
+
+        if let Some(required_memory) = target.and_then(|cfg| cfg.memory_placement())
+            && let Some(memory) = vector_data.storage_type.memory()
+            && required_memory.is_cold() != memory.is_cold()
+        {
+            return true;
+        }
+
+        // Check quantization mismatch
+        let target_quantization = target.and_then(|cfg| cfg.quantization_config.as_ref());
+
+        vector_data
+            .quantization_config
+            .as_ref()
+            .zip(target_quantization)
+            // Rebuild if current parameters differ from target parameters
+            .map(|(current, target)| current.mismatch_requires_rebuild(target))
+            // Or rebuild if we now change the enabled state on an indexed segment
+            .unwrap_or_else(|| {
+                let vector_data_quantization_appendable = vector_data
+                    .quantization_config
+                    .as_ref()
+                    .map(|q| q.supports_appendable())
+                    .unwrap_or(false);
+                let target_quantization_appendable = target_quantization
+                    .map(|q| q.supports_appendable())
+                    .unwrap_or(false);
+                // If segment is unindexed, only appendable quantization is applied.
+                // So that we check if any config is appendable to avoid infinity loop here.
+                let unindexed_changed = common::flags::feature_flags().appendable_quantization
+                    && (vector_data_quantization_appendable || target_quantization_appendable);
+                (vector_data.quantization_config.is_some() != target_quantization.is_some())
+                    && (vector_data.index.is_indexed() || unindexed_changed)
+            })
     }
 
     fn has_config_mismatch(&self, segment: &dyn ReadSegmentEntry) -> bool {
@@ -84,69 +149,10 @@ impl ConfigMismatchOptimizer {
         }
 
         // Determine whether dense data in segment has mismatch
-        let dense_has_mismatch =
-            segment_config
-                .vector_data
-                .iter()
-                .any(|(vector_name, vector_data)| {
-                    // Check HNSW mismatch
-                    match &vector_data.index {
-                        Indexes::Plain {} => {}
-                        Indexes::Hnsw(effective_hnsw) => {
-                            // Select segment if we have an HNSW mismatch that requires rebuild
-                            let target_hnsw = self
-                                .segment_optimizer_config
-                                .dense_vectors
-                                .get(vector_name)
-                                .map(|cfg| cfg.hnsw_config)
-                                .unwrap_or(self.global_hnsw_config);
-                            if effective_hnsw.mismatch_requires_rebuild(&target_hnsw) {
-                                return true;
-                            }
-                        }
-                    }
-
-                    if let Some(required_memory) = self.requested_vectors_memory(vector_name)
-                        && let Some(memory) = vector_data.storage_type.memory()
-                        && required_memory.is_cold() != memory.is_cold()
-                    {
-                        return true;
-                    }
-
-                    // Check quantization mismatch
-                    let target_quantization = self
-                        .segment_optimizer_config
-                        .dense_vectors
-                        .get(vector_name)
-                        .and_then(|cfg| cfg.quantization_config.as_ref());
-
-                    vector_data
-                        .quantization_config
-                        .as_ref()
-                        .zip(target_quantization)
-                        // Rebuild if current parameters differ from target parameters
-                        .map(|(current, target)| current.mismatch_requires_rebuild(target))
-                        // Or rebuild if we now change the enabled state on an indexed segment
-                        .unwrap_or_else(|| {
-                            let vector_data_quantization_appendable = vector_data
-                                .quantization_config
-                                .as_ref()
-                                .map(|q| q.supports_appendable())
-                                .unwrap_or(false);
-                            let target_quantization_appendable = target_quantization
-                                .map(|q| q.supports_appendable())
-                                .unwrap_or(false);
-                            // If segment is unindexed, only appendable quantization is applied.
-                            // So that we check if any config is appendable to avoid infinity loop here.
-                            let unindexed_changed = common::flags::feature_flags()
-                                .appendable_quantization
-                                && (vector_data_quantization_appendable
-                                    || target_quantization_appendable);
-                            (vector_data.quantization_config.is_some()
-                                != target_quantization.is_some())
-                                && (vector_data.index.is_indexed() || unindexed_changed)
-                        })
-                });
+        let dense_has_mismatch = segment_config
+            .vector_data
+            .iter()
+            .any(|(vector_name, vector_data)| self.vector_has_mismatch(vector_name, vector_data));
 
         // Determine whether sparse data in segment has mismatch
         let sparse_has_mismatch =
