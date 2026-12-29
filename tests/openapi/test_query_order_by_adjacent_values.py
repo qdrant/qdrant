@@ -4,15 +4,16 @@ from .helpers.collection_setup import drop_collection
 from .helpers.helpers import request_with_validation
 
 
-@pytest.fixture(scope="module")
-def ordered_collection(collection_name):
+# With many shards, the payload is retrieved after the shard results are merged.
+@pytest.fixture(scope="module", params=[1, 11])
+def ordered_collection(request, collection_name):
     drop_collection(collection_name)
     path_params = {"collection_name": collection_name}
     response = request_with_validation(
         api="/collections/{collection_name}",
         method="PUT",
         path_params=path_params,
-        body={"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 1},
+        body={"vectors": {"size": 2, "distance": "Dot"}, "shard_number": request.param},
     )
     assert response.ok, response.text
     try:
@@ -43,11 +44,12 @@ def ordered_collection(collection_name):
         drop_collection(collection_name)
 
 
+@pytest.mark.parametrize("with_payload", [False, True])
 @pytest.mark.parametrize(
     ("direction", "expected"),
     [("asc", [(1, 1), (1, 2), (2, 3)]), ("desc", [(2, 3), (1, 2), (1, 1)])],
 )
-def test_query_order_by_keeps_adjacent_values(ordered_collection, direction, expected):
+def test_query_order_by_keeps_adjacent_values(ordered_collection, direction, expected, with_payload):
     response = request_with_validation(
         api="/collections/{collection_name}/points/query",
         method="POST",
@@ -55,7 +57,7 @@ def test_query_order_by_keeps_adjacent_values(ordered_collection, direction, exp
         body={
             "query": {"order_by": {"key": "rank", "direction": direction}},
             "limit": 3,
-            "with_payload": False,
+            "with_payload": with_payload,
         },
     )
     assert response.ok, response.text

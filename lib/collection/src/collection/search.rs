@@ -246,17 +246,25 @@ impl Collection {
             .into_iter()
             .map(|rec| (rec.id, rec))
             .collect();
+
+        // An order-by query returns one row per value of a point, so records can only be
+        // taken without cloning if no point repeats
+        let may_repeat = records_map.len() < search_result.len();
+
         let enriched_result = search_result
             .into_iter()
             .filter_map(|mut scored_point| {
                 // Points might get deleted between search and retrieve.
                 // But it's not a problem, because we don't want to return deleted points.
                 // So we just filter out them.
-                records_map.remove(&scored_point.id).map(|record| {
-                    scored_point.payload = record.payload;
-                    scored_point.vector = record.vector;
-                    scored_point
-                })
+                let record = if may_repeat {
+                    records_map.get(&scored_point.id).cloned()
+                } else {
+                    records_map.remove(&scored_point.id)
+                }?;
+                scored_point.payload = record.payload;
+                scored_point.vector = record.vector;
+                Some(scored_point)
             })
             .collect();
         Ok(enriched_result)
