@@ -20,6 +20,8 @@ pub(super) mod updaters;
 #[cfg(test)]
 mod optimizer_config_update_tests;
 #[cfg(test)]
+mod rate_limiter_tests;
+#[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
 mod tagged_from_tests;
@@ -41,6 +43,7 @@ use arc_swap::ArcSwap;
 use common::ambient::{self, Handoff, hw};
 use common::budget::ResourceBudget;
 use common::defaults::log_load_timing;
+use common::rate_limiting::RateLimitError;
 use common::reason::reason;
 use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
@@ -1553,10 +1556,11 @@ impl LocalShard {
         if !hw::is_measured() {
             return Ok(());
         }
-        if let Some(limit) = self.rate_limit(|config| config.read_rate_limit).await {
+        let get_limit = |config: &StrictModeConfig| config.read_rate_limit;
+        if self.rate_limit(get_limit).await.is_some() {
             let cost = cost_fn();
-            self.read_rate_limiter
-                .try_consume(limit, cost)
+            self.try_consume_rate_limit(&self.read_rate_limiter, get_limit, cost)
+                .await
                 .map_err(|err| {
                     log::debug!("Read rate limit error on {context} with {err:?}");
                     CollectionError::rate_limit_error(err, cost, RateLimiterKind::Read)
@@ -1578,10 +1582,11 @@ impl LocalShard {
         if !hw::is_measured() {
             return Ok(());
         }
-        if let Some(limit) = self.rate_limit(|config| config.write_rate_limit).await {
+        let get_limit = |config: &StrictModeConfig| config.write_rate_limit;
+        if self.rate_limit(get_limit).await.is_some() {
             let cost = cost_fn().await;
-            self.write_rate_limiter
-                .try_consume(limit, cost)
+            self.try_consume_rate_limit(&self.write_rate_limiter, get_limit, cost)
+                .await
                 .map_err(|err| {
                     CollectionError::rate_limit_error(err, cost, RateLimiterKind::Write)
                 })?;
@@ -1594,13 +1599,24 @@ impl LocalShard {
         &self,
         get_limit: impl FnOnce(&StrictModeConfig) -> Option<usize>,
     ) -> Option<usize> {
-        self.collection_config
-            .read()
-            .await
-            .strict_mode_config
-            .as_ref()
-            .filter(|config| config.enabled == Some(true))
-            .and_then(get_limit)
+        enabled_rate_limit(&*self.collection_config.read().await, get_limit)
+    }
+
+    /// Consume `cost` tokens against the limit in the current strict mode config
+    ///
+    /// The limit is read again, because it can change while the cost is computed. The config stays
+    /// locked until the tokens are consumed, so an outdated limit can't replace the rate limiter.
+    async fn try_consume_rate_limit(
+        &self,
+        rate_limiter: &StrictModeRateLimiter,
+        get_limit: impl FnOnce(&StrictModeConfig) -> Option<usize>,
+        cost: usize,
+    ) -> Result<(), RateLimitError> {
+        let config = self.collection_config.read().await;
+        match enabled_rate_limit(&config, get_limit) {
+            Some(limit) => rate_limiter.try_consume(limit, cost),
+            None => Ok(()),
+        }
     }
 
     // Returns configured default search timeout if timeout is None
@@ -1631,6 +1647,18 @@ impl LocalShard {
 
         Ok(rx)
     }
+}
+
+/// Get a rate limit from the strict mode config, `None` if strict mode is disabled
+fn enabled_rate_limit(
+    config: &CollectionConfigInternal,
+    get_limit: impl FnOnce(&StrictModeConfig) -> Option<usize>,
+) -> Option<usize> {
+    config
+        .strict_mode_config
+        .as_ref()
+        .filter(|config| config.enabled == Some(true))
+        .and_then(get_limit)
 }
 
 /// Return value of [`LocalShard::optimizations`].
