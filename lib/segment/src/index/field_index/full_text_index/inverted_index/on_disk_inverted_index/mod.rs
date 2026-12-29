@@ -201,7 +201,8 @@ impl OnDiskInvertedIndex<MmapFile> {
 
         // Save point_to_tokens_count, separated into a "no tokens" mask and a
         // slice for actual values.
-        save_deleted_mask(
+        save_deleted_mask::<MmapFile>(
+            &MmapFs,
             path,
             DELETED_POINTS_FILE,
             point_to_tokens_count.len(),

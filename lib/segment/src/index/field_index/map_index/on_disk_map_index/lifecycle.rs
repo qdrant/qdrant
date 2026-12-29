@@ -8,7 +8,8 @@ use common::mmap::AdviceSetting;
 use common::persisted_hashmap::{Key, UniversalHashMap, serialize_hashmap};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, OkNotFound, OpenOptions, Populate, UniversalRead, UniversalReadFs, read_json_via,
+    CachedReadFs, MmapFile, MmapFs, OkNotFound, OpenOptions, Populate, UniversalRead,
+    UniversalReadFs, read_json_via,
 };
 use fs_err as fs;
 
@@ -327,7 +328,8 @@ where
             }),
         )?;
 
-        save_deleted_mask(
+        save_deleted_mask::<MmapFile>(
+            &MmapFs,
             path,
             DELETED_PATH,
             point_to_values.len(),

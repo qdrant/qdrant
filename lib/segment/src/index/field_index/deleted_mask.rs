@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 
 use common::bitvec::BitVec;
 use common::flags::feature_flags;
-use common::mmap::{AdviceSetting, create_and_ensure_length};
+use common::mmap::AdviceSetting;
 use common::stored_bitmask::{BitmaskContent, StoredBitmask, save_bitmask};
-use common::stored_bitslice::{MmapBitSlice, StoredBitSlice};
+use common::stored_bitslice::StoredBitSlice;
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, MmapFs, OkNotFound, OpenOptions, Populate, UniversalRead, UniversalReadFs,
+    CachedReadFs, IsNotFound, OkNotFound, OpenOptions, Populate, UniversalRead, UniversalReadFs,
+    UniversalWrite, UniversalWriteFs,
 };
 use roaring::RoaringBitmap;
 
@@ -48,13 +49,18 @@ pub(super) fn deleted_mask_file(dir: &Path, compact: bool, legacy_file: &str) ->
 /// `empty_points` are the ascending offsets of points with no values;
 /// `num_points` is the index's total point count. The file is always
 /// created, even when `empty_points` is empty.
-pub(super) fn save_deleted_mask(
+pub(super) fn save_deleted_mask<S>(
+    fs: &S::Fs,
     dir: &Path,
     legacy_file: &str,
     num_points: usize,
     empty_points: impl IntoIterator<Item = PointOffsetType>,
-) -> OperationResult<()> {
-    save_deleted_mask_format(
+) -> OperationResult<()>
+where
+    S: UniversalWrite,
+{
+    save_deleted_mask_format::<S>(
+        fs,
         dir,
         legacy_file,
         num_points,
@@ -65,38 +71,45 @@ pub(super) fn save_deleted_mask(
 
 /// Remove a mask file left behind by a build with the opposite format choice,
 /// so readers can't pick up stale bits from it. Missing file is fine.
-fn remove_stale_mask(path: &Path) -> OperationResult<()> {
-    match fs_err::remove_file(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+fn remove_stale_mask<S>(fs: &S::Fs, path: &Path) -> OperationResult<()>
+where
+    S: UniversalWrite,
+{
+    match fs.remove(path) {
+        Err(err) if err.is_not_found() => Ok(()),
         result => Ok(result?),
     }
 }
 
-fn save_deleted_mask_format(
+fn save_deleted_mask_format<S>(
+    fs: &S::Fs,
     dir: &Path,
     legacy_file: &str,
     num_points: usize,
     empty_points: impl IntoIterator<Item = PointOffsetType>,
     compact: bool,
-) -> OperationResult<()> {
+) -> OperationResult<()>
+where
+    S: UniversalWrite,
+{
     if compact {
         let ones = RoaringBitmap::from_sorted_iter(empty_points).map_err(|err| {
             OperationError::service_error(format!("deleted mask offsets are not ascending: {err}"))
         })?;
-        save_bitmask(&MmapFs, &deleted_mask_path(dir), num_points as u64, ones)?;
-        return remove_stale_mask(&dir.join(legacy_file));
+        save_bitmask(fs, &deleted_mask_path(dir), num_points as u64, ones)?;
+        return remove_stale_mask::<S>(fs, &dir.join(legacy_file));
     }
 
     // Legacy layout: raw bitslice, zero-padded up to whole u64 words.
     let legacy_path = dir.join(legacy_file);
-    let _ = create_and_ensure_length(
+    fs.create(
         &legacy_path,
         num_points
             .div_ceil(u8::BITS as usize)
             .next_multiple_of(size_of::<u64>()),
     )?;
-    let mut deleted = MmapBitSlice::open(
-        &MmapFs,
+    let mut deleted = StoredBitSlice::<S>::open(
+        fs,
         &legacy_path,
         OpenOptions {
             writeable: true,
@@ -104,11 +117,11 @@ fn save_deleted_mask_format(
             populate: Populate::Auto,
             advice: AdviceSetting::Global,
         },
-        (),
+        Default::default(),
     )?;
     deleted.set_ascending_bits_batch(empty_points.into_iter().map(|idx| (u64::from(idx), true)))?;
     deleted.flusher()()?;
-    remove_stale_mask(&deleted_mask_path(dir))
+    remove_stale_mask::<S>(fs, &deleted_mask_path(dir))
 }
 
 /// OR the persisted mask into `deleted`, which the caller has already resized
@@ -205,7 +218,15 @@ mod tests {
     fn compact_roundtrip_sparse() {
         let dir = TempDir::new().unwrap();
         let empty_points = [3u32, 17, 64, 9_999];
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 10_000, empty_points, true).unwrap();
+        save_deleted_mask_format::<MmapFile>(
+            &MmapFs,
+            dir.path(),
+            LEGACY_FILE,
+            10_000,
+            empty_points,
+            true,
+        )
+        .unwrap();
 
         let (deleted, compact) = read_mask(dir.path(), 10_000);
         assert!(compact);
@@ -221,7 +242,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let num_points = 100_000usize;
         let with_values = [0u32, 1, 50_000, 99_999];
-        save_deleted_mask_format(
+        save_deleted_mask_format::<MmapFile>(
+            &MmapFs,
             dir.path(),
             LEGACY_FILE,
             num_points,
@@ -245,7 +267,15 @@ mod tests {
     fn flag_off_writes_legacy_format() {
         let dir = TempDir::new().unwrap();
         let empty_points = [3u32, 17, 64, 9_999];
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 10_000, empty_points, false).unwrap();
+        save_deleted_mask_format::<MmapFile>(
+            &MmapFs,
+            dir.path(),
+            LEGACY_FILE,
+            10_000,
+            empty_points,
+            false,
+        )
+        .unwrap();
 
         assert!(dir.path().join(LEGACY_FILE).exists());
         assert!(!deleted_mask_path(dir.path()).exists());
@@ -263,8 +293,10 @@ mod tests {
 
         // Compact first, then a legacy rebuild with different bits: the stale
         // compact file must not shadow the fresh legacy mask.
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 100, [1u32], true).unwrap();
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 100, [2u32], false).unwrap();
+        save_deleted_mask_format::<MmapFile>(&MmapFs, dir.path(), LEGACY_FILE, 100, [1u32], true)
+            .unwrap();
+        save_deleted_mask_format::<MmapFile>(&MmapFs, dir.path(), LEGACY_FILE, 100, [2u32], false)
+            .unwrap();
         assert!(!deleted_mask_path(dir.path()).exists());
         let (deleted, compact) = read_mask(dir.path(), 100);
         assert!(!compact);
@@ -272,7 +304,8 @@ mod tests {
         assert!(deleted[2]);
 
         // And back: a compact rebuild removes the legacy file.
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 100, [3u32], true).unwrap();
+        save_deleted_mask_format::<MmapFile>(&MmapFs, dir.path(), LEGACY_FILE, 100, [3u32], true)
+            .unwrap();
         assert!(!dir.path().join(LEGACY_FILE).exists());
         let (deleted, compact) = read_mask(dir.path(), 100);
         assert!(compact);
@@ -283,7 +316,8 @@ mod tests {
     #[test]
     fn merge_preserves_existing_deletions() {
         let dir = TempDir::new().unwrap();
-        save_deleted_mask_format(dir.path(), LEGACY_FILE, 100, [7u32], true).unwrap();
+        save_deleted_mask_format::<MmapFile>(&MmapFs, dir.path(), LEGACY_FILE, 100, [7u32], true)
+            .unwrap();
 
         let mut deleted = BitVec::repeat(false, 100);
         deleted.set(42, true); // pre-existing id-tracker deletion

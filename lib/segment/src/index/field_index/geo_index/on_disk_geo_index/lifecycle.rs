@@ -12,8 +12,8 @@ use common::iterator_ext::ordering_iterator::OrderingIterator;
 use common::mmap::{AdviceSetting, MmapSlice, create_and_ensure_length};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, OkNotFound, OpenOptions, Populate, ReadRange, SortedBlockIndex, TypedStorage,
-    UioResult, UniversalRead, UniversalReadFs, UserData, read_json_via,
+    CachedReadFs, MmapFile, MmapFs, OkNotFound, OpenOptions, Populate, ReadRange, SortedBlockIndex,
+    TypedStorage, UioResult, UniversalRead, UniversalReadFs, UserData, read_json_via,
 };
 use fs_err as fs;
 use memmap2::MmapMut;
@@ -121,7 +121,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             SortedBlockIndex::write(&path.join(COUNTS_PER_HASH_BLOCK_INDEX), &counts_per_hash)?;
         }
 
-        save_deleted_mask(
+        save_deleted_mask::<MmapFile>(
+            &MmapFs,
             path,
             DELETED_PATH,
             dynamic_index.point_to_values.len(),

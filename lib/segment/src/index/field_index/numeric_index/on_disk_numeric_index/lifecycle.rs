@@ -6,8 +6,8 @@ use common::fs::{atomic_save_json, clear_disk_cache};
 use common::mmap::{AdviceSetting, MmapSlice};
 use common::types::PointOffsetType;
 use common::universal_io::{
-    CachedReadFs, OkNotFound, OpenOptions, Populate, SortedBlockIndex, TypedStorage, UniversalRead,
-    UniversalReadFs, read_json_via,
+    CachedReadFs, MmapFile, MmapFs, OkNotFound, OpenOptions, Populate, SortedBlockIndex,
+    TypedStorage, UniversalRead, UniversalReadFs, read_json_via,
 };
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,8 @@ where
             SortedBlockIndex::write(&path.join(PAIRS_BLOCK_INDEX_PATH), &pairs)?;
         }
 
-        save_deleted_mask(
+        save_deleted_mask::<MmapFile>(
+            &MmapFs,
             path,
             DELETED_PATH,
             in_memory_index.point_to_values.len(),
