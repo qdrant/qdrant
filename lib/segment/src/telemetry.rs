@@ -39,41 +39,42 @@ impl PayloadIndexTelemetry {
     }
 }
 
+// Kinds of searches that never ran are absent. `default` keeps them out of the schema's `required`
+// list.
 #[derive(Serialize, Clone, Debug, JsonSchema, Anonymize, Default)]
 pub struct VectorIndexSearchesTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[anonymize(value = None)]
     pub index_name: Option<VectorNameBuf>,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub unfiltered_plain: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub unfiltered_hnsw: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub unfiltered_sparse: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_plain: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_small_cardinality: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_large_cardinality: OperationDurationStatistics,
 
     /// Filtered graph searches ACORN ran. `filtered_large_cardinality` does not count them.
-    // `default` keeps it out of the schema's `required` list; absent when ACORN never ran.
     #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_acorn: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_exact: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub filtered_sparse: OperationDurationStatistics,
 
-    #[serde(skip_serializing_if = "OperationDurationStatistics::is_empty")]
+    #[serde(default, skip_serializing_if = "OperationDurationStatistics::is_empty")]
     pub unfiltered_exact: OperationDurationStatistics,
 }

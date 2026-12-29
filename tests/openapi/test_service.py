@@ -149,9 +149,9 @@ def test_telemetry_detail(level: int):
     if level == 1:
         assert set(collection.keys()) == {'vectors', 'optimizers_status', 'params'}
     elif level == 2:
-        assert set(collection.keys()) == {'id', 'init_time_ms', 'config'}
+        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'workload'}
     elif level >= 3:
-        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'shards', 'transfers', 'resharding'}
+        assert set(collection.keys()) == {'id', 'init_time_ms', 'config', 'shards', 'transfers', 'resharding', 'workload'}
 
         shard = collection['shards'][0]
         assert set(shard.keys()) == {'id', 'key', 'local', 'remote', 'replicate_states', 'partial_snapshot'}
@@ -173,6 +173,10 @@ def test_telemetry_detail(level: int):
 
             segment = local_shard['segments'][0]
             assert set(segment.keys()) == {'info', 'config', 'vector_index_searches', 'payload_field_indices'}
+
+            segments = [s for shard in collection['shards'] for s in shard['local']['segments']]
+            assert collection['workload']['num_segments'] == len(segments)
+            assert collection['workload']['num_vectors'] == sum(s['info']['num_vectors'] for s in segments) > 0
 
 
 def test_issues():

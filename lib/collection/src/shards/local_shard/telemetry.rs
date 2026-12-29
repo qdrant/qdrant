@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::types::{DetailsLevel, TelemetryDetail};
 use segment::common::operation_time_statistics::OperationDurationStatistics;
@@ -20,7 +20,7 @@ impl LocalShard {
         detail: TelemetryDetail,
         timeout: Duration,
     ) -> CollectionResult<LocalShardTelemetry> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let segments = self.segments.clone();
         let segments_data = if detail.level < DetailsLevel::Level4 {
             Ok((vec![], HashMap::default()))
@@ -54,9 +54,16 @@ impl LocalShard {
                     segments_telemetry.push(segment_guard.get_telemetry_data(detail)?)
                 }
 
+                if is_stopped.load(Ordering::Relaxed) {
+                    return Ok((vec![], HashMap::default()));
+                }
+
                 let collection_config = locked_collection_config.blocking_read();
-                let indexed_only_excluded_vectors =
-                    indexed_only::get_index_only_excluded_vectors(&segments, &collection_config);
+                let indexed_only_excluded_vectors = indexed_only::get_index_only_excluded_vectors(
+                    &segments,
+                    &collection_config,
+                    timeout.saturating_sub(start.elapsed()),
+                )?;
 
                 Ok((segments_telemetry, indexed_only_excluded_vectors))
             });
@@ -148,7 +155,7 @@ impl LocalShard {
         Ok(size_stats)
     }
 
-    /// Size stats of the shard, and its highest segment version, read under the same locks.
+    /// Size stats of the shard, and its highest segment version, read under the same segment locks.
     async fn size_stats_and_version(
         &self,
         timeout: Duration,
@@ -156,10 +163,17 @@ impl LocalShard {
         let segments = self.segments.clone();
 
         let stats = tokio::task::spawn_blocking(move || {
-            // blocking sync lock
-            let Some(segments) = segments.try_read_for(timeout) else {
-                return Err(CollectionError::timeout(timeout, "get size stats"));
-            };
+            let start = Instant::now();
+            let timeout_error = || CollectionError::timeout(timeout, "get size stats");
+
+            // Don't hold the segment holder while waiting for its segments: a pending writer on the
+            // holder would block all new searches.
+            let segments: Vec<_> = segments
+                .try_read_for(timeout)
+                .ok_or_else(timeout_error)?
+                .iter()
+                .map(|(_id, segment)| segment.clone())
+                .collect();
 
             let SizeStats {
                 mut num_points,
@@ -170,9 +184,12 @@ impl LocalShard {
             } = SizeStats::default();
             let mut version = 0;
 
-            for (_, segment) in segments.iter() {
-                let segment = segment.get();
-                let segment = segment.read();
+            for segment in &segments {
+                // blocking sync lock
+                let segment = segment
+                    .get()
+                    .try_read_for(timeout.saturating_sub(start.elapsed()))
+                    .ok_or_else(timeout_error)?;
                 version = version.max(segment.version());
                 // `size_info`, not `info`: only size fields are read here, and it
                 // does not materialize the lazily-built payload index bitmaps.

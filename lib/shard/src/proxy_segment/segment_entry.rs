@@ -967,7 +967,13 @@ impl ReadSegmentEntry for ProxySegment {
     }
 
     fn get_telemetry_data(&self, detail: TelemetryDetail) -> OperationResult<SegmentTelemetry> {
-        self.wrapped_segment.get().read().get_telemetry_data(detail)
+        let mut telemetry = self
+            .wrapped_segment
+            .get()
+            .read()
+            .get_telemetry_data(detail)?;
+        telemetry.info = self.adjusted_info(telemetry.info);
+        Ok(telemetry)
     }
 
     fn fill_query_context(&self, query_context: &mut QueryContext) -> OperationResult<()> {

@@ -1,6 +1,6 @@
 use std::assert_matches;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
@@ -20,7 +20,9 @@ use crate::tests::fixtures::*;
 async fn test_shard_telemetry() {
     let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
 
-    let config = create_collection_config();
+    let mut config = create_collection_config();
+    // A flush would keep the segment holder locked while it waits for a segment we lock below
+    config.optimizer_config.flush_interval_sec = 3600;
 
     let collection_name = "test".to_string();
 
@@ -87,5 +89,22 @@ async fn test_shard_telemetry() {
     let write_segment_guard = segment.get().write();
     let history = shard.history(Duration::from_millis(10)).await;
     assert_matches!(history, Err(CollectionError::Timeout { .. }));
+
+    // So does the telemetry, and it doesn't keep the segment holder locked while waiting: a
+    // pending writer on the holder would block searches
+    for detail_level in [DetailsLevel::Level3, DetailsLevel::Level4] {
+        let details = TelemetryDetail::new(detail_level, false);
+        let telemetry = shard.get_telemetry_data(details, Duration::from_secs(1));
+        let segments = shard.segments().clone();
+        let write_segment_holder = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let start = Instant::now();
+            drop(segments.write());
+            start.elapsed()
+        });
+        let (telemetry, holder_wait) = tokio::join!(telemetry, write_segment_holder);
+        assert_matches!(telemetry, Err(CollectionError::Timeout { .. }));
+        assert!(holder_wait.unwrap() < Duration::from_millis(500));
+    }
     drop(write_segment_guard);
 }

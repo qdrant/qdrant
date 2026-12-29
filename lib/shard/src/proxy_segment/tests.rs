@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use ahash::{AHashMap, AHashSet};
 use common::ambient::hw::HwMetric;
 use common::ambient::{AmbientContext, Handoff};
-use common::types::DeferredBehavior;
+use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use common::{ambient, tar_ext};
 use fs_err::File;
 use rand::SeedableRng;
@@ -617,6 +617,12 @@ fn test_point_vector_count() {
     let segment_info = proxy_segment.info().unwrap();
     assert_eq!(segment_info.num_points, 4);
     assert_eq!(segment_info.num_vectors, 4);
+
+    // Telemetry has the same counts
+    let detail = TelemetryDetail::new(DetailsLevel::Level4, false);
+    let telemetry = proxy_segment.get_telemetry_data(detail).unwrap();
+    assert_eq!(telemetry.info.num_points, 4);
+    assert_eq!(telemetry.info.num_vectors, 4);
 }
 
 #[test]

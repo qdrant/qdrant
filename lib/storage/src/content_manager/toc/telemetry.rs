@@ -1,14 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::HashSet;
+use collection::collection::Collection;
 use collection::operations::types::CollectionResult;
 use collection::telemetry::{
     CollectionSnapshotTelemetry, CollectionTelemetry, CollectionsAggregatedTelemetry,
 };
+use collection::workload_telemetry::CollectionWorkloadTelemetry;
 use common::scope_tracker::{ScopeTracker, ScopeTrackerGuard};
-use common::types::TelemetryDetail;
+use common::types::{DetailsLevel, TelemetryDetail};
 use dashmap::DashMap;
 
 use crate::content_manager::toc::TableOfContent;
@@ -48,6 +50,27 @@ pub struct SnapshotTelemetryCollector {
     pub snapshots_total: Arc<AtomicUsize>,
 }
 
+/// How long collecting the workload summary may take, for all collections and for a single one.
+const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const COLLECTION_WORKLOAD_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Best effort: a busy collection goes without a summary, it must not fail the whole telemetry.
+async fn collect_workload(
+    collection: &Collection,
+    deadline: Instant,
+) -> Option<CollectionWorkloadTelemetry> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(COLLECTION_WORKLOAD_TIMEOUT);
+    if timeout.is_zero() {
+        return None;
+    }
+    let detail = TelemetryDetail::new(DetailsLevel::Level4, false);
+    let telemetry = collection.get_telemetry_data(detail, timeout);
+    let telemetry = tokio::time::timeout(timeout, telemetry).await.ok()?.ok()?;
+    CollectionWorkloadTelemetry::from_shards(&telemetry.shards?)
+}
+
 impl TableOfContent {
     pub async fn get_telemetry_data(
         &self,
@@ -59,6 +82,7 @@ impl TableOfContent {
     ) -> CollectionResult<TocTelemetryData> {
         let all_collections = self.all_collections_access(access).await;
         let mut collection_telemetry = Vec::new();
+        let workload_deadline = Instant::now() + WORKLOAD_TIMEOUT.min(timeout / 2);
         for collection_pass in &all_collections {
             if is_stopped.load(Ordering::Relaxed) {
                 break;
@@ -69,7 +93,14 @@ impl TableOfContent {
                 continue;
             }
             if let Ok(collection) = self.get_collection(collection_pass).await {
-                collection_telemetry.push(collection.get_telemetry_data(detail, timeout).await?);
+                let mut telemetry = collection.get_telemetry_data(detail, timeout).await?;
+                telemetry.workload = match &telemetry.shards {
+                    Some(shards) if detail.level >= DetailsLevel::Level4 => {
+                        CollectionWorkloadTelemetry::from_shards(shards)
+                    }
+                    _ => collect_workload(&collection, workload_deadline).await,
+                };
+                collection_telemetry.push(telemetry);
             }
         }
 
