@@ -7,8 +7,8 @@ use slab::Slab;
 
 use super::*;
 
-pub type IoUringReadRuntime<'file, U> = IoUringRuntime<Read<'file>, U>;
-pub type IoUringWriteRuntime<'data, U> = IoUringRuntime<Write<'data>, U>;
+pub type IoUringReadRuntime<'a, U> = IoUringRuntime<Read<'a>, U>;
+pub type IoUringWriteRuntime<'a, U> = IoUringRuntime<Write<'a>, U>;
 
 pub struct IoUringRuntime<Req, U> {
     io_uring: IoUringGuard,
@@ -196,51 +196,45 @@ impl<Req, U> IoUringState<Req, U> {
     }
 }
 
-impl<'file, U> IoUringState<Read<'file>, U> {
+impl<'a, U> IoUringState<Read<'a>, U> {
     pub fn read(
         &mut self,
         user_data: U,
-        file: &'file IoUringFile,
+        file: &'a IoUringFile,
         range: Range<u64>,
         align: usize,
     ) -> squeue::Entry {
         let offset = range.start;
-        let kernel_length =
-            u32::try_from(kernel_read_length(file, &range)).expect("read length fit within u32");
+        let length = (range.end - range.start) as usize;
 
-        // O_DIRECT needs the buffer, offset and length aligned to KERNEL_PAGE_SIZE
-        let align = if file.direct_io {
-            assert!(
-                offset.is_multiple_of(KERNEL_PAGE_SIZE as _),
-                "O_DIRECT read offset must be aligned to {KERNEL_PAGE_SIZE} bytes (offset: {offset})",
-            );
-
-            align.max(KERNEL_PAGE_SIZE)
-        } else {
-            align
-        };
+        // O_DIRECT needs the file offset, read length and buffer aligned to KERNEL_PAGE_SIZE
+        file.assert_kernel_file_offset(offset);
+        let kernel_align = file.kernel_align(align);
+        let kernel_read_length =
+            u32::try_from(file.kernel_read_length(length)).expect("read length fit within u32");
 
         let read = Read {
             file,
-            range,
-            buffer: AVec::with_capacity(align, kernel_length as _),
+            offset,
+            length,
+            buffer: AVec::with_capacity(kernel_align, kernel_read_length as _),
         };
 
         let (slot, read) = self.init(user_data, read);
-        opcode::Read::new(file.fd(), read.buffer.as_mut_ptr(), kernel_length)
+        opcode::Read::new(file.fd(), read.buffer.as_mut_ptr(), kernel_read_length)
             .offset(offset)
             .build()
             .user_data(slot as u64)
     }
 }
 
-impl<'data, U> IoUringState<Write<'data>, U> {
+impl<'a, U> IoUringState<Write<'a>, U> {
     pub fn write(
         &mut self,
         user_data: U,
-        file: &'data IoUringFile,
+        file: &'a IoUringFile,
         offset: u64,
-        bytes: &'data [u8],
+        bytes: &'a [u8],
     ) -> squeue::Entry {
         let length = u32::try_from(bytes.len()).expect("write length fit within u32");
         let write = Write {
@@ -290,108 +284,58 @@ pub trait Finalize {
 }
 
 #[derive(Clone, Debug)]
-pub struct Read<'file> {
-    pub(super) file: &'file IoUringFile,
-    pub(super) range: Range<u64>,
-    pub(super) buffer: AVec<u8, RuntimeAlign>,
+pub struct Read<'a> {
+    file: &'a IoUringFile,
+    offset: u64,
+    length: usize,
+    buffer: AVec<u8, RuntimeAlign>,
 }
 
-impl<'file> Finalize for Read<'file> {
+impl<'a> Finalize for Read<'a> {
     type Resp = AVec<u8, RuntimeAlign>;
 
-    /// Like `read(2)`, a successful io_uring read may be short, e.g. at the end of the file, or if
-    /// the disk fails halfway through. Read the rest synchronously: this either completes the read,
+    /// Like `read(2)`, a successful io_uring read may be short,
+    /// e.g. at the end of the file, or if the disk fails halfway through.
+    ///
+    /// Read the rest synchronously: this either completes the read,
     /// or returns the actual error (e.g. `EIO`), which a short read does not carry.
     ///
-    /// An `O_DIRECT` read may also be longer than what the caller asked for, because it always
-    /// covers whole blocks.
+    /// An `O_DIRECT` read may also be longer than what the caller asked for,
+    /// because it always covers whole blocks.
     fn finalize(self, bytes_read: u32) -> io::Result<Self::Resp> {
         let Self {
             file,
-            range,
+            offset,
+            length,
             mut buffer,
         } = self;
 
         assert!(buffer.capacity() >= bytes_read as _);
         unsafe { buffer.set_len(bytes_read as _) };
 
-        let expected = (range.end - range.start) as usize;
-        if buffer.len() < expected {
-            read_rest(file, range, &mut buffer)?;
+        if buffer.len() < length {
+            file.finish_read(offset, length, &mut buffer)?;
         }
 
-        buffer.truncate(expected);
+        buffer.truncate(length);
         Ok(buffer)
     }
 }
 
-/// Length to request from the kernel to read `range`: `O_DIRECT` can only read whole blocks.
-fn kernel_read_length(file: &IoUringFile, range: &Range<u64>) -> u64 {
-    let length = range.end - range.start;
-    if file.direct_io {
-        length.next_multiple_of(KERNEL_PAGE_SIZE as _)
-    } else {
-        length
-    }
-}
-
-/// Synchronously read the part of `range` that is not in `buffer` yet.
-#[cold]
-fn read_rest(
-    file: &IoUringFile,
-    range: Range<u64>,
-    buffer: &mut AVec<u8, RuntimeAlign>,
-) -> io::Result<()> {
-    let expected = (range.end - range.start) as usize;
-    let mut filled = buffer.len();
-    buffer.resize(kernel_read_length(file, &range) as _, 0);
-
-    while filled < expected {
-        // `O_DIRECT` can only continue at a block boundary, read a partial block again
-        let start = if file.direct_io {
-            filled - filled % KERNEL_PAGE_SIZE
-        } else {
-            filled
-        };
-
-        let end = match file
-            .file
-            .read_at(&mut buffer[start..], range.start + start as u64)
-        {
-            Ok(bytes_read) => start + bytes_read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-
-        // No progress, this is the end of the file
-        if end <= filled {
-            return Err(io_error_context(
-                io::Error::from(io::ErrorKind::UnexpectedEof),
-                format!(
-                    "failed to read {range:?} from {}, got {filled} bytes",
-                    file.file.path().display(),
-                ),
-            ));
-        }
-
-        filled = end;
-    }
-
-    Ok(())
-}
-
 #[derive(Copy, Clone, Debug)]
-pub struct Write<'data> {
-    file: &'data IoUringFile,
+pub struct Write<'a> {
+    file: &'a IoUringFile,
     offset: u64,
-    bytes: &'data [u8],
+    bytes: &'a [u8],
 }
 
-impl<'data> Finalize for Write<'data> {
+impl<'a> Finalize for Write<'a> {
     type Resp = ();
 
-    /// Like `write(2)`, a successful io_uring write may be short, most notably when the disk
-    /// fills up halfway through. Write the rest synchronously: this either completes the write,
+    /// Like `write(2)`, a successful io_uring write may be short,
+    /// most notably when the disk fills up halfway through.
+    ///
+    /// Write the rest synchronously: this either completes the write,
     /// or returns the actual error (e.g. `ENOSPC`), which a short write does not carry.
     fn finalize(self, bytes_written: u32) -> io::Result<()> {
         let Self {
@@ -400,10 +344,8 @@ impl<'data> Finalize for Write<'data> {
             bytes,
         } = self;
 
+        // Does nothing if there are no bytes remaining
         let remaining = &bytes[bytes_written as usize..];
-        if remaining.is_empty() {
-            return Ok(());
-        }
 
         file.file
             .write_all_at(remaining, offset + u64::from(bytes_written))
