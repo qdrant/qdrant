@@ -48,7 +48,7 @@ pub struct PartialSnapshotMeta {
     last_recovery_attempt: AtomicU64,
 
     /// Snapshot recoveries that failed since the last successful one.
-    failed_recoveries: Arc<AtomicU64>,
+    consecutive_failed_recoveries: Arc<AtomicU64>,
 
     /// Partial snapshots received and applied to this replica since the node started.
     recoveries_count: AtomicU64,
@@ -81,7 +81,7 @@ impl PartialSnapshotMeta {
             .store(unix_timestamp(), Ordering::Relaxed);
 
         Ok(PartialSnapshotRecoveryGuard {
-            failed_recoveries: self.failed_recoveries.clone(),
+            consecutive_failed_recoveries: self.consecutive_failed_recoveries.clone(),
             is_successful: false,
             _lock: lock,
         })
@@ -116,8 +116,8 @@ impl PartialSnapshotMeta {
         self.last_recovery_attempt.load(Ordering::Relaxed)
     }
 
-    pub fn failed_recoveries(&self) -> u64 {
-        self.failed_recoveries.load(Ordering::Relaxed)
+    pub fn consecutive_failed_recoveries(&self) -> u64 {
+        self.consecutive_failed_recoveries.load(Ordering::Relaxed)
     }
 
     pub fn recoveries_count(&self) -> u64 {
@@ -146,7 +146,7 @@ impl PartialSnapshotMeta {
 #[derive(Debug)]
 #[must_use = "dropping this guard counts the recovery as failed"]
 pub struct PartialSnapshotRecoveryGuard {
-    failed_recoveries: Arc<AtomicU64>,
+    consecutive_failed_recoveries: Arc<AtomicU64>,
     is_successful: bool,
     _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
@@ -163,9 +163,11 @@ impl Drop for PartialSnapshotRecoveryGuard {
         // The lock is released after this, so once the recovery isn't in progress anymore,
         // its result is already counted
         if self.is_successful {
-            self.failed_recoveries.store(0, Ordering::Relaxed);
+            self.consecutive_failed_recoveries
+                .store(0, Ordering::Relaxed);
         } else {
-            self.failed_recoveries.fetch_add(1, Ordering::Relaxed);
+            self.consecutive_failed_recoveries
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -186,25 +188,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_failed_recoveries() {
+    fn test_consecutive_failed_recoveries() {
         let meta = PartialSnapshotMeta::default();
         assert_eq!(meta.last_recovery_attempt(), 0);
 
         // Dropped without success
         drop(meta.try_take_recovery_lock().unwrap());
-        assert_eq!(meta.failed_recoveries(), 1);
+        assert_eq!(meta.consecutive_failed_recoveries(), 1);
         assert_ne!(meta.last_recovery_attempt(), 0);
 
         // A request rejected during another recovery is not an attempt
         let recovery = meta.try_take_recovery_lock().unwrap();
         assert!(meta.try_take_recovery_lock().is_err());
-        assert_eq!(meta.failed_recoveries(), 1);
+        assert_eq!(meta.consecutive_failed_recoveries(), 1);
 
         drop(recovery);
-        assert_eq!(meta.failed_recoveries(), 2);
+        assert_eq!(meta.consecutive_failed_recoveries(), 2);
 
         meta.try_take_recovery_lock().unwrap().succeed();
-        assert_eq!(meta.failed_recoveries(), 0);
+        assert_eq!(meta.consecutive_failed_recoveries(), 0);
         assert!(!meta.is_recovery_lock_taken());
     }
 }

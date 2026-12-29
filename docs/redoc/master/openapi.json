@@ -13818,9 +13818,7 @@
       "PartialSnapshotTelemetry": {
         "type": "object",
         "required": [
-          "failed_recoveries",
           "is_recovering",
-          "last_recovery_attempt",
           "ongoing_create_snapshot_requests",
           "recoveries_count",
           "recoveries_received_bytes",
@@ -13848,18 +13846,6 @@
           },
           "recoveries_received_bytes": {
             "description": "Bytes of the partial snapshots counted in `recoveries_count`",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "last_recovery_attempt": {
-            "description": "Timestamp of when the last partial snapshot recovery of this replica started, whether it succeeded or not. 0 if there was none since the node started",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "failed_recoveries": {
-            "description": "Partial snapshot recoveries of this replica that failed since the last successful one, or since the node started",
             "type": "integer",
             "format": "uint64",
             "minimum": 0

@@ -107,13 +107,33 @@ pub struct PartialSnapshotTelemetry {
     #[anonymize(false)]
     pub recoveries_received_bytes: u64,
     /// Timestamp of when the last partial snapshot recovery of this replica started,
-    /// whether it succeeded or not. 0 if there was none since the node started
+    /// whether it succeeded or not. 0 if there was none since the node started.
+    ///
+    /// Only reported with the `cross_region_read_write_segregation` feature flag, and only in
+    /// the node's own `/telemetry`: it is not sent between peers, so `/cluster/telemetry`
+    /// leaves it out. Hidden from the API schema. A missing value means unknown, not "never
+    /// attempted": don't prefer such a replica when choosing which one to sync.
+    #[serde(skip_serializing_if = "without_recovery_attempts")]
+    #[schemars(skip)]
     #[anonymize(false)]
     pub last_recovery_attempt: u64,
-    /// Partial snapshot recoveries of this replica that failed since the last successful one,
-    /// or since the node started
+    /// Partial snapshot recoveries of this replica that failed in a row: since the last
+    /// successful one, or since the node started.
+    ///
+    /// Reported like `last_recovery_attempt`. A missing value means unknown, not "no failures".
+    #[serde(skip_serializing_if = "without_recovery_attempts")]
+    #[schemars(skip)]
     #[anonymize(false)]
-    pub failed_recoveries: u64,
+    pub consecutive_failed_recoveries: u64,
+}
+
+/// Recovery attempts are not part of the public API unless the flag is set.
+pub(crate) fn with_recovery_attempts() -> bool {
+    common::flags::feature_flags().cross_region_read_write_segregation
+}
+
+fn without_recovery_attempts(_: &u64) -> bool {
+    !with_recovery_attempts()
 }
 
 impl PartialSnapshotTelemetry {
@@ -125,7 +145,7 @@ impl PartialSnapshotTelemetry {
             recoveries_count: 0,
             recoveries_received_bytes: 0,
             last_recovery_attempt: 0,
-            failed_recoveries: 0,
+            consecutive_failed_recoveries: 0,
         }
     }
 }

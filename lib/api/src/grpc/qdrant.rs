@@ -16733,12 +16733,6 @@ pub struct PartialSnapshotTelemetry {
     /// Bytes of the partial snapshots counted in `recoveries_count`
     #[prost(uint64, tag = "5")]
     pub recoveries_received_bytes: u64,
-    /// Timestamp of when the last recovery started, whether it succeeded or not
-    #[prost(uint64, tag = "6")]
-    pub last_recovery_attempt: u64,
-    /// Recoveries that failed since the last successful one, or since the node started
-    #[prost(uint64, tag = "7")]
-    pub failed_recoveries: u64,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
