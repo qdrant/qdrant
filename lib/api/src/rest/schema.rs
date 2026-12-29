@@ -1908,4 +1908,38 @@ mod tests {
         assert_eq!(vector.indices, vec![1, 3]);
         assert_eq!(vector.values, vec![1.0, 2.0]);
     }
+
+    #[test]
+    fn test_point_insert_operations_preserves_float_payload_precision() {
+        let body = r#"{
+            "points": [
+                {"id": 0, "vector": [1.0, 0.0], "payload": {"x": 0.9999999999999996}},
+                {"id": 1, "vector": [1.0, 0.0], "payload": {"x": 0.9999999999999998}},
+                {"id": 2, "vector": [1.0, 0.0], "payload": {"x": 0.9999999999999999}},
+                {"id": 3, "vector": [1.0, 0.0], "payload": {"x": 1.0}},
+                {"id": 4, "vector": [1.0, 0.0], "payload": {"x": 1.0000000000000002}}
+            ]
+        }"#;
+        let ops: PointInsertOperations = serde_json::from_str(body).unwrap();
+        let PointInsertOperations::PointsList(points_list) = ops else {
+            panic!("expected PointsList");
+        };
+        let expected = [
+            "0.9999999999999996",
+            "0.9999999999999998",
+            "0.9999999999999999",
+            "1.0",
+            "1.0000000000000002",
+        ];
+        for (point, exp) in points_list.points.iter().zip(expected) {
+            let payload = point.payload.as_ref().unwrap();
+            assert_eq!(serde_json::to_string(&payload.0["x"]).unwrap(), exp);
+        }
+        assert_ne!(
+            points_list.points[2].payload.as_ref().unwrap().0["x"]
+                .as_f64()
+                .unwrap(),
+            1.0
+        );
+    }
 }

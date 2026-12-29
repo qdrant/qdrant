@@ -624,4 +624,40 @@ mod tests {
         assert!(is_not_null.check(&number));
         assert!(is_not_null.check(&bool));
     }
+
+    #[test]
+    fn test_float_payload_roundtrip_and_strict_range() {
+        let literals = [
+            "0.9999999999999996",
+            "0.9999999999999998",
+            "0.9999999999999999",
+            "1.0",
+            "1.0000000000000002",
+        ];
+
+        let lt_one = FieldCondition::new_range(
+            JsonPath::new("x"),
+            Range {
+                lt: Some(OrderedFloat(1.0)),
+                gt: None,
+                gte: None,
+                lte: None,
+            },
+        );
+
+        let mut matched = Vec::new();
+        for (id, lit) in literals.iter().enumerate() {
+            let json_str = format!(r#"{{"x":{lit}}}"#);
+            let payload: crate::types::Payload = serde_json::from_str(&json_str).unwrap();
+            let roundtripped = serde_json::to_string(&payload).unwrap();
+            assert_eq!(roundtripped, json_str);
+
+            let value = payload.0.get("x").unwrap();
+            if lt_one.check(value) {
+                matched.push(id);
+            }
+        }
+
+        assert_eq!(matched, vec![0, 1, 2]);
+    }
 }
