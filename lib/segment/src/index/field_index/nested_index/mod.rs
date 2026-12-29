@@ -704,7 +704,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
 
         // Highest first, so the first element of a point is its best
         let mut seen = BitVec::repeat(false, map.points_upper_bound());
-        let queried_points = scored_elements
+        let scored_points = scored_elements
             .into_iter()
             .filter_map(|ScoredPointOffset { idx, score }| {
                 let point = map.element_point(idx)?;
@@ -713,7 +713,7 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
             })
             .take(limit)
             .collect();
-        Ok(Some(queried_points))
+        Ok(Some(scored_points))
     }
 
     fn as_facet_index(&self) -> Option<impl FacetIndex + '_> {

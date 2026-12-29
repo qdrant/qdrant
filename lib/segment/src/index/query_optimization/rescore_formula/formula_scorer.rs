@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Neg;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use common::condition_checker::ConditionChecker;
 use common::types::{PointOffsetType, ScoreType};
 use geo::{Distance, Haversine};
@@ -23,6 +23,8 @@ const DEFAULT_DECAY_TARGET: PreciseScore = 0.0;
 pub struct FormulaScorer<'a> {
     /// The formula to evaluate
     formula: ParsedExpression,
+    /// The points to score
+    points: AHashSet<PointOffsetType>,
     /// One hashmap for each prefetch results
     prefetches_scores: &'a [AHashMap<PointOffsetType, ScoreType>],
     /// Payload key -> retriever function
@@ -80,26 +82,44 @@ impl GeoPoints {
 }
 
 impl<'a> FormulaScorer<'a> {
+    /// The scorer scores the points of `prefetches_scores`; `build` makes the
+    /// variable retrievers and the condition checkers for these points.
     pub(crate) fn new(
         formula: ParsedExpression,
         prefetches_scores: &'a [AHashMap<PointOffsetType, ScoreType>],
-        payload_retrievers: HashMap<JsonPath, VariableRetrieverFn<'a>>,
-        condition_checkers: Vec<ConditionCheckerEnum<'a>>,
         defaults: HashMap<VariableId, Value>,
-    ) -> Self {
-        FormulaScorer {
+        build: impl FnOnce(
+            &AHashSet<PointOffsetType>,
+        ) -> OperationResult<(
+            HashMap<JsonPath, VariableRetrieverFn<'a>>,
+            Vec<ConditionCheckerEnum<'a>>,
+        )>,
+    ) -> OperationResult<Self> {
+        let points = (prefetches_scores.iter())
+            .flat_map(|scores| scores.keys().copied())
+            .collect();
+        let (payload_retrievers, condition_checkers) = build(&points)?;
+        Ok(FormulaScorer {
             formula,
+            points,
             prefetches_scores,
             payload_retrievers,
             condition_checkers,
             defaults,
-        }
+        })
     }
 }
 
 impl FormulaScorer<'_> {
+    /// Evaluate the formula for each of its points
+    pub fn scores(
+        &self,
+    ) -> impl Iterator<Item = (PointOffsetType, OperationResult<ScoreType>)> + '_ {
+        (self.points.iter()).map(|&point_id| (point_id, self.score(point_id)))
+    }
+
     /// Evaluate the formula for the given point
-    pub fn score(&self, point_id: PointOffsetType) -> OperationResult<ScoreType> {
+    fn score(&self, point_id: PointOffsetType) -> OperationResult<ScoreType> {
         self.eval_expression(&self.formula, point_id)
             .and_then(|score| {
                 let score_f32 = score as f32;
@@ -497,6 +517,7 @@ mod tests {
 
             FormulaScorer {
                 formula: ParsedExpression::Constant(PreciseScoreOrdered::from(0.0)),
+                points: AHashSet::from([0]),
                 prefetches_scores,
                 payload_retrievers,
                 condition_checkers,
