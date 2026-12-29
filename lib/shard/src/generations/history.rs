@@ -125,7 +125,7 @@ impl ShardHistory {
     ///
     /// A snapshot without generations, from an older version, or with a file that can't be read,
     /// gets no shard generations either. The recovered shard then starts a fresh list when it's
-    /// loaded, see [`ShardGenerations::load_or_create_at`].
+    /// loaded, see [`ShardGenerations::load_or_create`].
     pub fn restore(snapshot_path: &Path) -> io::Result<()> {
         let shard_generations_path = generations_path(snapshot_path);
 
