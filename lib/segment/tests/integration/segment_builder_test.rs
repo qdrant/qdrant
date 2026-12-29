@@ -9,6 +9,7 @@ use common::budget::ResourcePermit;
 use common::flags::FeatureFlags;
 use common::progress_tracker::{ProgressTracker, ProgressTree, ProgressView, new_progress_tracker};
 use common::storage_version::VERSION_FILE;
+use common::types::DeferredBehavior;
 use fs_err as fs;
 use itertools::Itertools;
 use rand::SeedableRng;
@@ -29,8 +30,9 @@ use segment::segment_constructor::normalize_segment_dir;
 use segment::segment_constructor::segment_builder::{INDEX_BUILD_SEED, SegmentBuilder};
 use segment::segment_constructor::simple_segment_constructor::build_simple_segment_with_payload_storage;
 use segment::types::{
-    Distance, HnswGlobalConfig, Indexes, PayloadContainer, PayloadFieldSchema, PayloadKeyType,
-    PayloadSchemaType, PayloadStorageType, SegmentConfig, VectorDataConfig, VectorStorageType,
+    Distance, Filter, HnswGlobalConfig, Indexes, PayloadContainer, PayloadFieldSchema,
+    PayloadKeyType, PayloadSchemaType, PayloadStorageType, SegmentConfig, VectorDataConfig,
+    VectorStorageType,
 };
 use serde_json::Value;
 use sparse::common::sparse_vector::SparseVector;
@@ -1027,4 +1029,171 @@ fn test_building_new_segment_leaves_no_tracker_journal() {
             .join(TRACKER_JOURNAL_FILE)
             .exists()
     );
+}
+
+/// Fields indexed in bulk, in more than one pass over the payloads, must answer like the indexes
+/// of the source segment, whatever the number of threads.
+#[test]
+fn test_building_field_indexes_in_bulk() {
+    // Several windows of payloads, even with the most threads used below
+    const POINTS: u64 = 3000;
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("segment_temp_dir").tempdir().unwrap();
+    let stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+
+    let mut segment = empty_segment(dir.path());
+    for i in 0..POINTS {
+        segment
+            .upsert_point(1, i.into(), only_default_vector(&[1.0, 0.0, 1.0, 1.0]))
+            .unwrap();
+        // Points without a payload are not stored, and must still count as empty
+        if i % 10 == 9 {
+            continue;
+        }
+        let payload = serde_json::from_value(serde_json::json!({
+            "keyword": format!("value {}", i % 7),
+            "integer": i % 11,
+            "float": (i % 13) as f64 / 2.0,
+            "bool": i % 3 == 0,
+            "text": format!("some words number{} number{}", i % 5, i % 17),
+            "geo": { "lon": (i % 90) as f64, "lat": (i % 45) as f64 },
+            "deep": { "value": i % 19 },
+            "offers": [
+                { "price": i % 6, "size": i % 4 },
+                { "price": i % 9, "size": i % 5 },
+            ],
+            "unindexed": format!("filler {i}"),
+        }))
+        .unwrap();
+        segment.set_full_payload(1, i.into(), &payload).unwrap();
+    }
+    for i in (0..POINTS).step_by(23) {
+        segment.delete_point(2, i.into()).unwrap();
+    }
+    let fields = [
+        ("keyword", PayloadSchemaType::Keyword),
+        ("integer", PayloadSchemaType::Integer),
+        ("float", PayloadSchemaType::Float),
+        ("bool", PayloadSchemaType::Bool),
+        ("text", PayloadSchemaType::Text),
+        ("geo", PayloadSchemaType::Geo),
+        ("deep.value", PayloadSchemaType::Integer),
+    ];
+    let nested = ["offers[].price", "offers[].size"].map(|field| {
+        let schema = serde_json::json!({ "type": "integer", "nested": "offers[]" });
+        (field, serde_json::from_value(schema).unwrap())
+    });
+    let fields = fields
+        .map(|(field, schema)| (field, PayloadFieldSchema::FieldType(schema)))
+        .into_iter()
+        .chain(nested)
+        .collect_vec();
+    for (field, schema) in &fields {
+        segment
+            .create_field_index(3, &field.parse().unwrap(), Some(schema))
+            .unwrap();
+    }
+
+    let build = |cpus: u32| {
+        let mut builder = SegmentBuilder::new(
+            temp_dir.path(),
+            &segment.segment_config,
+            &HnswGlobalConfig::default(),
+            FeatureFlags::default(),
+        )
+        .unwrap();
+        builder.update(&[&segment], &stopped).unwrap();
+        let (progress_view, progress) = new_progress_tracker();
+        let built = builder
+            .build(
+                dir.path(),
+                Uuid::new_v4(),
+                None,
+                true,
+                ResourcePermit::dummy(cpus),
+                &stopped,
+                &mut StdRng::seed_from_u64(INDEX_BUILD_SEED),
+                progress,
+            )
+            .unwrap();
+
+        let progress = progress_view.snapshot("segment");
+        let payload_index = find_progress(&progress, "payload_index").unwrap();
+        assert_eq!(payload_index.children.len(), fields.len());
+        for field in &payload_index.children {
+            assert!(
+                field.finished_at.is_some(),
+                "{} is not finished",
+                field.name
+            );
+            assert!(field.finished_at <= payload_index.finished_at);
+        }
+        built
+    };
+    let sequential = build(1);
+    let parallel = build(4);
+
+    let index_files = |segment: &Segment| {
+        let root = segment.segment_path.join("payload_index");
+        walkdir::WalkDir::new(&root)
+            .into_iter()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                let path = entry.path().strip_prefix(&root).unwrap().to_owned();
+                (path, entry.metadata().unwrap().len())
+            })
+            .sorted()
+            .collect_vec()
+    };
+    assert_eq!(index_files(&sequential), index_files(&parallel));
+
+    let filters = [
+        serde_json::json!({ "key": "keyword", "match": { "value": "value 3" } }),
+        serde_json::json!({ "key": "integer", "match": { "value": 4 } }),
+        serde_json::json!({ "key": "float", "range": { "gte": 1.0, "lt": 3.0 } }),
+        serde_json::json!({ "key": "bool", "match": { "value": true } }),
+        serde_json::json!({ "key": "text", "match": { "text": "number3" } }),
+        serde_json::json!({
+            "key": "geo",
+            "geo_bounding_box": {
+                "top_left": { "lon": 10.0, "lat": 40.0 },
+                "bottom_right": { "lon": 30.0, "lat": 5.0 },
+            },
+        }),
+        serde_json::json!({ "key": "deep.value", "match": { "value": 5 } }),
+        serde_json::json!({ "is_empty": { "key": "keyword" } }),
+        // Both conditions on the same element
+        serde_json::json!({
+            "nested": {
+                "key": "offers",
+                "filter": { "must": [
+                    { "key": "price", "match": { "value": 2 } },
+                    { "key": "size", "match": { "value": 1 } },
+                ] },
+            },
+        }),
+    ];
+    for filter in filters {
+        let filter: Filter =
+            serde_json::from_value(serde_json::json!({ "must": [filter] })).unwrap();
+        let read = |segment: &Segment| {
+            segment
+                .read_filtered(
+                    None,
+                    None,
+                    Some(&filter),
+                    &stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap()
+        };
+        let expected = read(&segment);
+        assert!(!expected.is_empty() && expected.len() < POINTS as usize);
+        assert_eq!(read(&sequential), expected, "{filter:?}");
+        assert_eq!(read(&parallel), expected, "{filter:?}");
+    }
+    assert_eq!(parallel.get_indexed_fields(), segment.get_indexed_fields());
 }

@@ -8,7 +8,7 @@ use collection::telemetry::{CollectionTelemetry, ShardCleanStatusTelemetry};
 use itertools::Itertools;
 use schemars::JsonSchema;
 use segment::types::ShardKey;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use shard::PeerId;
 use shard::generations::ShardHistory;
 use storage::content_manager::errors::{StorageError, StorageResult};
@@ -101,7 +101,11 @@ pub struct DistributedReplicaTelemetry {
     shard_cleaning_status: Option<ShardCleanStatusTelemetry>,
 
     /// Partial snapshot telemetry
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_partial_snapshot"
+    )]
+    #[schemars(with = "Option<PartialSnapshotTelemetry>")]
     partial_snapshot: Option<PartialSnapshotTelemetry>,
 
     /// History of the replica's data, as generations of updates. Replicas that share a generation
@@ -568,4 +572,44 @@ fn newest_telemetry(telemetries: &[TelemetryData]) -> Option<&TelemetryData> {
             .and_then(|cluster| cluster.status.as_ref())
             .map(|status| (status.term, status.commit))
     })
+}
+
+/// Serializes partial snapshot telemetry without the recovery attempts.
+///
+/// Peers don't send recovery attempts to each other, so here they are always 0. Leave them out
+/// instead of reporting a misleading 0: they are only in each node's own `/telemetry`.
+fn serialize_partial_snapshot<S: Serializer>(
+    partial_snapshot: &Option<PartialSnapshotTelemetry>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct WithoutRecoveryAttempts {
+        ongoing_create_snapshot_requests: usize,
+        is_recovering: bool,
+        recovery_timestamp: u64,
+        recoveries_count: u64,
+        recoveries_received_bytes: u64,
+    }
+
+    let partial_snapshot = partial_snapshot.map(|partial_snapshot| {
+        let PartialSnapshotTelemetry {
+            ongoing_create_snapshot_requests,
+            is_recovering,
+            recovery_timestamp,
+            recoveries_count,
+            recoveries_received_bytes,
+            last_recovery_attempt: _,
+            consecutive_failed_recoveries: _,
+        } = partial_snapshot;
+
+        WithoutRecoveryAttempts {
+            ongoing_create_snapshot_requests,
+            is_recovering,
+            recovery_timestamp,
+            recoveries_count,
+            recoveries_received_bytes,
+        }
+    });
+
+    partial_snapshot.serialize(serializer)
 }

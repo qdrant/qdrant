@@ -65,8 +65,10 @@ pub(crate) fn validate_finite_vector<'a>(
 #[serde(untagged, rename_all = "snake_case")]
 pub enum Vector {
     Dense(DenseVector),
-    Sparse(SparseVector),
+    // Serde can also read a sparse vector struct from a two-element sequence.
+    // Try the dense multivector first so integer coordinates aren't read as indices.
     MultiDense(MultiDenseVector),
+    Sparse(SparseVector),
     Document(Document),
     Image(Image),
     Object(InferenceObject),
@@ -627,8 +629,10 @@ pub struct Dbsf {
 #[serde(untagged)]
 pub enum VectorInput {
     DenseVector(DenseVector),
-    SparseVector(SparseVector),
+    // Serde can also read a sparse vector struct from a two-element sequence.
+    // Try the dense multivector first so integer coordinates aren't read as indices.
     MultiDenseVector(MultiDenseVector),
+    SparseVector(SparseVector),
     Id(segment::types::PointIdType),
     Document(Document),
     Image(Image),
@@ -1832,5 +1836,76 @@ mod tests {
         let options: DocumentOptions = serde_json::from_str(&valid_bm25_config).unwrap();
         // Bm25 option is used only for schema, actual deserialization will happen in specialized code
         assert_matches!(options, DocumentOptions::Common(_));
+    }
+
+    #[test]
+    fn test_query_multivector_accepts_integer_coordinates() {
+        for query in [
+            "[[1,1],[0,1]]",
+            "[[1,1],[0.0,1.0]]",
+            "[[1.0,1.0],[0,1]]",
+            "[[1.0,1.0],[0.0,1.0]]",
+        ] {
+            let request: QueryRequestInternal = serde_json::from_str(&format!(
+                r#"{{"using":"tokens","query":{query},"limit":1,"params":{{"exact":true}}}}"#,
+            ))
+            .unwrap();
+            request.validate().unwrap();
+            let Some(QueryInterface::Nearest(VectorInput::MultiDenseVector(vector))) =
+                request.query
+            else {
+                panic!(
+                    "expected a dense multivector from {query}, got {:?}",
+                    request.query
+                );
+            };
+            assert_eq!(vector, vec![vec![1.0, 1.0], vec![0.0, 1.0]]);
+        }
+    }
+
+    #[test]
+    fn test_query_sparse_vector_accepts_named_fields() {
+        let query: QueryInterface =
+            serde_json::from_str(r#"{"indices":[1,3],"values":[1,2]}"#).unwrap();
+        let QueryInterface::Nearest(VectorInput::SparseVector(vector)) = query else {
+            panic!("expected a sparse vector, got {query:?}");
+        };
+        assert_eq!(vector.indices, vec![1, 3]);
+        assert_eq!(vector.values, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_named_upsert_multivector_accepts_integer_coordinates() {
+        // The unique first row `[1,2]` would even pass validation as sparse indices
+        for (json, expected) in [
+            ("[[1,1],[0,1]]", vec![vec![1.0, 1.0], vec![0.0, 1.0]]),
+            ("[[1,1],[0.0,1.0]]", vec![vec![1.0, 1.0], vec![0.0, 1.0]]),
+            ("[[1.0,1.0],[0,1]]", vec![vec![1.0, 1.0], vec![0.0, 1.0]]),
+            ("[[1,2],[3,4]]", vec![vec![1.0, 2.0], vec![3.0, 4.0]]),
+        ] {
+            let point: PointStruct =
+                serde_json::from_str(&format!(r#"{{"id":7,"vector":{{"tokens":{json}}}}}"#))
+                    .unwrap();
+            point.validate().unwrap();
+            let VectorStruct::Named(vectors) = point.vector else {
+                panic!("expected named vectors from {json}, got {:?}", point.vector);
+            };
+            assert_eq!(vectors["tokens"], Vector::MultiDense(expected), "{json}");
+        }
+    }
+
+    #[test]
+    fn test_named_upsert_sparse_vector_accepts_named_fields() {
+        let point: PointStruct =
+            serde_json::from_str(r#"{"id":7,"vector":{"text":{"indices":[1,3],"values":[1,2]}}}"#)
+                .unwrap();
+        let VectorStruct::Named(vectors) = point.vector else {
+            panic!("expected named vectors, got {:?}", point.vector);
+        };
+        let Vector::Sparse(vector) = &vectors["text"] else {
+            panic!("expected a sparse vector, got {:?}", vectors["text"]);
+        };
+        assert_eq!(vector.indices, vec![1, 3]);
+        assert_eq!(vector.values, vec![1.0, 2.0]);
     }
 }

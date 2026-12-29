@@ -35,6 +35,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::task::AbortOnDropHandle;
 
 use self::partial_snapshot_meta::PartialSnapshotMeta;
+pub use self::partial_snapshot_meta::PartialSnapshotRecoveryGuard;
 use super::CollectionId;
 use super::local_shard::clock_map::RecoveryPoint;
 use super::local_shard::{LocalShard, LocalShardOptimizations};
