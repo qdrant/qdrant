@@ -125,6 +125,76 @@ fn test_load_payload_index() {
     assert!(check_index_types(&schema.types));
 }
 
+#[test]
+fn datetime_range_preserves_leap_seconds_with_a_payload_index() {
+    let dir = Builder::new().prefix("payload_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let timestamps = [
+        "2016-12-31T23:59:59.999999Z",
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.500000Z",
+        "2017-01-01T00:00:00Z",
+        "2017-01-01T00:00:00.500000Z",
+        "2017-01-01T00:00:01Z",
+    ];
+    for (i, timestamp) in timestamps.iter().enumerate() {
+        let id = (i as u64).into();
+        segment
+            .upsert_point(1, id, only_default_vector(&[1.0, 1.0]))
+            .unwrap();
+        let payload = serde_json::from_value(json!({"timestamp": timestamp})).unwrap();
+        segment.set_full_payload(2, id, &payload).unwrap();
+    }
+
+    let leap_second = timestamps[2];
+    let midnight = timestamps[3];
+    let cases = [
+        (json!({"lt": midnight}), &[0, 1, 2][..]),
+        (json!({"gte": midnight, "lte": midnight}), &[3][..]),
+        (json!({"gt": midnight}), &[4, 5][..]),
+        (json!({"lte": leap_second}), &[0, 1, 2][..]),
+        (json!({"gt": leap_second}), &[3, 4, 5][..]),
+        (json!({"gte": midnight, "lt": leap_second}), &[][..]),
+        (json!({"gte": timestamps[5]}), &[5][..]),
+    ];
+
+    let assert_matches = |segment: &Segment| {
+        segment.payload_index.borrow().with_view(|view| {
+            for (range, expected) in &cases {
+                let filter: Filter =
+                    serde_json::from_value(json!({"must": [{"key": "timestamp", "range": range}]}))
+                        .unwrap();
+                let mut actual = view.query_points(&filter, &AtomicBool::new(false)).unwrap();
+                actual.sort_unstable();
+                assert_eq!(&actual[..], *expected, "{range}");
+
+                let checker = view.filter_context(&filter).unwrap();
+                let actual: Vec<_> = (0..timestamps.len() as u32)
+                    .filter(|&point| checker.check(point).unwrap())
+                    .collect();
+                assert_eq!(&actual[..], *expected, "{range}");
+            }
+        });
+    };
+
+    assert_matches(&segment);
+    segment
+        .create_field_index(
+            3,
+            &JsonPath::new("timestamp"),
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Datetime)),
+        )
+        .unwrap();
+    assert_matches(&segment);
+
+    let path = segment.segment_path.clone();
+    segment.flush(true).unwrap();
+    drop(segment);
+    let segment = load_segment(&path, Uuid::nil(), None, &AtomicBool::new(false), false).unwrap();
+    assert_matches(&segment);
+}
+
 fn name_filter(key: &JsonPath, value: &str) -> Filter {
     Filter::new_must(Condition::Field(FieldCondition::new_match(
         key.clone(),
