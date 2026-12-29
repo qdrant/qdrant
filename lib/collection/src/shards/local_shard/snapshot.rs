@@ -384,7 +384,8 @@ impl LocalShard {
                 CollectionError::service_error(format!("Can't read WAL directory: {err}",))
             })?;
 
-            if entry.file_name() == ".wal" {
+            let file_name = entry.file_name();
+            if file_name == ".wal" {
                 // This sentinel file is used for WAL locking. Trying to archive
                 // or open it will cause the following error on Windows:
                 // > The process cannot access the file because another process
@@ -393,7 +394,17 @@ impl LocalShard {
                 continue;
             }
 
-            tar.blocking_append_file(&entry.path(), Path::new(&entry.file_name()))
+            if file_name.as_encoded_bytes().starts_with(b"tmp-") {
+                // WAL's background `SegmentCreatorV2` thread pre-allocates
+                // upcoming segments as `tmp-open-<id>` and atomically renames
+                // them to `open-<id>` even while `wal_guard` is held. Temporary
+                // files are never valid WAL segments (`Wal::open` removes any
+                // `tmp-*` files), and racing with their rename fails archiving
+                // with `NotFound` (especially visible on Windows).
+                continue;
+            }
+
+            tar.blocking_append_file(&entry.path(), Path::new(&file_name))
                 .map_err(|err| {
                     CollectionError::service_error(format!("Error while archiving WAL: {err}"))
                 })?;

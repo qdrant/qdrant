@@ -12,7 +12,7 @@ use segment::data_types::vectors::VectorStructInternal;
 use segment::entry::ReadSegmentEntry as _;
 use segment::segment::SEGMENT_STATE_FILE;
 use segment::types::SnapshotFormat;
-use shard::files::{NEWEST_CLOCKS_PATH, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH};
+use shard::files::{NEWEST_CLOCKS_PATH, SEGMENT_MANIFEST_FILE, SEGMENTS_PATH, WAL_PATH};
 use shard::fixtures::{build_segment_1, build_segment_2};
 use shard::locked_segment::LockedSegment;
 use shard::operations::point_ops::{
@@ -635,5 +635,105 @@ async fn test_flush_pass_respects_wal_ack_pin_taken_while_it_runs() {
     assert!(
         first_index > pinned_version,
         "control: without the pin the WAL must be acknowledged past {pinned_version}, but is at {first_index}",
+    );
+}
+
+/// WAL snapshots must skip temporary segment files (`tmp-*`) created by the WAL's background
+/// segment creator thread. Those files can be renamed out from under `snapshot_wal` even while
+/// `wal_guard` is held, and are never valid WAL segments (`Wal::open` deletes any `tmp-*` files).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_wal_skips_temporary_segment_files() {
+    init_test_feature_flags();
+
+    let collection_dir = Builder::new().prefix("wal_snapshot_tmp").tempdir().unwrap();
+    let config = create_collection_config();
+
+    let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+    let payload_index_schema = Arc::new(
+        SaveOnDisk::load_or_init_default(
+            payload_index_schema_dir.path().join("payload-schema.json"),
+        )
+        .unwrap(),
+    );
+
+    let shard = LocalShard::build(
+        0,
+        "test".to_string(),
+        collection_dir.path(),
+        Arc::new(RwLock::new(config.clone())),
+        Arc::new(Default::default()),
+        payload_index_schema,
+        Handle::current(),
+        AdaptiveSearchHandle::current_for_tests(),
+        ResourceBudget::default(),
+        config.optimizer_config.clone(),
+    )
+    .await
+    .unwrap();
+
+    let ctx = AmbientContext::new();
+    let point = PointStructPersisted {
+        id: 1.into(),
+        vector: VectorStructInternal::from(vec![1.0, 2.0, 3.0, 4.0]).into(),
+        payload: None,
+    };
+    let op = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+        PointInsertOperationsInternal::PointsList(vec![point]),
+    ));
+    shard
+        .update(op.into(), WaitUntil::Visible, None)
+        .measured(AmbientContext::clone(&ctx))
+        .await
+        .unwrap();
+
+    // Simulate an in-progress `tmp-open-*` file written by `SegmentCreatorV2` in the WAL directory.
+    let wal_dir = shard.wal.wal.lock().await.path().to_path_buf();
+    let tmp_segment_name = "tmp-open-999";
+    fs_err::write(wal_dir.join(tmp_segment_name), b"in-progress wal segment").unwrap();
+
+    let temp_dir = Builder::new().prefix("temp_dir").tempdir().unwrap();
+    let snapshot_file = Builder::new().suffix(".snapshot.tar").tempfile().unwrap();
+    let tar = tar_ext::BuilderExt::new_seekable_owned(File::create(snapshot_file.path()).unwrap());
+
+    shard
+        .get_snapshot_creator(temp_dir.path(), &tar, SnapshotFormat::Regular, None, true)
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    tar.finish().await.unwrap();
+
+    let mut archive = tar::Archive::new(File::open(snapshot_file.path()).unwrap());
+    let wal_entries: Vec<String> = archive
+        .entries_with_seek()
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|entry_path| entry_path.starts_with(&format!("{WAL_PATH}/")))
+        .collect();
+
+    assert!(
+        wal_entries
+            .iter()
+            .any(|entry_path| entry_path.starts_with(&format!("{WAL_PATH}/open-"))),
+        "snapshot must still archive real WAL segments, got: {wal_entries:?}",
+    );
+    assert!(
+        !wal_entries
+            .iter()
+            .any(|entry_path| entry_path.ends_with(tmp_segment_name)),
+        "snapshot must skip temporary WAL files (`tmp-*`), got: {wal_entries:?}",
+    );
+    assert!(
+        !wal_entries
+            .iter()
+            .any(|entry_path| entry_path == &format!("{WAL_PATH}/.wal")),
+        "snapshot must skip the `.wal` lock file, got: {wal_entries:?}",
     );
 }
