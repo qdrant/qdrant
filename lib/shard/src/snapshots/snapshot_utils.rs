@@ -113,6 +113,15 @@ impl SnapshotUtils {
             }
         }
 
+        // The optimizer deletes the segments it replaced some time after they are gone from the
+        // shard, and so from its manifest. If they stay, they are loaded again: points that were
+        // deleted since come back, and deduplication removes points from the synced segments.
+        // The next sync then deletes the leftovers, and these points are lost.
+        for segment_path in leftover_segments(&segments_path, shard_manifest, snapshot_manifest) {
+            log::debug!("Leftover segment {}", segment_path.display());
+            delete_directories.push(segment_path);
+        }
+
         let ShardDataFiles {
             wal_path: from_wal_path,
             segments_path: from_segments_path,
@@ -169,6 +178,31 @@ impl SnapshotUtils {
     }
 }
 
+/// Segment directories on disk that neither the shard nor the snapshot knows
+fn leftover_segments(
+    segments_path: &Path,
+    shard_manifest: &SnapshotManifest,
+    snapshot_manifest: &SnapshotManifest,
+) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(segments_path) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    !name.starts_with('.')
+                        && shard_manifest.get(name).is_none()
+                        && snapshot_manifest.get(name).is_none()
+                })
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct SnapshotMergePlan {
     pub move_files: Vec<(PathBuf, PathBuf)>,
@@ -219,6 +253,33 @@ mod tests {
             &manifest,
         );
         assert_eq!(plan.delete_files, [storage_dir.join("tracker_journal.dat")]);
+    }
+
+    /// Segments that the optimizer replaced, but didn't delete from disk yet, aren't in the shard's
+    /// manifest. Merging a partial snapshot must delete them, or they are loaded again.
+    #[test]
+    fn test_partial_snapshot_merge_plan_removes_leftover_segments() {
+        let shard_dir = tempfile::Builder::new().tempdir().unwrap();
+        let snapshot_dir = tempfile::Builder::new().tempdir().unwrap();
+        let segments = segments_path(shard_dir.path());
+        for segment_id in ["shared", "leftover", ".hidden"] {
+            fs::create_dir_all(segments.join(segment_id)).unwrap();
+        }
+
+        let mut manifest = SnapshotManifest::default();
+        manifest.add(SegmentManifest {
+            segment_id: "shared".to_string(),
+            segment_version: 1,
+            file_versions: HashMap::new(),
+        });
+
+        let plan = SnapshotUtils::partial_snapshot_merge_plan(
+            shard_dir.path(),
+            &manifest,
+            snapshot_dir.path(),
+            &manifest,
+        );
+        assert_eq!(plan.delete_directories, [segments.join("leftover")]);
     }
 
     /// Edge unpacks a snapshot without the generations file, which only server shards use
