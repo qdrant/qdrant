@@ -160,39 +160,61 @@ mod tests {
 
         // Pre-populate temporary files and temp subdirectories so the initial read_dir
         // sees entries that disappear while sync_dir_with_fsync is fsyncing earlier files.
-        const COUNT: usize = 64;
-        for i in 0..COUNT {
-            fs_err::write(wal_dir.join(format!("tmp-open-{i}")), b"wal").unwrap();
-            let atomic_dir = wal_dir.join(format!(".atomicwrite-{i}"));
-            fs_err::create_dir(&atomic_dir).unwrap();
-            fs_err::write(atomic_dir.join("tmpfile.tmp"), b"meta").unwrap();
-        }
+        const COUNT: usize = 32;
+        const MIN_SYNC_PASSES: usize = 2;
+        let populate_batch = || {
+            for i in 0..COUNT {
+                fs_err::write(wal_dir.join(format!("tmp-open-{i}")), b"wal").unwrap();
+                let atomic_dir = wal_dir.join(format!(".atomicwrite-{i}"));
+                fs_err::create_dir(&atomic_dir).unwrap();
+                fs_err::write(atomic_dir.join("tmpfile.tmp"), b"meta").unwrap();
+            }
+        };
+        populate_batch();
 
         let barrier = Barrier::new(2);
-        let done = AtomicBool::new(false);
+        let mutated = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
 
         let sync_result = std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let mutator = scope.spawn(|| {
                 barrier.wait();
-                for i in (0..COUNT).rev() {
-                    let tmp_file = wal_dir.join(format!("tmp-open-{i}"));
-                    let final_file = wal_dir.join(format!("open-{}", i + 2));
-                    fs_err::rename(&tmp_file, &final_file).unwrap();
+                loop {
+                    for i in (0..COUNT).rev() {
+                        let tmp_file = wal_dir.join(format!("tmp-open-{i}"));
+                        let final_file = wal_dir.join(format!("open-{}", i + 2));
+                        fs_err::rename(&tmp_file, &final_file).unwrap();
 
-                    let atomic_dir = wal_dir.join(format!(".atomicwrite-{i}"));
-                    fs_err::remove_dir_all(&atomic_dir).unwrap();
+                        let atomic_dir = wal_dir.join(format!(".atomicwrite-{i}"));
+                        fs_err::remove_dir_all(&atomic_dir).unwrap();
+                    }
+                    mutated.store(true, Ordering::Release);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    populate_batch();
                 }
-                done.store(true, Ordering::Release);
             });
 
             barrier.wait();
-            while !done.load(Ordering::Acquire) {
-                sync_dir_with_fsync(dir.path())?;
+            let mut sync_result = Ok(());
+            let mut sync_passes = 0usize;
+            while sync_passes < MIN_SYNC_PASSES
+                || (!mutated.load(Ordering::Acquire) && !mutator.is_finished())
+            {
+                if let Err(err) = sync_dir_with_fsync(dir.path()) {
+                    sync_result = Err(err);
+                    break;
+                }
+                sync_passes += 1;
             }
-            // Final sync after mutations settle must also succeed.
-            sync_dir_with_fsync(dir.path())
+            stop.store(true, Ordering::Release);
+            sync_result
         });
         sync_result.unwrap();
+
+        // Final sync after mutations settle must also succeed.
+        sync_dir_with_fsync(dir.path()).unwrap();
 
         assert!(wal_dir.join("open-1").exists());
         assert!(wal_dir.join("open-2").exists());
