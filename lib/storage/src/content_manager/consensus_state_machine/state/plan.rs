@@ -1913,6 +1913,18 @@ impl ClusterState {
             }
         }
 
+        if new_state != ReplicaState::Dead {
+            // Abort before `SetReplicaState`: replay after a crash past it may be rejected,
+            // because the replica is no longer in `from_state`
+            actions.extend(self.plan_abort_transfers_into_activated_replica(
+                context,
+                &collection,
+                shard_id,
+                peer_id,
+                new_state,
+            ));
+        }
+
         actions.push(Action::SetReplicaState {
             collection,
             shard_id,
@@ -1921,6 +1933,60 @@ impl ClusterState {
         });
 
         Ok(actions)
+    }
+
+    /// Abort the transfers into a replica that is set to a state outside of a transfer,
+    /// leaving the replica itself alone
+    ///
+    /// Otherwise the replica counts as a source of truth while its transfer is registered. The
+    /// last other active replica can then be removed or deactivated, and aborting the transfer
+    /// discards this replica too, which leaves the shard without an active replica.
+    ///
+    /// Resharding transfers are kept, their destinations are activated as a part of resharding.
+    fn plan_abort_transfers_into_activated_replica(
+        &self,
+        context: &NodeContext,
+        collection: &str,
+        shard_id: ShardId,
+        peer_id: PeerId,
+        new_state: ReplicaState,
+    ) -> Actions {
+        // `ReshardingScaleDown` is both a transfer state and an active one
+        let is_transfer_state = new_state.is_partial_or_recovery() && !new_state.is_active();
+
+        if is_transfer_state
+            || !self.all_peers_at_version(&ABORT_TRANSFERS_INTO_ACTIVATED_REPLICA_FROM_VERSION)
+        {
+            return Actions::new();
+        }
+
+        let state = self.collection(collection).expect("collection exists");
+
+        let mut transfers: Vec<_> = state
+            .transfers
+            .iter()
+            .filter(|transfer| {
+                let to_shard_id = transfer.to_shard_id.unwrap_or(transfer.shard_id);
+                let is_destination = transfer.to == peer_id && to_shard_id == shard_id;
+                is_destination && !transfer.is_resharding()
+            })
+            .collect();
+
+        transfers.sort_by_key(|transfer| transfer_sort_key(transfer.key()));
+
+        transfers
+            .into_iter()
+            .flat_map(|transfer| {
+                self.plan_abort_transfer_record(
+                    context,
+                    collection.into(),
+                    transfer,
+                    AbortTransferScope {
+                        skip_replica: Some((shard_id, peer_id)),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn plan_update_peer_metadata(&self, peer_id: PeerId, metadata: &PeerMetadata) -> Actions {

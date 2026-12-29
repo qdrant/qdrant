@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use collection::collection_state::ShardInfo;
 use collection::operations::cluster_ops::ReshardingDirection;
 use collection::operations::config_diff::OptimizersConfigDiff;
+use collection::shards::replica_set;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
 use collection::shards::resharding::ReshardState;
 use collection::shards::transfer::{ShardTransfer, ShardTransferMethod, ShardTransferRestart};
@@ -855,5 +856,259 @@ fn prevent_unoptimized_diff() -> OptimizersConfigDiff {
     OptimizersConfigDiff {
         prevent_unoptimized: Some(true),
         ..optimizers_diff()
+    }
+}
+
+/// Shard 0 is replicated or moved from `PEER_ID` to `OTHER_PEER_ID`, both at the given version,
+/// then the destination is set `Active` while the transfer is registered.
+///
+/// `activate_shard` proposes this after a shard snapshot recovery on the destination.
+fn activate_transfer_destination(
+    version: &str,
+    sync: bool,
+) -> (ConsensusStateMachine, ShardTransfer, Vec<Action>) {
+    let transfer = shard_transfer(
+        PEER_ID,
+        OTHER_PEER_ID,
+        sync,
+        ShardTransferMethod::StreamRecords,
+    );
+
+    let mut machine = state_machine(transfer_state_at(version));
+    machine
+        .apply(&transfer_op(ShardTransferOperations::Start(
+            transfer.clone(),
+        )))
+        .expect("transfer start should be accepted");
+
+    let outcome = machine.apply(&set_replica_state_op(
+        0,
+        OTHER_PEER_ID,
+        ReplicaState::Active,
+        None,
+    ));
+
+    let Ok(Plan { actions, .. }) = outcome else {
+        panic!("activating a transfer destination should be accepted, got {outcome:?}");
+    };
+
+    (machine, transfer, actions)
+}
+
+fn shard_replicas(machine: &ConsensusStateMachine) -> &HashMap<PeerId, ReplicaState> {
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    &collection.shards[&0].replicas
+}
+
+fn activate_destination_action() -> Action {
+    Action::SetReplicaState {
+        collection: COLLECTION.into(),
+        shard_id: 0,
+        peer_id: OTHER_PEER_ID,
+        state: ReplicaState::Active,
+    }
+}
+
+#[test]
+fn activating_transfer_destination_aborts_transfer() {
+    for sync in [true, false] {
+        let (machine, transfer, actions) = activate_transfer_destination("1.21.1", sync);
+
+        // The abort neither marks the destination `Dead` nor removes it
+        let mut expected = abort_dropped_transfer_actions(&transfer);
+        expected.push(activate_destination_action());
+        assert_eq!(actions, expected);
+
+        let collection = machine.state().collection(COLLECTION).expect("collection");
+        assert!(collection.transfers.is_empty());
+        assert_eq!(
+            shard_replicas(&machine),
+            &HashMap::from([
+                (PEER_ID, ReplicaState::Active),
+                (OTHER_PEER_ID, ReplicaState::Active),
+            ]),
+        );
+    }
+}
+
+#[test]
+fn activating_transfer_destination_keeps_transfer_with_older_peer() {
+    // Peers before 1.21.1 keep the transfer registered, so upgraded peers must keep it too
+    let (machine, transfer, actions) = activate_transfer_destination("1.21.0", true);
+
+    assert_eq!(actions, [activate_destination_action()]);
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert_eq!(collection.transfers.iter().collect::<Vec<_>>(), [&transfer]);
+}
+
+/// A destination that moves between transfer states still belongs to its transfer
+#[test]
+fn transfer_destination_in_transfer_state_keeps_transfer() {
+    for replica_state in [
+        ReplicaState::Partial,
+        ReplicaState::Recovery,
+        ReplicaState::PartialSnapshot,
+        ReplicaState::ManualRecovery,
+    ] {
+        let transfer = shard_transfer(
+            PEER_ID,
+            OTHER_PEER_ID,
+            true,
+            ShardTransferMethod::StreamRecords,
+        );
+        let mut machine = state_machine(transfer_state_at("1.21.1"));
+        machine
+            .apply(&transfer_op(ShardTransferOperations::Start(
+                transfer.clone(),
+            )))
+            .expect("transfer start should be accepted");
+        machine
+            .apply(&set_replica_state_op(0, OTHER_PEER_ID, replica_state, None))
+            .expect("changing the transfer state should be accepted");
+
+        let collection = machine.state().collection(COLLECTION).expect("collection");
+        assert!(
+            collection.transfers.contains(&transfer),
+            "{replica_state:?} should keep the transfer registered",
+        );
+    }
+}
+
+/// Setting the source of a transfer `Active` again says nothing about the destination
+#[test]
+fn activating_transfer_source_keeps_transfer() {
+    let transfer = shard_transfer(
+        PEER_ID,
+        OTHER_PEER_ID,
+        true,
+        ShardTransferMethod::StreamRecords,
+    );
+    let mut machine = state_machine(transfer_state_at("1.21.1"));
+    machine
+        .apply(&transfer_op(ShardTransferOperations::Start(
+            transfer.clone(),
+        )))
+        .expect("transfer start should be accepted");
+    machine
+        .apply(&set_replica_state_op(
+            0,
+            PEER_ID,
+            ReplicaState::Active,
+            None,
+        ))
+        .expect("activating the source should be accepted");
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert!(collection.transfers.contains(&transfer));
+}
+
+/// An activated destination counts as a source of truth, so the old source may go away.
+/// That must not discard the destination through an abort of the transfer between them.
+#[test]
+fn activated_transfer_destination_outlives_source() {
+    let mut remove_source = UpdateCollectionOperation::new_empty(COLLECTION.into());
+    remove_source.set_shard_replica_changes(vec![replica_set::Change::Remove(0, PEER_ID)]);
+    let remove_source =
+        collection_meta_op(CollectionMetaOperations::UpdateCollection(remove_source));
+    let deactivate_source =
+        set_replica_state_op(0, PEER_ID, ReplicaState::Dead, Some(ReplicaState::Active));
+
+    for sync in [true, false] {
+        for operation in [&remove_source, &deactivate_source] {
+            let (mut machine, ..) = activate_transfer_destination("1.21.1", sync);
+            machine
+                .apply(operation)
+                .expect("the destination is another active replica");
+
+            assert_eq!(
+                shard_replicas(&machine).get(&OTHER_PEER_ID),
+                Some(&ReplicaState::Active),
+                "sync: {sync}, operation: {operation:?}",
+            );
+        }
+    }
+}
+
+/// The driver of the transfer may have proposed its abort before the activation was applied
+#[test]
+fn late_abort_leaves_activated_transfer_destination_alone() {
+    let (mut machine, transfer, _) = activate_transfer_destination("1.21.1", true);
+    machine
+        .apply(&set_replica_state_op(
+            0,
+            PEER_ID,
+            ReplicaState::Partial,
+            Some(ReplicaState::Active),
+        ))
+        .expect("the destination is another active replica");
+    let state = machine.state().clone();
+
+    let outcome = machine.apply(&transfer_op(ShardTransferOperations::Abort {
+        transfer: transfer.key(),
+        reason: "driver failed".into(),
+    }));
+
+    assert!(matches!(outcome, Err(StorageError::BadRequest { .. })));
+    assert_eq!(machine.state(), &state);
+}
+
+/// A later transfer between the same peers must not be registered next to the old one.
+/// Peers would then disagree on which of the two a transfer key refers to.
+#[test]
+fn start_after_activating_transfer_destination_registers_one_transfer() {
+    let (mut machine, ..) = activate_transfer_destination("1.21.1", true);
+    let next = shard_transfer(PEER_ID, OTHER_PEER_ID, false, ShardTransferMethod::Snapshot);
+    machine
+        .apply(&transfer_op(ShardTransferOperations::Start(next.clone())))
+        .expect("the old transfer should not block a new one");
+
+    let collection = machine.state().collection(COLLECTION).expect("collection");
+    assert_eq!(collection.transfers.iter().collect::<Vec<_>>(), [&next]);
+}
+
+#[test]
+fn activating_transfer_destination_is_replay_safe() {
+    for sync in [true, false] {
+        let mut setup = state_machine(transfer_state_at("1.21.1"));
+        setup
+            .apply(&transfer_op(ShardTransferOperations::Start(
+                shard_transfer(
+                    PEER_ID,
+                    OTHER_PEER_ID,
+                    sync,
+                    ShardTransferMethod::StreamRecords,
+                ),
+            )))
+            .expect("transfer start should be accepted");
+        let state = setup.state().clone();
+
+        let operation = set_replica_state_op(
+            0,
+            OTHER_PEER_ID,
+            ReplicaState::Active,
+            Some(ReplicaState::Partial),
+        );
+        let mut uncrashed = state_machine(state.clone());
+        let Plan { actions, .. } = uncrashed.apply(&operation).expect("activation accepted");
+        let goal = uncrashed.state();
+
+        for crash_after in 0..actions.len() {
+            let mut crashed = state.clone();
+            for action in &actions[..crash_after] {
+                crashed.apply_action(action);
+            }
+
+            let mut replay = state_machine(crashed);
+            replay
+                .apply(&operation)
+                .expect("replay of a partial activation should be accepted");
+            assert_eq!(
+                replay.state(),
+                goal,
+                "sync: {sync}, replay after {crash_after} of {} actions",
+                actions.len(),
+            );
+        }
     }
 }
