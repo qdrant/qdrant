@@ -100,9 +100,8 @@ pub trait Numericable: Num + PartialEq + PartialOrd + Copy + bytemuck::Pod + Sen
     fn max(self, b: Self) -> Self {
         if self > b { self } else { b }
     }
-    fn abs_diff(self, b: Self) -> Self {
-        if self > b { self - b } else { b - self }
-    }
+    /// Distance between two values, as `f64` because it may not fit in `Self`.
+    fn abs_diff(self, b: Self) -> f64;
 
     /// Convert a fractional `f64` range into an equivalent `Self`-typed range
     /// that preserves the original predicate for every value of `Self`.
@@ -135,8 +134,8 @@ impl Numericable for i64 {
     fn from_u128(x: u128) -> Self {
         x as i64
     }
-    fn abs_diff(self, b: Self) -> Self {
-        i64::abs_diff(self, b) as i64
+    fn abs_diff(self, b: Self) -> f64 {
+        i64::abs_diff(self, b) as f64
     }
 
     fn from_f64_range(range: Range<OrderedFloat<FloatPayloadType>>) -> Range<Self> {
@@ -167,6 +166,9 @@ impl Numericable for f64 {
     fn from_u128(x: u128) -> Self {
         x as Self
     }
+    fn abs_diff(self, b: Self) -> f64 {
+        (self - b).abs()
+    }
 }
 
 impl Numericable for u128 {
@@ -192,8 +194,8 @@ impl Numericable for u128 {
         x
     }
 
-    fn abs_diff(self, b: Self) -> Self {
-        u128::abs_diff(self, b)
+    fn abs_diff(self, b: Self) -> f64 {
+        u128::abs_diff(self, b) as f64
     }
 
     fn from_f64_range(range: Range<OrderedFloat<FloatPayloadType>>) -> Range<Self> {

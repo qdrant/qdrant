@@ -5,7 +5,7 @@ use common::types::PointOffsetType;
 use rand::prelude::SliceRandom;
 
 use crate::index::field_index::histogram::Histogram;
-use crate::index::field_index::numeric_point::Point;
+use crate::index::field_index::numeric_point::{Numericable, Point};
 use crate::index::field_index::tests::histogram_test_utils::print_results;
 use crate::index::field_index::tests::histogram_tests::{build_histogram, count_range};
 
@@ -214,4 +214,38 @@ fn test_min_estimate_excluded_duplicates() {
         let (min, _, _) = histogram.estimate(Unbounded, Excluded(value));
         assert!(min <= value as usize * 2000, "lt {value}: min {min}");
     }
+}
+
+/// The distance between two `i64` values may not fit in `i64`.
+#[test]
+fn test_estimate_full_i64_range() {
+    // 11 evenly spread values, few enough to share a single bucket
+    let step = i64::MAX / 5;
+    let points: Vec<_> = (-5..=5)
+        .zip(1..)
+        .map(|(i, idx)| Point::new(i * step, idx))
+        .collect();
+    let (histogram, points_index) = build_histogram(1000, 0.01, points);
+    assert_eq!(histogram.borders().len(), 2);
+
+    for i in 0..=5 {
+        let (from, to) = (-i * step, i * step);
+        let real = count_range(&points_index, from, to);
+        let (_, estimation, _) = histogram.estimate(Included(from), Included(to));
+        assert!(
+            real.abs_diff(estimation) <= 1,
+            "[{from}, {to}]: {estimation} estimated, {real} real",
+        );
+    }
+}
+
+#[test]
+fn test_abs_diff_does_not_overflow() {
+    let full_range = u64::MAX as f64;
+    assert_eq!(Numericable::abs_diff(i64::MIN, i64::MAX), full_range);
+    assert_eq!(Numericable::abs_diff(i64::MAX, i64::MIN), full_range);
+    // Neighbours that are equal once converted to `f64`
+    assert_eq!(Numericable::abs_diff(i64::MAX, i64::MAX - 1), 1.0);
+    assert_eq!(Numericable::abs_diff(u128::MAX - 1, u128::MAX), 1.0);
+    assert_eq!(Numericable::abs_diff(-1.5, 1.0), 2.5);
 }
