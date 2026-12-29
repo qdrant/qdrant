@@ -252,19 +252,34 @@ impl PointsInternal for RecordingRemote {
 
         // Writes are blocked if the transfer holds `update_lock` while it waits on us.
         //
-        // Only the first write is timed, it tells whether writes are blocked. If it goes through,
-        // `update_lock` is free and stays free until we respond, so the rest are written without
-        // a timeout. On a slow runner, `count` writes may take longer than `WRITE_BLOCKED_AFTER`
-        // even if they are not blocked.
+        // Check `update_lock` first so unlocked rounds never race a wall-clock timeout against
+        // slow CI disk/scheduler I/O (a false timeout after the first WAL append would leave a
+        // 1-op tail and trigger the locked round early). When the lock is held, still verify that
+        // a real `WaitUntil::Wal` write through the replica set blocks until `WRITE_BLOCKED_AFTER`.
         if waited && let Some((replica_set, count)) = &self.write_on_wait {
-            let done = tokio::time::timeout(WRITE_BLOCKED_AFTER, upsert_point(replica_set, 1000))
+            let done = if is_queue_proxy_update_locked(replica_set).await {
+                tokio::time::timeout(
+                    WRITE_BLOCKED_AFTER,
+                    upsert_point_with_wait(replica_set, 1000, WaitUntil::Wal),
+                )
                 .await
-                .is_ok();
-            if done {
-                for _ in 1..*count {
-                    upsert_point(replica_set, 1000).await;
+                .is_ok()
+            } else {
+                // Cap extra tail writes once `MAX_UNLOCKED_TAIL_ROUNDS` unlocked rounds have
+                // already run so a regression that never acquires `update_lock` fails the
+                // assertion cleanly instead of looping forever.
+                let already_done = self.writes_done.lock().len();
+                let writes =
+                    if already_done < crate::shards::queue_proxy_shard::MAX_UNLOCKED_TAIL_ROUNDS {
+                        *count
+                    } else {
+                        1
+                    };
+                for _ in 0..writes {
+                    upsert_point_with_wait(replica_set, 1000, WaitUntil::Wal).await;
                 }
-            }
+                true
+            };
             self.writes_done.lock().push(done);
         }
 
@@ -486,6 +501,7 @@ async fn test_queue_proxy_sends_large_tail_unlocked() {
     assert_eq!(*remote.writes_done.lock(), expected_writes);
 
     replica_set.revert_queue_proxy_local().await;
+    replica_set.stop_gracefully().await;
 }
 
 /// Serve `remote` on a local port, and return a remote shard that sends to it
@@ -519,6 +535,13 @@ async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {
     }
 }
 
+async fn is_queue_proxy_update_locked(replica_set: &ShardReplicaSet) -> bool {
+    match replica_set.local.read().await.deref() {
+        Some(Shard::QueueProxy(proxy)) => proxy.is_update_locked(),
+        _ => panic!("replica set must have a queue proxy shard"),
+    }
+}
+
 fn remote_shard() -> RemoteShard {
     RemoteShard::new(
         TEST_SHARD_ID,
@@ -529,6 +552,10 @@ fn remote_shard() -> RemoteShard {
 }
 
 async fn upsert_point(replica_set: &ShardReplicaSet, id: u64) {
+    upsert_point_with_wait(replica_set, id, WaitUntil::Visible).await;
+}
+
+async fn upsert_point_with_wait(replica_set: &ShardReplicaSet, id: u64, wait: WaitUntil) {
     let operation = OperationWithClockTag::from(CollectionUpdateOperations::PointOperation(
         PointOperations::UpsertPoints(PointInsertOperationsInternal::PointsList(vec![
             PointStructPersisted {
@@ -540,7 +567,7 @@ async fn upsert_point(replica_set: &ShardReplicaSet, id: u64) {
     ));
 
     replica_set
-        .update_local(operation, WaitUntil::Visible, None, false)
+        .update_local(operation, wait, None, false)
         .measured(AmbientContext::new())
         .await
         .expect("failed to upsert point")
