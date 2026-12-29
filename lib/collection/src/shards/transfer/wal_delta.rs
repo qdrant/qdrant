@@ -178,6 +178,16 @@ pub(super) async fn transfer_wal_delta(
             orphan_point_ids.len(),
         );
 
+        // Plunge all pending operations in update queue
+        // Accepted updates may be in our WAL before the delta start but not applied to segments
+        // yet, they must be applied before we read the points to overwrite
+        let Some(plunger) = replica_set.plunge_local_async().await? else {
+            return Err(CollectionError::service_error(format!(
+                "Shard {shard_id} cannot be plunged because it does not exist"
+            )));
+        };
+        plunger.await?;
+
         let orphan_point_ids: Vec<_> = orphan_point_ids.into_iter().collect();
 
         overwrite_points(&replica_set, &remote_shard, &orphan_point_ids, &progress)
@@ -294,3 +304,6 @@ async fn resolve_wal_delta(
         orphan_point_ids,
     })
 }
+
+#[cfg(test)]
+mod tests;
