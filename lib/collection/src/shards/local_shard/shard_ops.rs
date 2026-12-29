@@ -510,6 +510,10 @@ impl ShardOperation for LocalShard {
     }
 
     /// This call is rate limited by the read rate limiter.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "shard.local.query_batch", skip_all)
+    )]
     async fn query_batch(
         &self,
         requests: Arc<Vec<ShardQueryRequest>>,

@@ -208,6 +208,10 @@ impl ShardReplicaSet {
         }
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "shard.replica.query_batch", skip_all)
+    )]
     pub async fn query_batch(
         &self,
         requests: Arc<Vec<ShardQueryRequest>>,

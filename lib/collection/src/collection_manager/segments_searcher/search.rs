@@ -248,7 +248,11 @@ impl SearchContext<'_> {
         let shard_quantization = self.shard_quantization.clone();
         let timeout = self.remaining_timeout();
         let cpu_utilization = self.query_context.handoff().cpu_utilization();
+        #[cfg(feature = "tracing")]
+        let parent_span = tracing::Span::current();
         let handle = self.runtime_handle.spawn_blocking(move || {
+            #[cfg(feature = "tracing")]
+            let _entered = parent_span.enter();
             cpu_utilization.measure(|| {
                 let segment_query_context = query_context.get_segment_query_context();
                 search_in_segment(
@@ -373,6 +377,10 @@ impl SegmentsSearcher {
         (merged.scored, searches_to_rerun)
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "segments.search", skip_all)
+    )]
     pub async fn search(
         segments: LockedSegmentHolder,
         batch_request: Arc<CoreSearchRequestBatch>,
@@ -555,7 +563,11 @@ impl SegmentsSearcher {
                 let query_context = context.query_context.clone();
                 let timeout = context.remaining_timeout();
                 let cpu_utilization = context.query_context.handoff().cpu_utilization();
+                #[cfg(feature = "tracing")]
+                let parent_span = tracing::Span::current();
                 let handle = context.runtime_handle.spawn_blocking(move || {
+                    #[cfg(feature = "tracing")]
+                    let _entered = parent_span.enter();
                     cpu_utilization.measure(|| {
                         let segment_query_context = query_context.get_segment_query_context();
                         rescore_in_segment(

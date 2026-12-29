@@ -24,4 +24,5 @@ mod snapshot_shard_topology_test;
 mod sparse_idf_test;
 mod stale_shard_transfer_test;
 mod text_bm25_query_test;
+mod tracing_spans_test;
 mod wal_less_snapshot_clocks_test;

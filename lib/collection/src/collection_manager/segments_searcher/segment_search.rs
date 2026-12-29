@@ -49,6 +49,10 @@ pub(super) struct SegmentResult {
 /// * `segment_query_context` - Additional context for the search
 ///
 /// Returns the results of each request of the batch.
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "segment.search", level = "debug", skip_all)
+)]
 pub(super) fn search_in_segment(
     segment: LockedSegment,
     request: Arc<CoreSearchRequestBatch>,
