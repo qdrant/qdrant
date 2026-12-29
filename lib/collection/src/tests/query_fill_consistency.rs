@@ -2,7 +2,7 @@
 //! vectors. See <https://github.com/qdrant/qdrant/issues/12448>.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::ambient::{AmbientContext, AmbientFutureExt};
@@ -22,7 +22,7 @@ use shard::query::query_enum::QueryEnum;
 use shard::search::{CoreSearchRequest, CoreSearchRequestBatch};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
+use tokio::sync::{Barrier, RwLock};
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::operations::CollectionUpdateOperations;
@@ -234,10 +234,14 @@ async fn test_query_during_upserts() {
 
     let shard = Arc::new(shard);
     let done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(READERS + 1));
+    let reads_during_upserts = Arc::new(AtomicUsize::new(0));
     let readers: Vec<_> = (0..READERS)
         .map(|_| {
             let shard = shard.clone();
             let done = done.clone();
+            let start = start.clone();
+            let reads_during_upserts = reads_during_upserts.clone();
             tokio::spawn(async move {
                 let handle = AdaptiveSearchHandle::current_for_tests();
                 let request = Arc::new(vec![ShardQueryRequest {
@@ -252,6 +256,7 @@ async fn test_query_during_upserts() {
                     with_payload: WithPayloadInterface::Bool(true),
                     with_prefetch_scores: WithPrefetchScores::DISABLED,
                 }]);
+                start.wait().await;
                 while !done.load(Ordering::Relaxed) {
                     let mut responses = shard
                         .query_batch(request.clone(), &handle, None)
@@ -262,11 +267,15 @@ async fn test_query_during_upserts() {
                     assert_eq!(result.len(), 1);
                     assert_eq!(result[0].id, 1.into());
                     assert_consistent(&result[0]);
+                    if !done.load(Ordering::Relaxed) {
+                        reads_during_upserts.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
         })
         .collect();
 
+    start.wait().await;
     for i in 0..UPSERTS {
         let vector = if i % 2 == 0 { FAR } else { NEAR };
         upsert(&shard, vec![point(1, vector)]).await;
@@ -275,4 +284,5 @@ async fn test_query_during_upserts() {
     for reader in readers {
         reader.await.unwrap();
     }
+    assert_ne!(reads_during_upserts.load(Ordering::Relaxed), 0);
 }
