@@ -1780,3 +1780,364 @@ fn test_conditional_upsert_indexed_semantics_and_empty_should_duplicate_ids() {
         Some(payload_json! {"items": [{"k": 1}], "step": 1})
     );
 }
+
+#[test]
+fn test_conditional_upsert_duplicate_ids_match_sequential_requests() {
+    use std::str::FromStr;
+
+    use segment::data_types::index::{IntegerIndexParams, KeywordIndexParams};
+    use segment::types::{DateTimeWrapper, GeoBoundingBox, GeoPoint, MatchTextAny, Range};
+
+    let (dir_b, dir_s) = (
+        Builder::new().prefix("seg_batch").tempdir().unwrap(),
+        Builder::new().prefix("seg_seq").tempdir().unwrap(),
+    );
+    let _scope = ambient::test_guard();
+    let (mut batch_holder, mut seq_holder) = (SegmentHolder::default(), SegmentHolder::default());
+    batch_holder.add_new(empty_segment(dir_b.path()));
+    seq_holder.add_new(empty_segment(dir_s.path()));
+
+    let schemas = [
+        (
+            "items[].tag",
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+        ),
+        (
+            "items[].title",
+            PayloadFieldSchema::FieldParams(PayloadSchemaParams::Text(TextIndexParams {
+                phrase_matching: Some(false),
+                ..Default::default()
+            })),
+        ),
+        (
+            "pitems[].tag",
+            PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+                nested: Some("pitems[]".parse().unwrap()),
+                ..Default::default()
+            })),
+        ),
+        (
+            "n",
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Integer),
+        ),
+        (
+            "n_norng",
+            PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(IntegerIndexParams {
+                lookup: Some(true),
+                range: Some(false),
+                ..Default::default()
+            })),
+        ),
+        (
+            "n_nolookup",
+            PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(IntegerIndexParams {
+                lookup: Some(false),
+                range: Some(true),
+                ..Default::default()
+            })),
+        ),
+        ("f", PayloadFieldSchema::FieldType(PayloadSchemaType::Float)),
+        (
+            "ts",
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Datetime),
+        ),
+        ("loc", PayloadFieldSchema::FieldType(PayloadSchemaType::Geo)),
+        (
+            "offers[].title",
+            PayloadFieldSchema::FieldParams(PayloadSchemaParams::Text(TextIndexParams {
+                phrase_matching: Some(true),
+                nested: Some("offers[]".parse().unwrap()),
+                ..Default::default()
+            })),
+        ),
+    ];
+
+    let mut op = 1;
+    for (field, schema) in &schemas {
+        let path: JsonPath = field.parse().unwrap();
+        create_field_index(&batch_holder, op, &path, Some(schema)).unwrap();
+        create_field_index(&seq_holder, op, &path, Some(schema)).unwrap();
+        op += 1;
+    }
+
+    let vec4 = || VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]);
+    let nested = |key: &str, filter: Filter| {
+        Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
+            key: key.parse().unwrap(),
+            filter,
+        })))
+    };
+    let field_match =
+        |key: &str, m: Match| Condition::Field(FieldCondition::new_match(key.parse().unwrap(), m));
+    let text = |s: &str| {
+        Match::Text(MatchText {
+            text: s.to_string(),
+        })
+    };
+    let phrase = |s: &str| {
+        Match::Phrase(MatchPhrase {
+            phrase: s.to_string(),
+        })
+    };
+    let except_blocked = || {
+        field_match(
+            "tag",
+            Match::Except(MatchExcept {
+                except: AnyVariants::Strings(["blocked".to_string()].into_iter().collect()),
+            }),
+        )
+    };
+    let dt = |s: &str| DateTimeWrapper::from_str(s).unwrap();
+    let ge_1 = |k: &str| {
+        Condition::Field(FieldCondition::new_range(
+            k.parse().unwrap(),
+            Range::from_bounds_float(1.0..),
+        ))
+    };
+    let run = |holder: &SegmentHolder, op_num, points, condition| {
+        conditional_upsert(
+            holder,
+            op_num,
+            ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(points),
+                condition,
+                update_mode: Some(UpdateMode::Upsert),
+            },
+            None,
+        )
+        .unwrap();
+    };
+
+    let cases: Vec<(&str, segment::types::Payload, Filter, i64)> = vec![
+        // Bug 1: nested fallback vs per-element index
+        (
+            "kw_fallback",
+            payload_json! {"items": [{"tag": ["blocked", 7]}], "step": 1},
+            nested("items", Filter::new_must(except_blocked())),
+            2,
+        ),
+        (
+            "kw_per_elem",
+            payload_json! {"pitems": [{"tag": ["blocked", 7]}], "step": 1},
+            nested("pitems", Filter::new_must(except_blocked())),
+            1,
+        ),
+        (
+            "kw_mixed_fallback",
+            payload_json! {"pitems": [{"tag": ["blocked", 7], "other": 1}], "step": 1},
+            nested(
+                "pitems",
+                Filter {
+                    must: Some(vec![
+                        except_blocked(),
+                        field_match(
+                            "other",
+                            Match::Value(MatchValue {
+                                value: ValueVariants::Integer(1),
+                            }),
+                        ),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            2,
+        ),
+        // Bug 2: numeric/range indexes
+        (
+            "int_frac_skip",
+            payload_json! {"n": 1.5, "step": 1},
+            Filter::new_must_not(ge_1("n")),
+            2,
+        ),
+        (
+            "int_no_range_fb",
+            payload_json! {"n_norng": 1.5, "step": 1},
+            Filter::new_must_not(ge_1("n_norng")),
+            1,
+        ),
+        (
+            "int_no_lookup_rng",
+            payload_json! {"n_nolookup": 1.5, "step": 1},
+            Filter::new_must_not(ge_1("n_nolookup")),
+            2,
+        ),
+        (
+            "float_range",
+            payload_json! {"f": 1.5, "step": 1},
+            Filter::new_must(ge_1("f")),
+            2,
+        ),
+        (
+            "dt_micro_lt",
+            payload_json! {"ts": "2020-02-15T00:00:00.500001Z", "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_datetime_range(
+                "ts".parse().unwrap(),
+                Range::from_bounds(dt("2020-02-15T00:00:00.500002Z")..),
+            ))),
+            1,
+        ),
+        (
+            "dt_micro_eq",
+            payload_json! {"ts": "2020-02-15T00:00:00.500001Z", "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_datetime_range(
+                "ts".parse().unwrap(),
+                Range::from_bounds(dt("2020-02-15T00:00:00.500001Z")..),
+            ))),
+            2,
+        ),
+        (
+            "dt_float_range",
+            payload_json! {"ts": "2020-02-15T00:00:00.500001Z", "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_range(
+                "ts".parse().unwrap(),
+                Range::from_bounds_float(0.0..),
+            ))),
+            2,
+        ),
+        // Bug 3: per-element text index (`nested: "offers[]"`)
+        (
+            "txt_nested_split",
+            payload_json! {"offers": [{"title": "red"}, {"title": "blue"}], "step": 1},
+            Filter::new_must(field_match("offers[].title", text("red blue"))),
+            1,
+        ),
+        (
+            "txt_nested_same_arr",
+            payload_json! {"offers": [{"title": ["red", "blue"]}], "step": 1},
+            Filter::new_must(field_match("offers[].title", text("red blue"))),
+            2,
+        ),
+        (
+            "txt_nested_phrase_split",
+            payload_json! {"offers": [{"title": "red"}, {"title": "blue"}], "step": 1},
+            Filter::new_must(field_match("offers[].title", phrase("red blue"))),
+            1,
+        ),
+        (
+            "txt_nested_any",
+            payload_json! {"offers": [{"title": "red"}, {"title": "blue"}], "step": 1},
+            Filter::new_must(field_match(
+                "offers[].title",
+                Match::TextAny(MatchTextAny {
+                    text_any: "blue green".to_string(),
+                }),
+            )),
+            2,
+        ),
+        (
+            "txt_inside_nested",
+            payload_json! {"offers": [{"title": "red blue"}], "step": 1},
+            nested(
+                "offers",
+                Filter::new_must(field_match("title", text("red blue"))),
+            ),
+            2,
+        ),
+        // P1 #1: nested fallback full-text per-string + phrase regardless of phrase_matching=false
+        (
+            "fb_txt_split_arr",
+            payload_json! {"items": [{"title": ["red", "blue"]}], "step": 1},
+            nested(
+                "items",
+                Filter::new_must(field_match("title", text("red blue"))),
+            ),
+            1,
+        ),
+        (
+            "fb_phrase_no_pos_hit",
+            payload_json! {"items": [{"title": "red blue"}], "step": 1},
+            nested(
+                "items",
+                Filter::new_must(field_match("title", phrase("red blue"))),
+            ),
+            2,
+        ),
+        (
+            "fb_phrase_no_pos_split",
+            payload_json! {"items": [{"title": ["red", "blue"]}], "step": 1},
+            nested(
+                "items",
+                Filter::new_must(field_match("title", phrase("red blue"))),
+            ),
+            1,
+        ),
+        // P1 #2: primary index runs before NullIndex; NullIndex classifies [null, 1] as non-empty
+        (
+            "missing_int_rng_and_empty",
+            payload_json! {"step": 1},
+            Filter::new_must(Condition::Field(FieldCondition {
+                is_empty: Some(true),
+                ..FieldCondition::new_range("n".parse().unwrap(), Range::from_bounds_float(1.0..))
+            })),
+            1,
+        ),
+        (
+            "nested_null_array_is_empty",
+            payload_json! {"pitems": [{"tag": [null, 1]}], "step": 1},
+            nested(
+                "pitems",
+                Filter::new_must(Condition::Field(FieldCondition::new_is_empty(
+                    "tag".parse().unwrap(),
+                    true,
+                ))),
+            ),
+            1,
+        ),
+        // P2: GeoIndex rejects invalid lon=181 inside cross-dateline bbox
+        (
+            "geo_invalid_dateline",
+            payload_json! {"loc": {"lon": 181, "lat": 0}, "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_geo_bounding_box(
+                "loc".parse().unwrap(),
+                GeoBoundingBox {
+                    top_left: GeoPoint::new(170.0, 10.0).unwrap(),
+                    bottom_right: GeoPoint::new(-170.0, -10.0).unwrap(),
+                },
+            ))),
+            1,
+        ),
+    ];
+
+    let second = payload_json! {"step": 2};
+    for (idx, (name, first, condition, expected_step)) in cases.into_iter().enumerate() {
+        let id = 100 + idx as u64;
+        let p1 = PointStructPersisted {
+            id: id.into(),
+            vector: vec4(),
+            payload: Some(first.clone()),
+        };
+        let p2 = PointStructPersisted {
+            id: id.into(),
+            vector: vec4(),
+            payload: Some(second.clone()),
+        };
+
+        run(
+            &batch_holder,
+            op,
+            vec![p1.clone(), p2.clone()],
+            condition.clone(),
+        );
+        run(&seq_holder, op, vec![p1], condition.clone());
+        run(&seq_holder, op + 1, vec![p2], condition);
+        op += 2;
+
+        let (batched, sequential) = (
+            read_point_payload(&batch_holder, id),
+            read_point_payload(&seq_holder, id),
+        );
+        assert_eq!(
+            batched, sequential,
+            "case {name}: batched diverged from sequential"
+        );
+        assert_eq!(
+            batched,
+            Some(if expected_step == 2 {
+                second.clone()
+            } else {
+                first
+            }),
+            "case {name}: unexpected payload"
+        );
+    }
+}
