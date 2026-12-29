@@ -312,8 +312,32 @@ fn check_in_memory_filter_inner(
         Condition::Field(field_condition) => {
             check_in_memory_field_condition(field_condition, payload, indexed_fields, mode)
         }
-        Condition::IsEmpty(is_empty) => check_is_empty_condition(is_empty, payload),
-        Condition::IsNull(is_null) => check_is_null_condition(is_null, payload),
+        Condition::IsEmpty(is_empty) => {
+            let key = &is_empty.is_empty.key;
+            if mode != IndexCheckMode::NestedPayloadFallback && indexed_fields.contains_key(key) {
+                check_in_memory_field_condition(
+                    &FieldCondition::new_is_empty(key.clone(), true),
+                    payload,
+                    indexed_fields,
+                    mode,
+                )
+            } else {
+                check_is_empty_condition(is_empty, payload)
+            }
+        }
+        Condition::IsNull(is_null) => {
+            let key = &is_null.is_null.key;
+            if mode != IndexCheckMode::NestedPayloadFallback && indexed_fields.contains_key(key) {
+                check_in_memory_field_condition(
+                    &FieldCondition::new_is_null(key.clone(), true),
+                    payload,
+                    indexed_fields,
+                    mode,
+                )
+            } else {
+                check_is_null_condition(is_null, payload)
+            }
+        }
         Condition::HasId(has_id) => point_id.is_some_and(|id| has_id.has_id.contains(&id)),
         Condition::HasVector(hv) => has_vector.is_some_and(|check| check(&hv.has_vector)),
         Condition::Nested(nested) => {
@@ -550,13 +574,12 @@ fn dispatch_indexed_field_condition(
     let cond_range = field_condition.range.as_ref();
     let vals = eval.map(|(_, vals)| vals);
 
-    let primary = match schema.expand().as_ref() {
-        PayloadSchemaParams::Text(params) => {
-            let m = cond_match?;
-            if !matches!(m, Match::Text(_) | Match::TextAny(_) | Match::Phrase(_)) {
-                None
-            } else {
-                Some(eval.is_none_or(|(payload, field_values)| {
+    let expanded = schema.expand();
+    let primary = match expanded.as_ref() {
+        PayloadSchemaParams::Text(params) => cond_match
+            .filter(|m| matches!(m, Match::Text(_) | Match::TextAny(_) | Match::Phrase(_)))
+            .map(|m| {
+                eval.is_none_or(|(payload, field_values)| {
                     if mode == IndexCheckMode::TopLevel
                         && let Some(nested) = params.nested.as_ref()
                         && let array_key = nested.array_key()
@@ -573,9 +596,8 @@ fn dispatch_indexed_field_condition(
                             });
                     }
                     check_text_index_match(m, field_values, params)
-                }))
-            }
-        }
+                })
+            }),
         PayloadSchemaParams::Keyword(_) => {
             cond_match.and_then(|m| check_keyword_index_match(m, vals))
         }
@@ -625,16 +647,33 @@ fn dispatch_indexed_field_condition(
         },
     };
 
+    let eval_null = |check: &dyn Fn(&[&serde_json::Value]) -> bool| {
+        eval.is_none_or(|(payload, field_values)| {
+            if mode == IndexCheckMode::TopLevel
+                && let Some(nested) = expanded.nested()
+                && let array_key = nested.array_key()
+                && let Some(relative_path) = field_condition.key.strip_prefix(&array_key)
+            {
+                return payload
+                    .get_value(&array_key)
+                    .into_iter()
+                    .filter_map(|v| v.as_object())
+                    .any(|object| check(relative_path.value_get(object).as_slice()));
+            }
+            check(field_values)
+        })
+    };
+
     primary
         .or_else(|| {
             field_condition
                 .is_empty
-                .map(|expected| vals.is_none_or(|v| check_is_empty(v.iter().copied()) == expected))
+                .map(|expected| eval_null(&|v| check_is_empty(v.iter().copied()) == expected))
         })
         .or_else(|| {
             field_condition
                 .is_null
-                .map(|expected| vals.is_none_or(|v| check_is_null(v.iter().copied()) == expected))
+                .map(|expected| eval_null(&|v| check_is_null(v.iter().copied()) == expected))
         })
 }
 

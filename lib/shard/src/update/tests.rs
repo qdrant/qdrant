@@ -2096,6 +2096,70 @@ fn test_conditional_upsert_duplicate_ids_match_sequential_requests() {
             ))),
             1,
         ),
+        // Finding 1: text schema without `match` must still reach empty/null checks
+        (
+            "txt_nested_match_and_not_empty",
+            payload_json! {"offers": [{"title": ["red", "blue"]}], "step": 1},
+            nested(
+                "offers",
+                Filter {
+                    must: Some(vec![
+                        field_match("title", text("red blue")),
+                        Condition::Field(FieldCondition::new_is_empty(
+                            "title".parse().unwrap(),
+                            false,
+                        )),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            2,
+        ),
+        // Finding 2: top-level is_empty/is_null on nested schema with empty/absent outer array
+        (
+            "txt_nested_empty_array_is_empty",
+            payload_json! {"offers": [], "step": 1},
+            Filter::new_must(Condition::IsEmpty(segment::types::IsEmptyCondition::from(
+                "offers[].title".parse::<JsonPath>().unwrap(),
+            ))),
+            1,
+        ),
+        (
+            "txt_nested_absent_array_is_empty",
+            payload_json! {"step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_is_empty(
+                "offers[].title".parse().unwrap(),
+                true,
+            ))),
+            1,
+        ),
+        (
+            "txt_nested_absent_array_is_not_empty",
+            payload_json! {"step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_is_empty(
+                "offers[].title".parse().unwrap(),
+                false,
+            ))),
+            1,
+        ),
+        (
+            "txt_nested_split_elem_is_empty",
+            payload_json! {"offers": [{"title": "red"}, {}], "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_is_empty(
+                "offers[].title".parse().unwrap(),
+                true,
+            ))),
+            2,
+        ),
+        (
+            "kw_nested_empty_array_is_not_null",
+            payload_json! {"pitems": [], "step": 1},
+            Filter::new_must(Condition::Field(FieldCondition::new_is_null(
+                "pitems[].tag".parse().unwrap(),
+                false,
+            ))),
+            1,
+        ),
     ];
 
     let second = payload_json! {"step": 2};
@@ -2140,4 +2204,44 @@ fn test_conditional_upsert_duplicate_ids_match_sequential_requests() {
             "case {name}: unexpected payload"
         );
     }
+
+    // Three-copy chain (accept, accept, reject): copy 1 is accepted,
+    // copy 2 matches copy 1 and is accepted (overwriting with non-matching payload),
+    // so copy 3 fails against copy 2 and is rejected.
+    let chain_id = 500u64;
+    let chain_cond = Filter::new_must(field_match("offers[].title", text("red blue")));
+    let c1 = PointStructPersisted {
+        id: chain_id.into(),
+        vector: vec4(),
+        payload: Some(payload_json! {"offers": [{"title": ["red", "blue"]}], "step": 1}),
+    };
+    let c2 = PointStructPersisted {
+        id: chain_id.into(),
+        vector: vec4(),
+        payload: Some(payload_json! {"offers": [{"title": "red"}], "step": 2}),
+    };
+    let c3 = PointStructPersisted {
+        id: chain_id.into(),
+        vector: vec4(),
+        payload: Some(payload_json! {"step": 3}),
+    };
+    let expected_c2 = c2.payload.clone();
+    run(
+        &batch_holder,
+        op,
+        vec![c1.clone(), c2.clone(), c3.clone()],
+        chain_cond.clone(),
+    );
+    run(&seq_holder, op, vec![c1], chain_cond.clone());
+    run(&seq_holder, op + 1, vec![c2], chain_cond.clone());
+    run(&seq_holder, op + 2, vec![c3], chain_cond);
+    let (batched, sequential) = (
+        read_point_payload(&batch_holder, chain_id),
+        read_point_payload(&seq_holder, chain_id),
+    );
+    assert_eq!(
+        batched, sequential,
+        "case chain: batched diverged from sequential"
+    );
+    assert_eq!(batched, expected_c2, "case chain: unexpected payload");
 }
