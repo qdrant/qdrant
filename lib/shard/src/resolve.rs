@@ -343,6 +343,56 @@ mod tests {
     }
 
     #[test]
+    fn resolve_conditional_upsert_deduplicates_repeated_ids_sequentially() {
+        let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+        let _scope = ambient::test_guard();
+        let holder = build_holder(dir.path());
+
+        // InsertOnly with repeated new id 100 keeps only the first copy.
+        let insert_only = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPointsConditional(ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(vec![
+                    point(100, payload_json! {"color": "first"}),
+                    point(100, payload_json! {"color": "second"}),
+                ]),
+                condition: Filter::default(),
+                update_mode: Some(UpdateMode::InsertOnly),
+            }),
+        );
+        let resolved = resolve_operation(&holder, insert_only).unwrap();
+        let CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(points),
+        )) = resolved
+        else {
+            panic!("expected resolved PointsList");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].payload, Some(payload_json! {"color": "first"}));
+
+        // Upsert with update_filter on existing point 1 (color=["red"]):
+        // copy 1 changes color to "green", so copy 2 must not pass color=="red".
+        let filtered_upsert = CollectionUpdateOperations::PointOperation(
+            PointOperations::UpsertPointsConditional(ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(vec![
+                    point(1, payload_json! {"color": "green"}),
+                    point(1, payload_json! {"color": "blue"}),
+                ]),
+                condition: color_filter("red"),
+                update_mode: Some(UpdateMode::Upsert),
+            }),
+        );
+        let resolved = resolve_operation(&holder, filtered_upsert).unwrap();
+        let CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(points),
+        )) = resolved
+        else {
+            panic!("expected resolved PointsList");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].payload, Some(payload_json! {"color": "green"}));
+    }
+
+    #[test]
     fn resolve_set_payload_filter_to_points() {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let _scope = ambient::test_guard();

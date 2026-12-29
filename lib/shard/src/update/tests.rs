@@ -6,6 +6,7 @@ use common::ambient;
 use common::types::DeferredBehavior;
 use parking_lot::RwLock;
 use segment::common::operation_error::OperationError;
+use segment::data_types::index::TextIndexParams;
 use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use segment::entry::entry_point::SegmentEntry;
@@ -19,8 +20,10 @@ use segment::segment_constructor::simple_segment_constructor::{
     VECTOR1_NAME, VECTOR2_NAME, build_segment_with_two_named_vecs,
 };
 use segment::types::{
-    Condition, Distance, FieldCondition, Filter, Match, MatchValue, PayloadContainer as _,
-    PayloadFieldSchema, PayloadKeyType, PayloadSchemaType, PointIdType, ValueVariants,
+    AnyVariants, Condition, Distance, FieldCondition, Filter, HasVectorCondition, Match,
+    MatchExcept, MatchPhrase, MatchText, MatchValue, Nested, NestedCondition,
+    PayloadContainer as _, PayloadFieldSchema, PayloadKeyType, PayloadSchemaParams,
+    PayloadSchemaType, PointIdType, ValueVariants,
 };
 use tempfile::Builder;
 use uuid::Uuid;
@@ -30,15 +33,17 @@ use crate::fixtures::{
 };
 use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
 use crate::operations::point_ops::{
-    PointStructPersisted, PointStructRawPersisted, RawVectorsPersisted, VectorPersisted,
-    VectorStructPersisted,
+    BatchPersisted, BatchVectorStructPersisted, ConditionalInsertOperationInternal,
+    PointInsertOperationsInternal, PointStructPersisted, PointStructRawPersisted,
+    RawVectorsPersisted, UpdateMode, VectorPersisted, VectorStructPersisted,
 };
 use crate::segment_holder::{FlushMode, SegmentHolder};
 use crate::update::payload::PAYLOAD_OP_BATCH_SIZE;
 use crate::update::{
-    clear_payload_by_filter, create_field_index, delete_payload_by_filter, delete_points_by_filter,
-    delete_vectors_by_filter, overwrite_payload_by_filter, process_payload_operation, set_payload,
-    set_payload_by_filter, sync_points_raw, upsert_points, upsert_points_raw,
+    clear_payload_by_filter, conditional_upsert, create_field_index, delete_payload_by_filter,
+    delete_points_by_filter, delete_vectors_by_filter, overwrite_payload_by_filter,
+    process_payload_operation, set_payload, set_payload_by_filter, sync_points_raw, upsert_points,
+    upsert_points_raw,
 };
 
 #[test]
@@ -1157,4 +1162,621 @@ fn test_set_payload_refuses_too_deep_payload() {
             vec![&serde_json::json!(1)]
         );
     }
+}
+
+fn int_eq_filter(key: &str, value: i64) -> Filter {
+    Filter::new_must(Condition::Field(FieldCondition::new_match(
+        key.parse().unwrap(),
+        Match::Value(MatchValue {
+            value: ValueVariants::Integer(value),
+        }),
+    )))
+}
+
+fn str_eq_filter(key: &str, value: &str) -> Filter {
+    Filter::new_must(Condition::Field(FieldCondition::new_match(
+        key.parse().unwrap(),
+        Match::Value(MatchValue {
+            value: ValueVariants::String(value.to_string()),
+        }),
+    )))
+}
+
+fn read_point_payload(holder: &SegmentHolder, point_id: u64) -> Option<segment::types::Payload> {
+    for (_, seg) in holder.iter() {
+        let seg = seg.get().read();
+        if seg.has_point(point_id.into(), DeferredBehavior::WithDeferred) {
+            return Some(seg.payload(point_id.into()).unwrap());
+        }
+    }
+    None
+}
+
+#[test]
+fn test_conditional_upsert_insert_only_duplicate_ids() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    // PointsList: repeated new id keeps the first copy; repeated existing id is ignored.
+    let mut holder_list = SegmentHolder::default();
+    holder_list.add_new(build_segment_1(dir.path())); // points 1-5
+    conditional_upsert(
+        &holder_list,
+        100,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"source": "overwrite_existing_1"}),
+                },
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"source": "overwrite_existing_2"}),
+                },
+                PointStructPersisted {
+                    id: 100.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"source": "first"}),
+                },
+                PointStructPersisted {
+                    id: 100.into(),
+                    vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"source": "second"}),
+                },
+            ]),
+            condition: Filter::default(),
+            update_mode: Some(UpdateMode::InsertOnly),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder_list, 1),
+        Some(payload_json! {"color": ["red"]})
+    );
+    assert_eq!(
+        read_point_payload(&holder_list, 100),
+        Some(payload_json! {"source": "first"})
+    );
+
+    // PointsBatch: same sequential semantics for batch form.
+    let mut holder_batch = SegmentHolder::default();
+    holder_batch.add_new(build_segment_1(dir.path()));
+    conditional_upsert(
+        &holder_batch,
+        100,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsBatch(BatchPersisted {
+                ids: vec![1.into(), 100.into(), 100.into()],
+                vectors: BatchVectorStructPersisted::Single(vec![
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![0.0, 1.0, 0.0, 0.0],
+                ]),
+                payloads: Some(vec![
+                    Some(payload_json! {"source": "existing"}),
+                    Some(payload_json! {"source": "first"}),
+                    Some(payload_json! {"source": "second"}),
+                ]),
+            }),
+            condition: Filter::default(),
+            update_mode: Some(UpdateMode::InsertOnly),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder_batch, 1),
+        Some(payload_json! {"color": ["red"]})
+    );
+    assert_eq!(
+        read_point_payload(&holder_batch, 100),
+        Some(payload_json! {"source": "first"})
+    );
+}
+
+#[test]
+fn test_conditional_upsert_update_filter_duplicate_ids() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    // 1. Optimistic concurrency (PointsList, Upsert & UpdateOnly):
+    // existing point has rev=1; filter requires rev=1; copies write rev=2 then rev=3.
+    // Copy 2 must fail the filter against copy 1's state (rev=2), leaving rev=2.
+    for mode in [UpdateMode::Upsert, UpdateMode::UpdateOnly] {
+        let mut holder = SegmentHolder::default();
+        holder.add_new(empty_segment(dir.path()));
+        upsert_points(
+            &holder,
+            1,
+            &[PointStructPersisted {
+                id: 1.into(),
+                vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                payload: Some(payload_json! {"rev": 1}),
+            }],
+            None,
+        )
+        .unwrap();
+
+        conditional_upsert(
+            &holder,
+            2,
+            ConditionalInsertOperationInternal {
+                points_op: PointInsertOperationsInternal::PointsList(vec![
+                    PointStructPersisted {
+                        id: 1.into(),
+                        vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                        payload: Some(payload_json! {"rev": 2}),
+                    },
+                    PointStructPersisted {
+                        id: 1.into(),
+                        vector: VectorStructPersisted::Single(vec![0.0, 1.0, 0.0, 0.0]),
+                        payload: Some(payload_json! {"rev": 3}),
+                    },
+                ]),
+                condition: int_eq_filter("rev", 1),
+                update_mode: Some(mode),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read_point_payload(&holder, 1),
+            Some(payload_json! {"rev": 2}),
+            "mode={mode:?}"
+        );
+    }
+
+    // 2. PointsBatch form with optimistic concurrency + new point + sequential chain.
+    let mut holder = SegmentHolder::default();
+    holder.add_new(empty_segment(dir.path()));
+    upsert_points(
+        &holder,
+        1,
+        &[PointStructPersisted {
+            id: 10.into(),
+            vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+            payload: Some(payload_json! {"tag": "a", "step": 1}),
+        }],
+        None,
+    )
+    .unwrap();
+
+    // Filter requires tag == "a":
+    // - id 10 (existing tag="a"): step 2 (tag="a") applies, step 3 (tag="b") applies, step 4 skipped.
+    // - id 20 (new): step 1 (tag="b") inserts, step 2 fails tag=="a" and is skipped.
+    // - id 21 (new): step 1 (tag="a") inserts, step 2 matches tag=="a" and applies.
+    conditional_upsert(
+        &holder,
+        2,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsBatch(BatchPersisted {
+                ids: vec![
+                    10.into(),
+                    10.into(),
+                    10.into(),
+                    20.into(),
+                    20.into(),
+                    21.into(),
+                    21.into(),
+                ],
+                vectors: BatchVectorStructPersisted::Single(vec![vec![1.0, 0.0, 0.0, 0.0]; 7]),
+                payloads: Some(vec![
+                    Some(payload_json! {"tag": "a", "step": 2}),
+                    Some(payload_json! {"tag": "b", "step": 3}),
+                    Some(payload_json! {"tag": "a", "step": 4}),
+                    Some(payload_json! {"tag": "b", "step": 1}),
+                    Some(payload_json! {"tag": "a", "step": 2}),
+                    Some(payload_json! {"tag": "a", "step": 1}),
+                    Some(payload_json! {"tag": "b", "step": 2}),
+                ]),
+            }),
+            condition: str_eq_filter("tag", "a"),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 10),
+        Some(payload_json! {"tag": "b", "step": 3})
+    );
+    assert_eq!(
+        read_point_payload(&holder, 20),
+        Some(payload_json! {"tag": "b", "step": 1})
+    );
+    assert_eq!(
+        read_point_payload(&holder, 21),
+        Some(payload_json! {"tag": "b", "step": 2})
+    );
+}
+
+#[test]
+fn test_conditional_upsert_has_vector_filter_duplicate_ids() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut holder = SegmentHolder::default();
+    holder.add_new(build_segment_with_two_named_vecs(dir.path(), 4, 4, Distance::Dot).unwrap());
+
+    // Point 1 starts with VECTOR1_NAME.
+    let v1_only = || {
+        VectorStructPersisted::Named(HashMap::from([(
+            VECTOR1_NAME.to_owned(),
+            VectorPersisted::Dense(vec![1.0, 0.0, 0.0, 0.0]),
+        )]))
+    };
+    let v2_only = || {
+        VectorStructPersisted::Named(HashMap::from([(
+            VECTOR2_NAME.to_owned(),
+            VectorPersisted::Dense(vec![0.0, 1.0, 0.0, 0.0]),
+        )]))
+    };
+    upsert_points(
+        &holder,
+        1,
+        &[PointStructPersisted {
+            id: 1.into(),
+            vector: v1_only(),
+            payload: Some(payload_json! {"step": 0}),
+        }],
+        None,
+    )
+    .unwrap();
+
+    // Copy 1 matches HasVector(VECTOR1_NAME) and replaces the point with only VECTOR2_NAME.
+    // Copy 2 must now fail HasVector(VECTOR1_NAME) and be skipped.
+    conditional_upsert(
+        &holder,
+        2,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: v2_only(),
+                    payload: Some(payload_json! {"step": 1}),
+                },
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: v1_only(),
+                    payload: Some(payload_json! {"step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::HasVector(HasVectorCondition::from(
+                VECTOR1_NAME.to_owned(),
+            ))),
+            update_mode: Some(UpdateMode::UpdateOnly),
+        },
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_point_payload(&holder, 1),
+        Some(payload_json! {"step": 1})
+    );
+}
+
+#[test]
+fn test_conditional_upsert_custom_text_index_duplicate_ids() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut holder = SegmentHolder::default();
+    holder.add_new(empty_segment(dir.path()));
+
+    let text_params = TextIndexParams {
+        lowercase: Some(false),
+        ..Default::default()
+    };
+    create_field_index(
+        &holder,
+        1,
+        &"title".parse().unwrap(),
+        Some(&PayloadFieldSchema::FieldParams(PayloadSchemaParams::Text(
+            text_params,
+        ))),
+    )
+    .unwrap();
+
+    upsert_points(
+        &holder,
+        2,
+        &[PointStructPersisted {
+            id: 1.into(),
+            vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+            payload: Some(payload_json! {"title": "Alpha", "step": 0}),
+        }],
+        None,
+    )
+    .unwrap();
+
+    // Case-sensitive text index requires exact "Alpha":
+    // copy 1 changes title to lowercase "alpha", so copy 2 must NOT match "Alpha".
+    conditional_upsert(
+        &holder,
+        3,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"title": "alpha", "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 1.into(),
+                    vector: VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]),
+                    payload: Some(payload_json! {"title": "Beta", "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Field(FieldCondition::new_match(
+                "title".parse().unwrap(),
+                Match::Text(MatchText {
+                    text: "Alpha".to_string(),
+                }),
+            ))),
+            update_mode: Some(UpdateMode::UpdateOnly),
+        },
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_point_payload(&holder, 1),
+        Some(payload_json! {"title": "alpha", "step": 1})
+    );
+}
+
+#[test]
+fn test_conditional_upsert_indexed_semantics_and_empty_should_duplicate_ids() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut holder = SegmentHolder::default();
+    holder.add_new(empty_segment(dir.path()));
+
+    // 1. Text index with phrase_matching=false: phrase query must NOT match copy 2,
+    //    while Match::Text("red blue") MUST match array ["red", "blue"] across elements.
+    create_field_index(
+        &holder,
+        1,
+        &"title".parse().unwrap(),
+        Some(&PayloadFieldSchema::FieldParams(PayloadSchemaParams::Text(
+            TextIndexParams {
+                phrase_matching: Some(false),
+                ..Default::default()
+            },
+        ))),
+    )
+    .unwrap();
+    // 2. UUID index: case-insensitive UUID matching.
+    create_field_index(
+        &holder,
+        2,
+        &"uid".parse().unwrap(),
+        Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Uuid)),
+    )
+    .unwrap();
+    // 3. Keyword index: except ignores non-string elements in heterogeneous arrays.
+    create_field_index(
+        &holder,
+        3,
+        &"tag".parse().unwrap(),
+        Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+    )
+    .unwrap();
+
+    let uuid_lower = "550e8400-e29b-41d4-a716-446655440000";
+    let uuid_upper = "550E8400-E29B-41D4-A716-446655440000";
+    let single = || VectorStructPersisted::Single(vec![1.0, 0.0, 0.0, 0.0]);
+
+    // P1 #1: phrase_matching=false => new point written with "red blue", copy 2 skipped.
+    conditional_upsert(
+        &holder,
+        4,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 10.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"title": "red blue", "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 10.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"title": "red blue", "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Field(FieldCondition::new_match(
+                "title".parse().unwrap(),
+                Match::Phrase(MatchPhrase {
+                    phrase: "red blue".to_string(),
+                }),
+            ))),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 10),
+        Some(payload_json! {"title": "red blue", "step": 1})
+    );
+
+    // P1 #2: indexed text array ["red", "blue"] matches Match::Text("red blue") across elements.
+    conditional_upsert(
+        &holder,
+        5,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 11.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"title": ["red", "blue"], "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 11.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"title": "done", "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Field(FieldCondition::new_match(
+                "title".parse().unwrap(),
+                Match::Text(MatchText {
+                    text: "red blue".to_string(),
+                }),
+            ))),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 11),
+        Some(payload_json! {"title": "done", "step": 2})
+    );
+
+    // P1 #3a: UUID index matches uppercase UUID against lowercase filter.
+    conditional_upsert(
+        &holder,
+        6,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 12.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"uid": uuid_upper, "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 12.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"uid": uuid_upper, "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Field(FieldCondition::new_match(
+                "uid".parse().unwrap(),
+                Match::Value(MatchValue {
+                    value: ValueVariants::String(uuid_lower.to_string()),
+                }),
+            ))),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 12),
+        Some(payload_json! {"uid": uuid_upper, "step": 2})
+    );
+
+    // P1 #3b: Keyword index `except: ["blocked"]` ignores non-string 7 in ["blocked", 7].
+    conditional_upsert(
+        &holder,
+        7,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 13.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"tag": ["blocked", 7], "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 13.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"tag": "escaped", "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Field(FieldCondition::new_match(
+                "tag".parse().unwrap(),
+                Match::Except(MatchExcept {
+                    except: AnyVariants::Strings(["blocked".to_string()].into_iter().collect()),
+                }),
+            ))),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 13),
+        Some(payload_json! {"tag": ["blocked", 7], "step": 1})
+    );
+
+    // P1 #4: Top-level empty `should: Some([])` matches all (copy 2 overwrites copy 1),
+    // while `Nested` empty `should: Some([])` matches nothing (copy 2 skipped).
+    upsert_points(
+        &holder,
+        8,
+        &[PointStructPersisted {
+            id: 14.into(),
+            vector: single(),
+            payload: Some(payload_json! {"items": [{"k": 1}], "step": 0}),
+        }],
+        None,
+    )
+    .unwrap();
+    conditional_upsert(
+        &holder,
+        9,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 14.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"items": [{"k": 1}], "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 14.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"items": [{"k": 1}], "step": 2}),
+                },
+            ]),
+            condition: Filter {
+                should: Some(vec![]),
+                ..Default::default()
+            },
+            update_mode: Some(UpdateMode::UpdateOnly),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 14),
+        Some(payload_json! {"items": [{"k": 1}], "step": 2})
+    );
+
+    conditional_upsert(
+        &holder,
+        10,
+        ConditionalInsertOperationInternal {
+            points_op: PointInsertOperationsInternal::PointsList(vec![
+                PointStructPersisted {
+                    id: 15.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"items": [{"k": 1}], "step": 1}),
+                },
+                PointStructPersisted {
+                    id: 15.into(),
+                    vector: single(),
+                    payload: Some(payload_json! {"items": [{"k": 1}], "step": 2}),
+                },
+            ]),
+            condition: Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
+                key: "items".parse().unwrap(),
+                filter: Filter {
+                    should: Some(vec![]),
+                    ..Default::default()
+                },
+            }))),
+            update_mode: Some(UpdateMode::Upsert),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_point_payload(&holder, 15),
+        Some(payload_json! {"items": [{"k": 1}], "step": 1})
+    );
 }

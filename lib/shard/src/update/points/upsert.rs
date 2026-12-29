@@ -1,13 +1,17 @@
 //! Point upserts: plain, conditional and raw.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::RwLockWriteGuard;
 use segment::common::operation_error::{OperationError, OperationResult};
 use segment::data_types::named_vectors::NamedVectors;
 use segment::entry::entry_point::SegmentEntry;
-use segment::types::{Filter, Payload, PointIdType, SeqNumberType, VectorNameBuf};
+use segment::payload_storage::query_checker::check_in_memory_point_filter;
+use segment::types::{
+    Filter, Payload, PayloadFieldSchema, PayloadKeyType, PointIdType, SeqNumberType, VectorNameBuf,
+};
 use smallvec::SmallVec;
 
 use crate::operations::point_ops::{
@@ -79,27 +83,107 @@ pub(crate) fn retain_conditional_upsert_points(
     match update_mode {
         UpdateMode::Upsert => {
             // Default behavior: insert new points, update existing points that match the condition
-            let points_to_exclude = select_excluded_by_filter_ids(segments, point_ids, condition)?;
-            points_op.retain_point_ids(|idx| !points_to_exclude.contains(idx));
+            let points_to_exclude =
+                select_excluded_by_filter_ids(segments, point_ids, condition.clone())?;
+            retain_sequential_conditional_points(segments, points_op, &condition, |idx| {
+                !points_to_exclude.contains(idx)
+            });
         }
         UpdateMode::InsertOnly => {
-            // Only insert new points, skip all existing points entirely
+            // Only insert new points, skip all existing points and repeated IDs within the request
             let existing_points = segments.select_existing_points(point_ids);
-            points_op.retain_point_ids(|idx| !existing_points.contains(idx));
+            let mut seen = AHashSet::new();
+            points_op.retain_point_ids(|idx| !existing_points.contains(idx) && seen.insert(*idx));
         }
         UpdateMode::UpdateOnly => {
             // Only update existing points that match the condition, don't insert new points
             let points_to_exclude =
-                select_excluded_by_filter_ids(segments, point_ids.clone(), condition)?;
+                select_excluded_by_filter_ids(segments, point_ids.clone(), condition.clone())?;
             let existing_points = segments.select_existing_points(point_ids);
             // Keep only points that exist AND are not excluded by the condition
-            points_op.retain_point_ids(|idx| {
+            retain_sequential_conditional_points(segments, points_op, &condition, |idx| {
                 existing_points.contains(idx) && !points_to_exclude.contains(idx)
             });
         }
     }
 
     Ok(())
+}
+
+/// Retains points for `Upsert` / `UpdateOnly` conditional upserts using sequential semantics
+/// when the same point ID appears multiple times in a single request.
+///
+/// The first occurrence of an ID is checked against the pre-request segment state via
+/// `initially_allowed`. Any subsequent occurrence of a surviving ID is checked against the
+/// state written by that ID's latest surviving occurrence.
+fn retain_sequential_conditional_points(
+    segments: &SegmentHolder,
+    points_op: &mut PointInsertOperationsInternal,
+    condition: &Filter,
+    initially_allowed: impl Fn(&PointIdType) -> bool,
+) {
+    let len = points_op.len();
+    let mut seen_allowed = AHashSet::with_capacity(len);
+    let mut has_duplicate_allowed = false;
+    for i in 0..len {
+        let id = points_op.point_id_at(i);
+        if initially_allowed(&id) && !seen_allowed.insert(id) {
+            has_duplicate_allowed = true;
+            break;
+        }
+    }
+
+    if !has_duplicate_allowed {
+        points_op.retain_point_ids(initially_allowed);
+        return;
+    }
+
+    let indexed_fields = collect_indexed_fields(segments);
+    let empty_payload = Payload::default();
+    let mut keep = vec![false; len];
+    // Maps each surviving ID to the index of its latest applied occurrence.
+    let mut active: AHashMap<PointIdType, usize> = AHashMap::with_capacity(len);
+
+    for i in 0..len {
+        let id = points_op.point_id_at(i);
+        if !initially_allowed(&id) {
+            continue;
+        }
+        match active.get(&id).copied() {
+            None => {
+                keep[i] = true;
+                active.insert(id, i);
+            }
+            Some(prev_idx) => {
+                let prev_payload = points_op.payload_at(prev_idx).unwrap_or(&empty_payload);
+                let has_vector = |vector_name: &str| points_op.has_vector_at(prev_idx, vector_name);
+                if check_in_memory_point_filter(
+                    condition,
+                    id,
+                    prev_payload,
+                    &has_vector,
+                    &indexed_fields,
+                ) {
+                    keep[prev_idx] = false;
+                    keep[i] = true;
+                    active.insert(id, i);
+                }
+            }
+        }
+    }
+
+    points_op.retain_by_index(|idx| keep[idx]);
+}
+
+fn collect_indexed_fields(segments: &SegmentHolder) -> HashMap<PayloadKeyType, PayloadFieldSchema> {
+    let mut indexed_fields = HashMap::new();
+    for (_, segment) in segments.iter() {
+        let segment = segment.get().read();
+        for (key, schema) in segment.get_indexed_fields() {
+            indexed_fields.entry(key).or_insert(schema);
+        }
+    }
+    indexed_fields
 }
 
 pub fn conditional_upsert(

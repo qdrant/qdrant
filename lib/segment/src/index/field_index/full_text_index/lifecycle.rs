@@ -23,7 +23,7 @@ use crate::index::payload_config::IndexMutability;
 use crate::types::Memory;
 
 /// A point's tokens, as [`FullTextIndex::tokenize_document`] produces them.
-pub(super) struct DocumentTokens<'a> {
+pub(crate) struct DocumentTokens<'a> {
     pub tokens: Vec<Cow<'a, str>>,
     /// How many of `tokens` are sentinels that were inserted, rather than found in the text.
     sentinels: usize,
@@ -151,7 +151,7 @@ impl FullTextIndex {
     /// A stream made only of those sentinels is returned empty, so that an
     /// array whose values all tokenize to nothing is not a document, the same
     /// as a single value that tokenizes to nothing.
-    pub(super) fn tokenize_document<'a>(
+    pub(crate) fn tokenize_document<'a>(
         tokenizer: &'a Tokenizer,
         phrase_matching: bool,
         values: &'a [String],

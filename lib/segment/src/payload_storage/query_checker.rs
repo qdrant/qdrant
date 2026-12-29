@@ -8,20 +8,28 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use atomic_refcell::AtomicRefCell;
 use common::types::PointOffsetType;
+use uuid::Uuid;
 
 use crate::common::operation_error::OperationResult;
 use crate::common::utils::{IndexesMap, check_is_empty, check_is_null};
+use crate::data_types::index::TextIndexParams;
 use crate::id_tracker::{IdTrackerEnum, IdTrackerRead};
-use crate::index::field_index::FieldIndexRead;
+use crate::index::field_index::full_text_index::FullTextIndex;
+use crate::index::field_index::full_text_index::tokenizers::{Tokenizer, TokenizerTextKind};
+use crate::index::field_index::map_index::MapIndex;
+use crate::index::field_index::{FieldIndexRead, ValueIndexer};
 use crate::payload_storage::PayloadStorageRead;
 use crate::payload_storage::condition_checker::ValueChecker;
 use crate::payload_storage::payload_storage_enum::PayloadStorageEnum;
 use crate::types::{
-    Condition, FieldCondition, Filter, IsEmptyCondition, IsNullCondition, MinShould,
-    OwnedPayloadRef, Payload, PayloadContainer, PayloadKeyType, VectorNameBuf,
+    AnyVariants, Condition, FieldCondition, Filter, IntPayloadType, IsEmptyCondition,
+    IsNullCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchSubstring,
+    MatchText, MatchTextAny, MatchValue, MinShould, OwnedPayloadRef, Payload, PayloadContainer,
+    PayloadFieldSchema, PayloadKeyType, PayloadSchemaParams, PayloadSchemaType, PointIdType,
+    UuidIntType, ValueVariants, VectorNameBuf,
 };
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
@@ -247,6 +255,425 @@ where
     } else {
         // Fallback to regular condition check if there are no indexes for the field
         Ok(field_values.into_iter().any(|p| field_condition.check(p)))
+    }
+}
+
+/// Evaluates `filter` against an in-memory point that has not yet been written to a segment,
+/// mirroring `StructPayloadIndex` query semantics for the segment's indexed field schemas.
+pub fn check_in_memory_point_filter(
+    filter: &Filter,
+    point_id: PointIdType,
+    payload: &Payload,
+    has_vector: &dyn Fn(&str) -> bool,
+    indexed_fields: &HashMap<PayloadKeyType, PayloadFieldSchema>,
+) -> bool {
+    let schema_refs: AHashMap<PayloadKeyType, &PayloadFieldSchema> =
+        indexed_fields.iter().map(|(k, v)| (k.clone(), v)).collect();
+    check_in_memory_filter_inner(
+        filter,
+        Some(point_id),
+        payload,
+        Some(has_vector),
+        &schema_refs,
+        // Top-level empty `should: Some([])` is treated as unconstrained by `optimizer.rs`.
+        true,
+    )
+}
+
+fn check_in_memory_filter_inner(
+    filter: &Filter,
+    point_id: Option<PointIdType>,
+    payload: &impl PayloadContainer,
+    has_vector: Option<&dyn Fn(&str) -> bool>,
+    indexed_fields: &AHashMap<PayloadKeyType, &PayloadFieldSchema>,
+    empty_should_matches_all: bool,
+) -> bool {
+    let checker = |condition: &Condition| match condition {
+        Condition::Field(field_condition) => {
+            check_in_memory_field_condition(field_condition, payload, indexed_fields)
+        }
+        Condition::IsEmpty(is_empty) => check_is_empty_condition(is_empty, payload),
+        Condition::IsNull(is_null) => check_is_null_condition(is_null, payload),
+        Condition::HasId(has_id) => point_id.is_some_and(|id| has_id.has_id.contains(&id)),
+        Condition::HasVector(hv) => has_vector.is_some_and(|check| check(&hv.has_vector)),
+        Condition::Nested(nested) => {
+            let nested_path = nested.array_key();
+            let nested_fields: AHashMap<PayloadKeyType, &PayloadFieldSchema> = indexed_fields
+                .iter()
+                .filter_map(|(key, &schema)| key.strip_prefix(&nested_path).map(|k| (k, schema)))
+                .collect();
+            payload
+                .get_value(&nested_path)
+                .iter()
+                .filter_map(|value| value.as_object())
+                .any(|object| {
+                    check_in_memory_filter_inner(
+                        &nested.nested.filter,
+                        None,
+                        object,
+                        None,
+                        &nested_fields,
+                        // Inside `nested`, an empty `should: Some([])` matches no element
+                        // (matches `struct_payload_index::read_view::nested`).
+                        false,
+                    )
+                })
+        }
+        Condition::Slice(slice_condition) => {
+            point_id.is_some_and(|id| slice_condition.slice.check(id))
+        }
+        Condition::CustomIdChecker(cond) => point_id.is_some_and(|id| cond.0.check(id)),
+        Condition::ResolvedPoints(_) => false,
+        Condition::Filter(_) => unreachable!(),
+    };
+
+    check_filter_with_empty_should(&checker, filter, empty_should_matches_all)
+}
+
+fn check_filter_with_empty_should<F>(
+    checker: &F,
+    filter: &Filter,
+    empty_should_matches_all: bool,
+) -> bool
+where
+    F: Fn(&Condition) -> bool,
+{
+    let check_cond = |cond: &Condition| match cond {
+        Condition::Filter(sub) => {
+            check_filter_with_empty_should(checker, sub, empty_should_matches_all)
+        }
+        Condition::Field(_)
+        | Condition::IsEmpty(_)
+        | Condition::IsNull(_)
+        | Condition::HasId(_)
+        | Condition::HasVector(_)
+        | Condition::Slice(_)
+        | Condition::Nested(_)
+        | Condition::CustomIdChecker(_)
+        | Condition::ResolvedPoints(_) => checker(cond),
+    };
+
+    let should_ok = match &filter.should {
+        None => true,
+        Some(conditions) if conditions.is_empty() && empty_should_matches_all => true,
+        Some(conditions) => conditions.iter().any(check_cond),
+    };
+    let min_should_ok = match &filter.min_should {
+        None => true,
+        Some(MinShould {
+            conditions,
+            min_count,
+        }) => {
+            conditions
+                .iter()
+                .filter(|cond| check_cond(cond))
+                .take(*min_count)
+                .count()
+                == *min_count
+        }
+    };
+    let must_ok = filter
+        .must
+        .as_ref()
+        .is_none_or(|conditions| conditions.iter().all(check_cond));
+    let must_not_ok = filter
+        .must_not
+        .as_ref()
+        .is_none_or(|conditions| conditions.iter().all(|cond| !check_cond(cond)));
+
+    should_ok && min_should_ok && must_ok && must_not_ok
+}
+
+fn check_in_memory_field_condition(
+    field_condition: &FieldCondition,
+    payload: &impl PayloadContainer,
+    indexed_fields: &AHashMap<PayloadKeyType, &PayloadFieldSchema>,
+) -> bool {
+    let field_values = payload.get_value(&field_condition.key);
+    if field_values.is_empty() {
+        return field_condition.check_empty();
+    }
+
+    if let Some(&schema) = indexed_fields.get(&field_condition.key)
+        && let Some(indexed_result) =
+            check_field_condition_with_schema(field_condition, field_values.as_slice(), schema)
+    {
+        return indexed_result;
+    }
+
+    field_values.into_iter().any(|p| field_condition.check(p))
+}
+
+/// Evaluates `Match` conditions that a field index answers directly using the index's own
+/// value-extraction, normalization, and tokenization rules. Returns `None` when the index
+/// does not serve the condition and evaluation should fall back to payload `ValueChecker`.
+fn check_field_condition_with_schema(
+    field_condition: &FieldCondition,
+    field_values: &[&serde_json::Value],
+    schema: &PayloadFieldSchema,
+) -> Option<bool> {
+    let cond_match = field_condition.r#match.as_ref()?;
+    match schema {
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Text) => {
+            check_text_index_match(cond_match, field_values, &TextIndexParams::default())
+        }
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Text(params)) => {
+            check_text_index_match(cond_match, field_values, params)
+        }
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)
+        | PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(_)) => {
+            check_keyword_index_match(cond_match, field_values)
+        }
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Uuid)
+        | PayloadFieldSchema::FieldParams(PayloadSchemaParams::Uuid(_)) => {
+            check_uuid_index_match(cond_match, field_values)
+        }
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Integer) => {
+            check_integer_map_index_match(cond_match, field_values)
+        }
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(params))
+            if params.lookup.unwrap_or(true) =>
+        {
+            check_integer_map_index_match(cond_match, field_values)
+        }
+        PayloadFieldSchema::FieldType(PayloadSchemaType::Bool)
+        | PayloadFieldSchema::FieldParams(PayloadSchemaParams::Bool(_)) => match cond_match {
+            Match::Value(MatchValue {
+                value: ValueVariants::Bool(expected),
+            }) => Some(field_values.iter().any(|v| match v {
+                serde_json::Value::Bool(b) => b == expected,
+                serde_json::Value::Array(items) => {
+                    items.iter().any(|item| item.as_bool() == Some(*expected))
+                }
+                serde_json::Value::Null
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+                | serde_json::Value::Object(_) => false,
+            })),
+            Match::Value(MatchValue {
+                value: ValueVariants::String(_) | ValueVariants::Integer(_),
+            })
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_)
+            | Match::Prefix(_)
+            | Match::Substring(_)
+            | Match::Any(_)
+            | Match::Except(_) => None,
+        },
+        PayloadFieldSchema::FieldType(
+            PayloadSchemaType::Float | PayloadSchemaType::Geo | PayloadSchemaType::Datetime,
+        )
+        | PayloadFieldSchema::FieldParams(
+            PayloadSchemaParams::Integer(_)
+            | PayloadSchemaParams::Float(_)
+            | PayloadSchemaParams::Geo(_)
+            | PayloadSchemaParams::Datetime(_),
+        ) => None,
+    }
+}
+
+fn check_text_index_match(
+    cond_match: &Match,
+    field_values: &[&serde_json::Value],
+    params: &TextIndexParams,
+) -> Option<bool> {
+    enum TextQuery<'a> {
+        All(&'a str),
+        Any(&'a str),
+        Phrase(&'a str),
+    }
+
+    let query = match cond_match {
+        Match::Text(MatchText { text }) => TextQuery::All(text),
+        Match::TextAny(MatchTextAny { text_any }) => TextQuery::Any(text_any),
+        Match::Phrase(MatchPhrase { phrase }) => TextQuery::Phrase(phrase),
+        Match::Value(_)
+        | Match::Prefix(_)
+        | Match::Substring(_)
+        | Match::Any(_)
+        | Match::Except(_) => return None,
+    };
+
+    let phrase_matching = params.phrase_matching.unwrap_or(false);
+    if matches!(query, TextQuery::Phrase(_)) && !phrase_matching {
+        return Some(false);
+    }
+
+    let strings: Vec<String> = field_values
+        .iter()
+        .flat_map(|v| <FullTextIndex as ValueIndexer>::get_values(v))
+        .collect();
+    if strings.is_empty() {
+        return Some(false);
+    }
+
+    let tokenizer = Tokenizer::new_from_text_index_params(params);
+    let document = FullTextIndex::tokenize_document(&tokenizer, phrase_matching, &strings);
+    if document.tokens.is_empty() {
+        return Some(false);
+    }
+
+    let matched = match query {
+        TextQuery::All(text) => {
+            let mut query_tokens = Vec::new();
+            tokenizer.tokenize(TokenizerTextKind::Query, text, |t| {
+                query_tokens.push(t.into_owned());
+            });
+            if query_tokens.is_empty() {
+                false
+            } else {
+                let doc_set: AHashSet<&str> = document.tokens.iter().map(AsRef::as_ref).collect();
+                query_tokens.iter().all(|q| doc_set.contains(q.as_str()))
+            }
+        }
+        TextQuery::Any(text_any) => {
+            let mut query_tokens = AHashSet::new();
+            tokenizer.tokenize(TokenizerTextKind::Query, text_any, |t| {
+                query_tokens.insert(t.into_owned());
+            });
+            !query_tokens.is_empty()
+                && document
+                    .tokens
+                    .iter()
+                    .any(|t| query_tokens.contains(t.as_ref()))
+        }
+        TextQuery::Phrase(phrase) => {
+            let mut phrase_tokens = Vec::new();
+            tokenizer.tokenize(TokenizerTextKind::Phrase, phrase, |t| {
+                phrase_tokens.push(t.into_owned());
+            });
+            !phrase_tokens.is_empty()
+                && document.tokens.windows(phrase_tokens.len()).any(|window| {
+                    window
+                        .iter()
+                        .zip(&phrase_tokens)
+                        .all(|(doc, q)| doc.as_ref() == q.as_str())
+                })
+        }
+    };
+    Some(matched)
+}
+
+fn check_keyword_index_match(
+    cond_match: &Match,
+    field_values: &[&serde_json::Value],
+) -> Option<bool> {
+    let extract = || {
+        field_values
+            .iter()
+            .flat_map(|v| <MapIndex<str> as ValueIndexer>::get_values(v))
+    };
+    match cond_match {
+        Match::Value(MatchValue {
+            value: ValueVariants::String(expected),
+        }) => Some(extract().any(|s| s == *expected)),
+        Match::Prefix(MatchPrefix { prefix }) => Some(extract().any(|s| s.starts_with(prefix))),
+        Match::Substring(MatchSubstring { substring }) => {
+            Some(extract().any(|s| s.contains(substring)))
+        }
+        Match::Any(MatchAny {
+            any: AnyVariants::Strings(list),
+        }) => Some(extract().any(|s| list.contains(s.as_str()))),
+        Match::Except(MatchExcept {
+            except: AnyVariants::Strings(list),
+        }) => Some(extract().any(|s| !list.contains(s.as_str()))),
+        Match::Value(MatchValue {
+            value: ValueVariants::Integer(_) | ValueVariants::Bool(_),
+        })
+        | Match::Any(MatchAny {
+            any: AnyVariants::Integers(_),
+        })
+        | Match::Except(MatchExcept {
+            except: AnyVariants::Integers(_),
+        })
+        | Match::Text(_)
+        | Match::TextAny(_)
+        | Match::Phrase(_) => None,
+    }
+}
+
+fn check_uuid_index_match(cond_match: &Match, field_values: &[&serde_json::Value]) -> Option<bool> {
+    let extract = || {
+        field_values
+            .iter()
+            .flat_map(|v| <MapIndex<UuidIntType> as ValueIndexer>::get_values(v))
+    };
+    match cond_match {
+        Match::Value(MatchValue {
+            value: ValueVariants::String(expected),
+        }) => {
+            let expected = Uuid::parse_str(expected).ok()?.as_u128();
+            Some(extract().any(|u| u == expected))
+        }
+        Match::Any(MatchAny {
+            any: AnyVariants::Strings(list),
+        }) => {
+            let parsed: AHashSet<u128> = list
+                .iter()
+                .map(|s| Uuid::parse_str(s).ok().map(|u| u.as_u128()))
+                .collect::<Option<_>>()?;
+            Some(extract().any(|u| parsed.contains(&u)))
+        }
+        Match::Except(MatchExcept {
+            except: AnyVariants::Strings(list),
+        }) => {
+            let parsed: AHashSet<u128> = list
+                .iter()
+                .map(|s| Uuid::parse_str(s).ok().map(|u| u.as_u128()))
+                .collect::<Option<_>>()?;
+            Some(extract().any(|u| !parsed.contains(&u)))
+        }
+        Match::Value(MatchValue {
+            value: ValueVariants::Integer(_) | ValueVariants::Bool(_),
+        })
+        | Match::Any(MatchAny {
+            any: AnyVariants::Integers(_),
+        })
+        | Match::Except(MatchExcept {
+            except: AnyVariants::Integers(_),
+        })
+        | Match::Prefix(_)
+        | Match::Substring(_)
+        | Match::Text(_)
+        | Match::TextAny(_)
+        | Match::Phrase(_) => None,
+    }
+}
+
+fn check_integer_map_index_match(
+    cond_match: &Match,
+    field_values: &[&serde_json::Value],
+) -> Option<bool> {
+    let extract = || {
+        field_values
+            .iter()
+            .flat_map(|v| <MapIndex<IntPayloadType> as ValueIndexer>::get_values(v))
+    };
+    match cond_match {
+        Match::Value(MatchValue {
+            value: ValueVariants::Integer(expected),
+        }) => Some(extract().any(|n| n == *expected)),
+        Match::Any(MatchAny {
+            any: AnyVariants::Integers(list),
+        }) => Some(extract().any(|n| list.contains(&n))),
+        Match::Except(MatchExcept {
+            except: AnyVariants::Integers(list),
+        }) => Some(extract().any(|n| !list.contains(&n))),
+        Match::Value(MatchValue {
+            value: ValueVariants::String(_) | ValueVariants::Bool(_),
+        })
+        | Match::Any(MatchAny {
+            any: AnyVariants::Strings(_),
+        })
+        | Match::Except(MatchExcept {
+            except: AnyVariants::Strings(_),
+        })
+        | Match::Prefix(_)
+        | Match::Substring(_)
+        | Match::Text(_)
+        | Match::TextAny(_)
+        | Match::Phrase(_) => None,
     }
 }
 
