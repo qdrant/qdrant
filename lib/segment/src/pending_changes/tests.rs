@@ -12,8 +12,8 @@ use super::*;
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::vector_name_config::DenseVectorConfig;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
+use crate::entry::SnapshotEntry as _;
 use crate::entry::entry_point::SegmentEntry as _;
-use crate::entry::{ReadSegmentEntry as _, SnapshotEntry as _};
 use crate::segment_constructor::simple_segment_constructor::build_simple_segment;
 use crate::types::{Distance, PayloadFieldSchema, PayloadSchemaType};
 
@@ -533,8 +533,22 @@ fn test_recover_pending_changes() {
     assert!(!segment.delete_point(segment_version + 1, 2.into()).unwrap());
 }
 
+/// Contents of every file under `dir`, by path
+fn read_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(read_files(&path));
+        } else {
+            files.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
 #[test]
-fn test_recover_ignore_leaves_log_untouched() {
+fn test_recover_deletes_in_memory_leaves_files_untouched() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let mut segment = build_segment(dir.path());
     let segment_dir = segment.data_path();
@@ -548,28 +562,48 @@ fn test_recover_ignore_leaves_log_untouched() {
             operation_version: segment_version + 1,
         },
     );
-    pending_changes.flusher(segment_version + 1, None).unwrap()().unwrap();
+    // A delete older than the point it deletes: the point stays
+    pending_changes.register_delete_point(
+        3.into(),
+        ProxyDeletedPoint {
+            local_version: 0,
+            operation_version: 0,
+        },
+    );
+    pending_changes.register_index_change(
+        field("color"),
+        ProxyIndexChange::Create(keyword_schema(), segment_version + 2),
+    );
+    pending_changes.flusher(segment_version + 2, None).unwrap()().unwrap();
     let log_path = pending_changes.log_path().to_path_buf();
-    let log_len = fs::metadata(&log_path).unwrap().len();
     drop(pending_changes);
 
-    // Ignoring must neither touch the segment nor the log file
-    let recovered = recover_pending_changes(&mut segment, PersistedProxyChanges::Ignore).unwrap();
-    assert_eq!(recovered.replayed, 0);
+    segment.flush(true).unwrap();
+    let files = read_files(&segment_dir);
+
+    // Only the point is deleted, in memory: the segment keeps its version, so there is nothing to
+    // flush, and the files stay the same
+    let recovered =
+        recover_pending_changes(&mut segment, PersistedProxyChanges::DeletesInMemory).unwrap();
+    assert_eq!(recovered.replayed, 1);
     assert!(recovered.log_files.is_empty());
-    assert!(segment.has_point(2.into(), common::types::DeferredBehavior::VisibleOnly));
+    assert!(!segment.has_point(2.into(), common::types::DeferredBehavior::VisibleOnly));
+    assert!(segment.has_point(3.into(), common::types::DeferredBehavior::VisibleOnly));
+    assert!(!segment.get_indexed_fields().contains_key(&field("color")));
     assert_eq!(segment.version(), segment_version);
-    assert_eq!(fs::metadata(&log_path).unwrap().len(), log_len);
-    // The ignored log still holds changes missing in the segment files, so it is packed into
+    segment.flush(false).unwrap();
+    assert_eq!(read_files(&segment_dir), files);
+    // The log still holds changes missing in the segment files, so it is packed into
     // snapshots and listed in the segment manifest, which partial snapshot merges rely on
     assert_eq!(
         segment.visible_pending_changes_log_files(),
         vec![log_path.clone()],
     );
 
-    // A later replaying load still recovers the change
+    // A later replaying load still recovers all changes
     let recovered = recover_pending_changes(&mut segment, PersistedProxyChanges::Replay).unwrap();
-    assert_eq!(recovered.replayed, 1);
+    assert_eq!(recovered.replayed, 3);
+    assert!(segment.get_indexed_fields().contains_key(&field("color")));
     assert!(!segment.has_point(2.into(), common::types::DeferredBehavior::VisibleOnly));
     assert_eq!(recovered.log_files, vec![log_path.clone()]);
     // The log file removal is deferred to the caller, not done here

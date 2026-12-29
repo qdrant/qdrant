@@ -504,8 +504,9 @@ impl LocalShard {
                     // segment. The log files are only safe to remove once the segment durably
                     // persists past `recovered.ready_at`; that is deferred to a post-flush action
                     // registered once this segment has joined the holder, below.
-                    // Skipped when loading a mirror of another writer's segment files, such as a
-                    // recovered partial snapshot, which must not diverge from the writer's.
+                    // When loading a mirror of another writer's segment files, such as a recovered
+                    // partial snapshot, only point deletes are applied, and only in memory: the
+                    // files must not diverge from the writer's.
                     let recovered = segment::pending_changes::recover_pending_changes(
                         &mut segment,
                         persisted_proxy_changes,
