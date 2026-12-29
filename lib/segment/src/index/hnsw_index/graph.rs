@@ -15,7 +15,7 @@ use common::universal_io::{IoUringFile, IoUringFs};
 use itertools::Itertools as _;
 
 use super::entry_points::{EntryPoint, EntryPoints};
-use super::graph_layers::{GraphLayers, SearchAlgorithm, SearchEntry};
+use super::graph_layers::{GraphLayers, GraphSearchError, SearchAlgorithm, SearchEntry};
 use super::graph_layers_batched::GraphLayersBatched;
 use super::graph_links::{
     GraphLinks, GraphLinksFile, GraphLinksFormat, GraphLinksResidency, UpperReindexSource,
@@ -175,7 +175,10 @@ impl<S: UniversalRead> HnswGraph<S> {
         Ok(())
     }
 
-    pub fn search(&self, args: GraphSearchArgs<'_>) -> OperationResult<Vec<ScoredPointOffset>> {
+    pub fn search(
+        &self,
+        args: GraphSearchArgs<'_>,
+    ) -> Result<Vec<ScoredPointOffset>, GraphSearchError> {
         let GraphSearchArgs {
             top,
             ef,
@@ -190,7 +193,7 @@ impl<S: UniversalRead> HnswGraph<S> {
             SearchScorers::Regular(scorer) => scorer,
             SearchScorers::WithVectors(scorers) => scorers.links,
         };
-        let seeds_num = SEEDS_PER_EF * ef.max(top);
+        let seeds_num = SEEDS_PER_EF.saturating_mul(ef.max(top));
         let Some(entry) = self.get_entry_point(
             scorer,
             custom_entry_points,
@@ -236,11 +239,14 @@ impl<S: UniversalRead> HnswGraph<S> {
                         &entry,
                         streaming::WINDOW,
                         is_stopped,
-                    );
+                    )
+                    .map_err(GraphSearchError::from);
                 }
-                graph.search_with_vectors(
-                    top, ef, algorithm, *scorers, &entry, batch_size, is_stopped,
-                )
+                graph
+                    .search_with_vectors(
+                        top, ef, algorithm, *scorers, &entry, batch_size, is_stopped,
+                    )
+                    .map_err(GraphSearchError::from)
             }
         }
     }

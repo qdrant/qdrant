@@ -10,8 +10,10 @@ use common::universal_io::UniversalRead;
 
 use super::GraphLayersBatched;
 use super::helpers::{Link, admit_matches, pop_batch};
-use crate::common::operation_error::{OperationResult, check_process_stopped};
-use crate::index::hnsw_index::graph_layers::evenly_spaced;
+use crate::common::operation_error::{OperationError, check_process_stopped};
+use crate::index::hnsw_index::graph_layers::{
+    AcornTraversalBudget, GraphSearchError, evenly_spaced,
+};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::hnsw_index::search_context::SearchContext;
 
@@ -28,7 +30,7 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         links_batch_size: usize,
         is_stopped: &AtomicBool,
         arena: &mut stumpalo::Arena,
-    ) -> OperationResult<FixedLengthPriorityQueue<ScoredPointOffset>> {
+    ) -> Result<FixedLengthPriorityQueue<ScoredPointOffset>, GraphSearchError> {
         // See `GraphLayers::search_on_level_acorn` for the invariants of the
         // two visited lists.
         let mut hop1_visited_list = self.visited_pool.get(self.num_points());
@@ -39,6 +41,7 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
         // Limits are per every explored 1-hop or 2-hop neighbors, not total.
         let m = self.hnsw_m.level_m(level);
+        let mut budget = AcornTraversalBudget::new(ef, m, points_scorer.filters());
         let (hop1_limit, hop2_limit, capacity);
         if m != 0 {
             hop1_limit = m;
@@ -68,10 +71,16 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         let mut to_score = Vec::with_capacity(capacity);
         let mut to_explore = Vec::with_capacity(capacity);
         let mut tail_bridges = Vec::new();
+        let expand_deleted = !points_scorer.filters().has_payload_filter();
+        let bridge_batch_size = if expand_deleted {
+            links_batch_size
+        } else {
+            usize::MAX
+        };
 
         let mut round = 0;
         while pop_batch(&mut search_context, &mut batch, links_batch_size) {
-            check_process_stopped(is_stopped)?;
+            check_process_stopped(is_stopped).map_err(OperationError::from)?;
             trace::mark!("round {round} begin ({} points)", batch.len());
             round += 1;
 
@@ -83,7 +92,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
             self.links
                 .links(arena, &batch, level, |source_idx, links_iter| {
                     for (dest_idx, hop1) in links_iter.enumerate() {
-                        if !hop1_visited_list.check_and_update_visited(hop1) {
+                        // Without a payload filter, defer deduplication until admission.
+                        // Another source in this batch may still have quota for this link.
+                        let visited = if expand_deleted {
+                            hop1_visited_list.check(hop1)
+                        } else {
+                            hop1_visited_list.check_and_update_visited(hop1)
+                        };
+                        if !visited {
                             unchecked_links.push(Link {
                                 id: hop1,
                                 position: hop1_links.len() as u32,
@@ -127,12 +143,25 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 let mut matches = 0;
                 tail_bridges.clear();
                 for l in links {
-                    if matches == hop1_limit {
+                    if expand_deleted {
+                        // Deleted bridges are independent of the live-neighbor quota.
+                        if (l.is_match && matches == hop1_limit)
+                            || hop1_visited_list.check_and_update_visited(l.id)
+                        {
+                            continue;
+                        }
+                    } else if matches == hop1_limit {
                         hop1_visited_list.unvisit(l.id);
-                    } else if l.is_match {
+                        continue;
+                    }
+
+                    if l.is_match {
                         matches += 1;
                         to_score.push(l.id);
                     } else if (l.dest_idx as usize) < hop1_limit {
+                        if !budget.visit_deleted() {
+                            break;
+                        }
                         to_explore.push(l.id);
                     } else {
                         tail_bridges.push(l.id);
@@ -142,38 +171,85 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                     hop1_visited_list.unvisit(id);
                 }
                 for hop1 in evenly_spaced(&tail_bridges, hop1_tail_limit) {
+                    if !budget.visit_deleted() {
+                        break;
+                    }
                     hop1_visited_list.check_and_update_visited(hop1);
                     to_explore.push(hop1);
                 }
             }
 
-            // Collect 2-hop neighbors (neighbors of neighbors)
-            if !to_explore.is_empty() {
+            budget.check()?;
+
+            // Keep payload filtering two-hop; bypass chains of tombstones only when unfiltered.
+            let mut explored = 0;
+            while explored < to_explore.len() {
+                check_process_stopped(is_stopped).map_err(OperationError::from)?;
+                arena.reset();
+                let end = to_explore
+                    .len()
+                    .min(explored.saturating_add(bridge_batch_size));
+                let bridge_count = end - explored;
                 unchecked_links.clear();
-                self.links
-                    .links(arena, &to_explore, level, |position, links_iter| {
+                self.links.links(
+                    arena,
+                    &to_explore[explored..end],
+                    level,
+                    |position, links_iter| {
                         let position = position as u32;
                         for hop2 in links_iter {
+                            if !budget.visit_link() {
+                                break;
+                            }
+                            // A live point can exceed one bridge's quota but fit another's.
                             if !hop1_visited_list.check(hop2)
-                                && !hop2_visited_list.check_and_update_visited(hop2)
+                                && (expand_deleted
+                                    || !hop2_visited_list.check_and_update_visited(hop2))
                             {
                                 unchecked_links.push(Link { id: hop2, position });
                             }
                         }
-                    })?;
-
-                let n = points_scorer.filters().check_batched(
-                    &mut unchecked_links,
-                    Select::Matches,
-                    Rest::Discard,
+                    },
                 )?;
-                let (matches, _) = unchecked_links.split_at(n);
+                budget.check()?;
 
-                let quotas = arena.alloc_slice_fill_with(to_explore.len(), |_| hop2_limit);
-                admit_matches(matches, quotas, &mut hop2_visited_list, |id| {
-                    hop1_visited_list.check_and_update_visited(id);
-                    to_score.push(id);
-                });
+                let quotas = arena.alloc_slice_fill_with(bridge_count, |_| hop2_limit);
+                if expand_deleted {
+                    // Only deletion bits matter here. Check them in link order:
+                    // partitioning with Rest::Keep can move a tail link ahead of
+                    // an earlier live neighbor and consume its quota.
+                    for link in &unchecked_links {
+                        if points_scorer.filters().check_vector(link.id) {
+                            let quota = &mut quotas[link.position as usize];
+                            if *quota > 0 && !hop1_visited_list.check_and_update_visited(link.id) {
+                                *quota -= 1;
+                                to_score.push(link.id);
+                            }
+                        } else if !hop1_visited_list.check_and_update_visited(link.id) {
+                            if !budget.visit_deleted() {
+                                break;
+                            }
+                            to_explore.push(link.id);
+                        }
+                    }
+                    budget.check()?;
+                } else {
+                    let n = points_scorer.filters().check_batched(
+                        &mut unchecked_links,
+                        Select::Matches,
+                        Rest::Discard,
+                    )?;
+                    admit_matches(
+                        &unchecked_links[..n],
+                        quotas,
+                        &mut hop2_visited_list,
+                        |id| {
+                            hop1_visited_list.check_and_update_visited(id);
+                            to_score.push(id);
+                        },
+                    );
+                }
+                explored = end;
             }
 
             points_scorer

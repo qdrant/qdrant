@@ -7,7 +7,8 @@ use common::condition_checker::{ConditionChecker, Rest, Select};
 use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 use common::types::{PointOffsetType, ScoredPointOffset};
 
-use crate::common::operation_error::{OperationResult, check_process_stopped};
+use super::{AcornTraversalBudget, GraphSearchError};
+use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::common::utils::rev_range;
 use crate::index::hnsw_index::link_budget::{RankedLink, budget_end, link_budget};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
@@ -114,7 +115,7 @@ pub trait GraphLayersBase {
         ef: usize,
         points_scorer: &mut FilteredScorer,
         is_stopped: &AtomicBool,
-    ) -> OperationResult<FixedLengthPriorityQueue<ScoredPointOffset>> {
+    ) -> Result<FixedLengthPriorityQueue<ScoredPointOffset>, GraphSearchError> {
         // Each node in `hop1_visited_list` either:
         // a) Non-deleted node that going to be scored and added to
         //    `search_context` for further expansion. (or already added)
@@ -133,6 +134,7 @@ pub trait GraphLayersBase {
         // This is necessary to avoid over-scoring when there are many
         // additional graph links.
         let m = self.get_m(level);
+        let mut budget = AcornTraversalBudget::new(ef, m, points_scorer.filters());
         let (hop1_limit, hop2_limit, capacity);
         if m != 0 {
             hop1_limit = m;
@@ -152,9 +154,10 @@ pub trait GraphLayersBase {
         let mut to_score = Vec::with_capacity(capacity);
         let mut to_explore = Vec::with_capacity(capacity);
         let mut tail_bridges = Vec::new();
+        let expand_deleted = !points_scorer.filters().has_payload_filter();
 
         while let Some(candidate) = search_context.candidates.pop() {
-            check_process_stopped(is_stopped)?;
+            check_process_stopped(is_stopped).map_err(OperationError::from)?;
 
             if candidate.score < search_context.lower_bound() {
                 break;
@@ -175,12 +178,19 @@ pub trait GraphLayersBase {
                 }
 
                 if points_scorer.filters().check_vector(hop1) {
+                    // Payload links can still contain deleted bridges after the live quota.
+                    if to_score.len() >= hop1_limit {
+                        return ControlFlow::Continue(());
+                    }
                     hop1_visited_list.check_and_update_visited(hop1);
                     to_score.push(hop1);
-                    if to_score.len() >= hop1_limit {
+                    if !expand_deleted && to_score.len() >= hop1_limit {
                         return ControlFlow::Break(());
                     }
                 } else if is_head {
+                    if !budget.visit_deleted() {
+                        return ControlFlow::Break(());
+                    }
                     hop1_visited_list.check_and_update_visited(hop1);
                     to_explore.push(hop1);
                 } else {
@@ -188,17 +198,30 @@ pub trait GraphLayersBase {
                 }
                 ControlFlow::Continue(())
             });
+            budget.check()?;
             for hop1 in evenly_spaced(&tail_bridges, hop1_tail_limit) {
+                if !budget.visit_deleted() {
+                    break;
+                }
                 hop1_visited_list.check_and_update_visited(hop1);
                 to_explore.push(hop1);
             }
 
-            // Collect 2-hop neighbors (neighbors of neighbors)
-            for &hop1 in &to_explore {
-                check_process_stopped(is_stopped)?;
+            budget.check()?;
+
+            // Filtered ACORN stays two-hop. Without a payload predicate, continue through
+            // consecutive deleted nodes, which must never be scored.
+            let mut explored = 0;
+            while explored < to_explore.len() {
+                check_process_stopped(is_stopped).map_err(OperationError::from)?;
+                let hop1 = to_explore[explored];
+                explored += 1;
 
                 let total_limit = to_score.len().saturating_add(hop2_limit);
                 _ = self.try_for_each_link(hop1, level, |hop2| {
+                    if !budget.visit_link() {
+                        return ControlFlow::Break(());
+                    }
                     if hop1_visited_list.check(hop2)
                         || hop2_visited_list.check_and_update_visited(hop2)
                     {
@@ -206,14 +229,25 @@ pub trait GraphLayersBase {
                     }
 
                     if points_scorer.filters().check_vector(hop2) {
+                        if to_score.len() >= total_limit {
+                            hop2_visited_list.unvisit(hop2);
+                            return ControlFlow::Continue(());
+                        }
                         hop1_visited_list.check_and_update_visited(hop2);
                         to_score.push(hop2);
-                        if to_score.len() >= total_limit {
+                        if !expand_deleted && to_score.len() >= total_limit {
                             return ControlFlow::Break(());
                         }
+                    } else if expand_deleted {
+                        if !budget.visit_deleted() {
+                            return ControlFlow::Break(());
+                        }
+                        hop1_visited_list.check_and_update_visited(hop2);
+                        to_explore.push(hop2);
                     }
                     ControlFlow::Continue(())
                 });
+                budget.check()?;
             }
 
             points_scorer
