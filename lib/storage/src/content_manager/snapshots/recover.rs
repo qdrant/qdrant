@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use collection::collection::Collection;
 use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
-use collection::config::CollectionConfigInternal;
+use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
+use collection::operations::types::{Datatype, SparseIndexParams, SparseVectorParams};
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::check_shard_path;
 use collection::shards::replica_set::replica_set_state::{
@@ -14,6 +15,8 @@ use collection::shards::shard::{PeerId, ShardId};
 use common::ambient::AmbientFutureExt;
 use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
+use segment::data_types::modifier::Modifier;
+use segment::types::VectorNameBuf;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
@@ -158,6 +161,89 @@ async fn _do_recover_from_snapshot(
     .await
 }
 
+/// Check that a snapshot with the given params can be restored into an existing collection.
+fn check_params_compatible(
+    snapshot: &CollectionParams,
+    collection: &CollectionParams,
+) -> Result<(), StorageError> {
+    // List all fields, so that a new one can't be added without deciding whether to check it
+    #[expect(deprecated, reason = "`on_disk_payload` must be listed too")]
+    let CollectionParams {
+        vectors,
+        shard_number,
+        sparse_vectors,
+        // Not checked, the existing collection keeps its own values
+        sharding_method: _,
+        replication_factor: _,
+        write_consistency_factor: _,
+        read_fan_out_factor: _,
+        read_fan_out_delay_ms: _,
+        on_disk_payload: _,
+        payload: _,
+        id_tracker: _,
+    } = snapshot;
+
+    if vectors != &collection.vectors {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {vectors:?}",
+            collection.vectors,
+        )));
+    }
+
+    if !sparse_vectors_compatible(sparse_vectors.as_ref(), collection.sparse_vectors.as_ref()) {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection sparse vectors: {:?} Snapshot sparse vectors: {sparse_vectors:?}",
+            collection.sparse_vectors,
+        )));
+    }
+
+    if shard_number != &collection.shard_number {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {shard_number:?}",
+            collection.shard_number,
+        )));
+    }
+
+    Ok(())
+}
+
+/// Check that sparse vectors have the same names, modifiers and index datatypes.
+///
+/// Index tuning params are ignored, so that a snapshot taken before they were changed can still be
+/// restored. A missing config is the same as an empty one, and an omitted modifier or datatype is
+/// the same as its default.
+fn sparse_vectors_compatible(
+    snapshot: Option<&BTreeMap<VectorNameBuf, SparseVectorParams>>,
+    collection: Option<&BTreeMap<VectorNameBuf, SparseVectorParams>>,
+) -> bool {
+    let schema = |(name, params)| (name, sparse_vector_schema(params));
+
+    // `BTreeMap` iterates in key order, so equal maps yield equal sequences
+    snapshot
+        .into_iter()
+        .flatten()
+        .map(schema)
+        .eq(collection.into_iter().flatten().map(schema))
+}
+
+/// The part of sparse vector params that a snapshot must share with the collection.
+fn sparse_vector_schema(params: &SparseVectorParams) -> (Modifier, Datatype) {
+    let SparseVectorParams { index, modifier } = params;
+
+    let datatype = index.and_then(|index| {
+        #[expect(deprecated, reason = "`on_disk` must be listed to match all fields")]
+        let SparseIndexParams {
+            full_scan_threshold: _,
+            on_disk: _,
+            memory: _,
+            datatype,
+        } = index;
+        datatype
+    });
+
+    (modifier.unwrap_or_default(), datatype.unwrap_or_default())
+}
+
 /// Recover a collection from a snapshot that is already on this node.
 ///
 /// # Cancel safety
@@ -262,21 +348,7 @@ pub(super) async fn recover_from_snapshot_data(
 
     let state = collection.state().await;
 
-    // Check config compatibility
-    // Check vectors config
-    if snapshot_config.params.vectors != state.config.params.vectors {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {:?}",
-            state.config.params.vectors, snapshot_config.params.vectors
-        )));
-    }
-    // Check shard number
-    if snapshot_config.params.shard_number != state.config.params.shard_number {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {:?}",
-            state.config.params.shard_number, snapshot_config.params.shard_number
-        )));
-    }
+    check_params_compatible(&snapshot_config.params, &state.config.params)?;
 
     let is_manual_recovery_state_supported = toc
         .get_channel_service()
