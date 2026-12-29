@@ -70,6 +70,21 @@ pub enum Source {
     Prefetch(Box<MergePlan>),
 }
 
+impl MergePlan {
+    /// Index of the search whose results are the results of this plan as they are,
+    /// if it is one.
+    pub fn plain_search(&self) -> Option<usize> {
+        let Self {
+            sources,
+            rescore_stages,
+        } = self;
+        match (sources.as_slice(), rescore_stages) {
+            ([Source::SearchesIdx(idx)], None) => Some(*idx),
+            (_, None | Some(_)) => None,
+        }
+    }
+}
+
 impl Source {
     /// Whether the points of this source carry a meaningful score
     pub fn source_score(&self) -> SourceScore {

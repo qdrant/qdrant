@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::AHashMap;
@@ -5,11 +6,12 @@ use common::ambient;
 use common::ambient::hw;
 use common::types::DeferredBehavior;
 use segment::data_types::segment_record::SegmentRecordRaw;
-use segment::types::{Filter, PointIdType, WithPayload, WithVector};
+use segment::types::{Filter, PointIdType, ScoredPoint, WithPayload, WithVector};
 use shard::common::stopping_guard::StoppingGuard;
 use shard::count::count_distinct_sorted;
 use shard::retrieve::record_internal::RecordInternal;
 use shard::retrieve::retrieve_blocking::{retrieve_blocking, retrieve_raw_blocking};
+use shard::retrieve::retrieve_scored::retrieve_scored_blocking;
 use shard::segment_holder::locked::LockedSegmentHolder;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -58,6 +60,34 @@ impl SegmentsSearcher {
             }
         });
         Ok(AbortOnDropHandle::new(points).await??)
+    }
+
+    /// Retrieve records of search results, each from the copy of the point that was scored
+    ///
+    /// If that copy is gone since the search, the point won't be included in the output.
+    pub async fn retrieve_scored(
+        segments: LockedSegmentHolder,
+        points: Arc<Vec<ScoredPoint>>,
+        with_payload: WithPayload,
+        with_vector: WithVector,
+        runtime_handle: &AdaptiveSearchHandle,
+        timeout: Duration,
+    ) -> CollectionResult<AHashMap<PointIdType, RecordInternal>> {
+        let stopping_guard = StoppingGuard::new();
+        let is_stopped = stopping_guard.get_is_stopped();
+        let handoff = ambient::current();
+        let records = runtime_handle.spawn_blocking(move || {
+            let _scope = handoff.enter_guard();
+            retrieve_scored_blocking(
+                segments,
+                &points,
+                &with_payload,
+                &with_vector,
+                timeout,
+                &is_stopped,
+            )
+        });
+        Ok(AbortOnDropHandle::new(records).await??)
     }
 
     /// Byte-blob analogue of [`Self::retrieve`]: returns vectors as
