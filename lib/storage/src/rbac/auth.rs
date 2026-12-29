@@ -7,7 +7,7 @@ use crate::content_manager::errors::StorageError;
 /// Per-request authentication context.
 ///
 /// Wraps the [`Access`] RBAC object together with request metadata (remote IP,
-/// JWT `subject`, authentication method).  All access-check methods
+/// JWT subject, authentication method).  All access-check methods
 /// additionally emit structured audit log entries when the global audit logger
 /// is enabled.
 #[derive(Clone, Debug)]

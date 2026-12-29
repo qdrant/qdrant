@@ -165,7 +165,12 @@ pub struct AuditEvent {
     pub api: Option<String>,
     /// How the request was authenticated.
     pub auth_type: AuthType,
-    /// The `subject` field from the JWT (if any).
+    /// The JWT subject from the `sub` claim (or the legacy `subject` claim), if any.
+    /// When both claims are present, `sub` takes precedence.
+    ///
+    /// Tokens that set both claims to different values produce `sub` in audit
+    /// events after an upgrade. Search for both identifiers to find earlier
+    /// events written with the legacy `subject` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     /// Remote IP address of the client.
