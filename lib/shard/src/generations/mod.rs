@@ -74,40 +74,36 @@ pub struct ShardGenerations(Vec<Generation>);
 
 impl ShardGenerations {
     /// A single new generation, starting at `version`.
-    ///
-    /// For a shard whose history isn't known, such as one created before generations existed.
     pub fn new_at(version: SeqNumberType) -> Self {
         Self(vec![Generation::new(version)])
     }
 
     /// Loads the generations of the shard at `shard_path`, or starts a new list, which is saved.
     ///
-    /// Where the new list starts depends on why there is no list:
+    /// A shard has no list if it was created before generations existed, or if its file is lost or
+    /// can't be loaded. The new generation starts at 0, so it claims all of the shard's data under
+    /// an id no other shard has, and the next partial snapshot sync, from or to this shard,
+    /// copies the whole shard.
     ///
-    /// - No file, or an empty list: the shard was created before generations existed. Its
-    ///   generation starts at its current `version`, so it's empty and its history stays unknown:
-    ///   a partial snapshot keeps the reader's manifest as is, see
-    ///   `SnapshotManifest::for_partial_snapshot`. A deleted file can't be told apart from this.
-    /// - A file that can't be loaded: the shard's history is lost. Its generation starts at 0,
-    ///   so it claims all of the shard's data under an id no other shard has, and the next
-    ///   partial snapshot sync, from or to this shard, copies the whole shard.
+    /// If it started at the shard's current version, it would be empty and left out of the
+    /// [visible](Self::visible) list. The shard would then report no history until its next
+    /// update, and so would read replicas that recover its snapshots.
     ///
     /// Never fails: if the list can't be saved, the shard still loads with it, and the next load
     /// starts another one.
-    pub fn load_or_create_at(shard_path: &Path, version: SeqNumberType) -> Self {
+    pub fn load_or_create(shard_path: &Path) -> Self {
         let path = generations_path(shard_path);
 
-        let start = match Self::load(shard_path) {
+        match Self::load(shard_path) {
             Ok(Some(generations)) => return generations,
 
             Ok(None) => {
                 log::warn!(
-                    "Starting a new shard generation at version {version}, history unknown: \
-                    {} does not exist or has no generations",
+                    "Starting a new shard generation at version 0, \
+                     the next partial snapshot sync copies the whole shard: \
+                     {} does not exist or has no generations",
                     path.display(),
                 );
-
-                version
             }
 
             Err(err) => {
@@ -115,12 +111,10 @@ impl ShardGenerations {
                     "Starting a new shard generation at version 0, \
                      the next partial snapshot sync copies the whole shard: {err}",
                 );
-
-                0
             }
-        };
+        }
 
-        let generations = Self::new_at(start);
+        let generations = Self::new_at(0);
 
         if let Err(err) = generations.save(shard_path) {
             log::warn!(
@@ -164,7 +158,7 @@ impl ShardGenerations {
     /// history.
     ///
     /// A snapshot without a list, from an older version, doesn't come here: the recovered shard
-    /// starts a fresh list when it's loaded, see [`Self::load_or_create_at`].
+    /// starts a fresh list when it's loaded, see [`Self::load_or_create`].
     #[must_use]
     pub fn recovered(source: &Self, version: SeqNumberType) -> Self {
         let mut generations = source.visible(version);
