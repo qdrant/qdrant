@@ -2,9 +2,14 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
 
 use fs_err::File;
 use memmap2::{MmapMut, MmapOptions};
+
+#[cfg(test)]
+pub(crate) type FlushHook = Box<dyn FnMut(usize, usize) -> Result<()> + Send>;
 
 /// ported from https://github.com/danburkert/memmap-rs in version 0.5.2
 ///
@@ -16,6 +21,8 @@ pub struct MmapViewSync {
     inner: Arc<UnsafeCell<MmapMut>>,
     offset: usize,
     len: usize,
+    #[cfg(test)]
+    pub(crate) hook: Arc<Mutex<Option<FlushHook>>>,
 }
 
 impl MmapViewSync {
@@ -63,17 +70,23 @@ impl MmapViewSync {
             inner,
             offset: self_offset,
             len: self_len,
+            #[cfg(test)]
+            hook,
         } = self;
         Ok((
             MmapViewSync {
                 inner: inner.clone(),
                 offset: self_offset,
                 len: offset,
+                #[cfg(test)]
+                hook: Arc::clone(&hook),
             },
             MmapViewSync {
                 inner,
                 offset: self_offset + offset,
                 len: self_len - offset,
+                #[cfg(test)]
+                hook,
             },
         ))
     }
@@ -120,6 +133,10 @@ impl MmapViewSync {
     /// map view are guaranteed to be durably stored. The file's metadata (including last
     /// modification timestamp) may not be updated.
     pub fn flush(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(h) = &mut *self.hook.lock().unwrap_or_else(PoisonError::into_inner) {
+            h(self.offset, self.len)?;
+        }
         self.inner().flush_range(self.offset, self.len)
     }
 
@@ -156,6 +173,8 @@ impl MmapViewSync {
             inner: self.inner.clone(),
             offset: self.offset,
             len: self.len,
+            #[cfg(test)]
+            hook: Arc::clone(&self.hook),
         }
     }
 }
@@ -168,6 +187,8 @@ impl From<MmapMut> for MmapViewSync {
             inner: Arc::new(UnsafeCell::new(mmap)),
             offset: 0,
             len,
+            #[cfg(test)]
+            hook: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -178,6 +199,8 @@ impl fmt::Debug for MmapViewSync {
             offset,
             len,
             inner: _,
+            #[cfg(test)]
+                hook: _,
         } = self;
         f.debug_struct("MmapViewSync")
             .field("offset", offset)

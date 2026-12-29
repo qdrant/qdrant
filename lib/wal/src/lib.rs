@@ -3,6 +3,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::{fmt, mem, ops, result, thread};
 
 use fs_err as fs;
@@ -10,6 +11,7 @@ use fs_err::File;
 use log::{debug, info, trace};
 pub use segment::{Entry, Segment};
 
+use crate::segment::{FlushError, FlushTracker};
 use crate::segment_creator::SegmentCreatorV2;
 
 mod mmap_view_sync;
@@ -92,6 +94,26 @@ pub struct Wal {
     /// Tracks the flush status of recently closed segments between user calls
     /// to `Wal::flush`.
     flush: Option<thread::JoinHandle<Result<()>>>,
+
+    /// Sticky fatal flush error recorded after any segment flush fails.
+    flush_failed: Arc<Mutex<Option<FlushError>>>,
+}
+
+enum ClosedFlushWait {
+    Handle(thread::JoinHandle<Result<()>>),
+    Tracker(Arc<FlushTracker>),
+}
+
+fn record_flush_error(slot: &Mutex<Option<FlushError>>, err: &Error) {
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(|| FlushError::from_io_error(err));
+}
+
+fn join_flush_handle(flush: thread::JoinHandle<Result<()>>) -> Result<()> {
+    flush
+        .join()
+        .map_err(|err| Error::other(format!("wal flush thread panicked: {err:?}")))?
 }
 
 impl Wal {
@@ -257,21 +279,63 @@ impl Wal {
             dir,
             path,
             flush: None,
+            flush_failed: Arc::new(Mutex::new(None)),
         };
         info!("{wal:?}: opened");
         Ok(wal)
     }
 
+    fn check_healthy(&self) -> Result<()> {
+        let mut failed = self
+            .flush_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = failed.as_ref() {
+            return Err(err.to_io_error());
+        }
+        if let Some(err) = self.open_segment.segment.flush_error().or_else(|| {
+            self.closed_segments
+                .last()
+                .and_then(|last_closed| last_closed.segment.flush_error())
+        }) {
+            return Err(failed.insert(err).to_io_error());
+        }
+        Ok(())
+    }
+
+    fn join_closed_flush(&mut self) -> Result<()> {
+        if let Some(err) = self
+            .flush_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Err(err.to_io_error());
+        }
+        let res = if let Some(flush) = self.flush.take() {
+            join_flush_handle(flush)
+        } else if let Some(last_closed) = self.closed_segments.last() {
+            last_closed.segment.wait_flush_complete()
+        } else {
+            Ok(())
+        };
+        res.inspect_err(|err| record_flush_error(&self.flush_failed, err))
+    }
+
+    fn wait_open_flush(&self) -> Result<()> {
+        self.open_segment
+            .segment
+            .wait_flush_complete()
+            .inspect_err(|err| record_flush_error(&self.flush_failed, err))
+    }
+
     fn retire_open_segment(&mut self) -> Result<()> {
         trace!("{self:?}: retiring open segment");
+        self.join_closed_flush()?;
+        self.wait_open_flush()?;
+
         let mut segment = self.creator.next()?;
         mem::swap(&mut self.open_segment, &mut segment);
-
-        if let Some(flush) = self.flush.take() {
-            flush
-                .join()
-                .map_err(|err| Error::other(format!("wal flush thread panicked: {err:?}")))??;
-        };
 
         self.flush = Some(segment.segment.flush_async());
 
@@ -296,26 +360,71 @@ impl Wal {
         T: ops::Deref<Target = [u8]>,
     {
         trace!("{:?}: appending entry of length {}", self, entry.len());
+        self.check_healthy()?;
         if !self.open_segment.segment.sufficient_capacity(entry.len()) {
             if !self.open_segment.segment.is_empty() {
                 self.retire_open_segment()?;
             }
-            self.open_segment.segment.ensure_capacity(entry.len())?;
+            self.open_segment
+                .segment
+                .ensure_capacity(entry.len())
+                .inspect_err(|err| {
+                    if self.open_segment.segment.flush_error().is_some() {
+                        record_flush_error(&self.flush_failed, err);
+                    }
+                })?;
         }
 
-        Ok(self.open_segment_start_index()
-            + self.open_segment.segment.append(entry).unwrap() as u64)
+        let Some(index) = self.open_segment.segment.append(entry) else {
+            // A concurrent `flush_async` may have poisoned the open segment
+            // after `check_healthy()` above.
+            self.check_healthy()?;
+            unreachable!("open segment must have sufficient capacity for entry");
+        };
+
+        Ok(self.open_segment_start_index() + index as u64)
     }
 
     pub fn flush_open_segment(&mut self) -> Result<()> {
         trace!("{self:?}: flushing open segments");
-        self.open_segment.segment.flush()?;
-        Ok(())
+        self.join_closed_flush()?;
+        self.open_segment
+            .segment
+            .flush()
+            .inspect_err(|err| record_flush_error(&self.flush_failed, err))
     }
 
     pub fn flush_open_segment_async(&mut self) -> thread::JoinHandle<Result<()>> {
         trace!("{self:?}: flushing open segments");
-        self.open_segment.segment.flush_async()
+        let open_flush = match self.check_healthy().and_then(|()| {
+            self.open_segment
+                .segment
+                .prepare_flush_async()
+                .inspect_err(|err| record_flush_error(&self.flush_failed, err))
+        }) {
+            Ok(pending) => pending,
+            Err(err) => return thread::spawn(move || Err(err)),
+        };
+        let closed_wait = match self.flush.take() {
+            Some(handle) => Some(ClosedFlushWait::Handle(handle)),
+            None => self
+                .closed_segments
+                .last()
+                .map(|last_closed| ClosedFlushWait::Tracker(last_closed.segment.flush_tracker())),
+        };
+        let flush_failed = Arc::clone(&self.flush_failed);
+        thread::spawn(move || {
+            if let Some(wait) = closed_wait {
+                let closed_res = match wait {
+                    ClosedFlushWait::Handle(handle) => join_flush_handle(handle),
+                    ClosedFlushWait::Tracker(tracker) => tracker.wait_complete(),
+                };
+                closed_res.inspect_err(|err| record_flush_error(&flush_failed, err))?;
+            }
+            open_flush
+                .run()
+                .inspect_err(|err| record_flush_error(&flush_failed, err))
+        })
     }
 
     /// Retrieve the entry with the provided index from the log.
@@ -352,10 +461,13 @@ impl Wal {
         trace!("{self:?}: truncate from entry {from}");
         let open_start_index = self.open_segment_start_index();
         if from >= open_start_index {
+            self.check_healthy()?;
             self.open_segment
                 .segment
                 .truncate((from - open_start_index) as usize);
         } else {
+            self.join_closed_flush()?;
+            self.wait_open_flush()?;
             // Truncate the open segment completely.
             self.open_segment.segment.truncate(0);
 
@@ -373,7 +485,10 @@ impl Wal {
                                 .segment
                                 .truncate((from - segment.start_index) as usize);
                             // flushing closed segment after truncation
-                            segment.segment.flush()?;
+                            segment
+                                .segment
+                                .flush()
+                                .inspect_err(|err| record_flush_error(&self.flush_failed, err))?;
                         }
                         if index + 1 < self.closed_segments.len() {
                             for segment in self.closed_segments.drain(index + 1..) {
@@ -519,6 +634,7 @@ impl fmt::Debug for Wal {
             retain_closed: _,
             dir: _,
             flush: _,
+            flush_failed: _,
         } = self;
         let start_index = closed_segments
             .first()

@@ -2,6 +2,7 @@ use std::cmp::{Ordering, min};
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 #[cfg(target_os = "windows")]
 use std::time::Duration;
 use std::{fmt, mem, ptr, thread};
@@ -11,7 +12,7 @@ use fs_err as fs;
 use fs_err::OpenOptions;
 #[cfg(not(unix))]
 use fs4::FileExt;
-use log::{debug, error, log_enabled, trace};
+use log::{debug, error, trace};
 
 use crate::mmap_view_sync::MmapViewSync;
 
@@ -44,6 +45,165 @@ impl fmt::Debug for Entry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { data } = self;
         f.debug_struct("Entry").field("len", &data.len()).finish()
+    }
+}
+
+const POISONED_SEGMENT_PREFIX: &str = "WAL segment is poisoned after a prior flush failure: ";
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlushError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl FlushError {
+    pub(crate) fn from_io_error(err: &Error) -> Self {
+        let raw = err.to_string();
+        Self {
+            kind: err.kind(),
+            message: raw
+                .strip_prefix(POISONED_SEGMENT_PREFIX)
+                .unwrap_or(&raw)
+                .to_owned(),
+        }
+    }
+
+    pub(crate) fn to_io_error(&self) -> Error {
+        let msg = format!("{POISONED_SEGMENT_PREFIX}{}", self.message);
+        Error::new(self.kind, msg)
+    }
+}
+
+struct FlushState {
+    flushed_offset: usize,
+    next_flush_id: u64,
+    pending_flushes: Vec<(u64, usize)>,
+    failed: Option<FlushError>,
+}
+
+impl FlushState {
+    fn check_ok(&self) -> Result<()> {
+        match &self.failed {
+            Some(err) => Err(err.to_io_error()),
+            None => Ok(()),
+        }
+    }
+
+    fn record_failure(&mut self, err: &Error) {
+        self.failed
+            .get_or_insert_with(|| FlushError::from_io_error(err));
+    }
+
+    fn pending_target_end(&self, id: u64) -> usize {
+        self.pending_flushes
+            .iter()
+            .find_map(|&(pending_id, target_end)| (pending_id == id).then_some(target_end))
+            .expect("pending async flush must stay registered while alive")
+    }
+}
+
+pub(crate) struct FlushTracker {
+    state: Mutex<FlushState>,
+    done: Condvar,
+    /// Serializes `msync` calls across `flush()` and `flush_async()`.
+    flush_lock: Mutex<()>,
+}
+
+impl FlushTracker {
+    fn new(flushed_offset: usize) -> Self {
+        Self {
+            state: Mutex::new(FlushState {
+                flushed_offset,
+                next_flush_id: 0,
+                pending_flushes: Vec::new(),
+                failed: None,
+            }),
+            done: Condvar::new(),
+            flush_lock: Mutex::new(()),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, FlushState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_flush(&self) -> Result<MutexGuard<'_, ()>> {
+        self.flush_lock.lock().map_err(|_| {
+            let err = Error::other("segment flush lock poisoned");
+            self.lock_state().record_failure(&err);
+            err
+        })
+    }
+
+    fn wait_pending(&self) -> Result<()> {
+        let mut state = self.lock_state();
+        while !state.pending_flushes.is_empty() {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.check_ok()
+    }
+
+    pub(crate) fn wait_complete(&self) -> Result<()> {
+        self.wait_pending()?;
+        let _flush_guard = self.lock_flush()?;
+        self.lock_state().check_ok()
+    }
+}
+
+pub(crate) struct PendingAsyncFlush {
+    view: MmapViewSync,
+    path: PathBuf,
+    tracker: Arc<FlushTracker>,
+    id: u64,
+}
+
+impl Drop for PendingAsyncFlush {
+    fn drop(&mut self) {
+        let mut state = self.tracker.lock_state();
+        state.pending_flushes.retain(|&(id, _)| id != self.id);
+        if thread::panicking() {
+            state.record_failure(&Error::other("segment async flush thread panicked"));
+        }
+        if state.pending_flushes.is_empty() {
+            self.tracker.done.notify_all();
+        }
+    }
+}
+
+impl PendingAsyncFlush {
+    pub(crate) fn run(mut self) -> Result<()> {
+        let _flush_guard = self.tracker.lock_flush()?;
+        let (start, target_end) = {
+            let state = self.tracker.lock_state();
+            state.check_ok()?;
+            (state.flushed_offset, state.pending_target_end(self.id))
+        };
+        let path = &self.path;
+        if start >= target_end {
+            trace!("Segment {path:?}: skipping async flush; {target_end} <= {start}");
+            return Ok(());
+        }
+        trace!("Segment {path:?}: async flushing [{start}, {target_end})");
+        match self
+            .view
+            .restrict(start, target_end - start)
+            .and_then(|()| self.view.flush())
+        {
+            Ok(()) => {
+                let mut state = self.tracker.lock_state();
+                let confirmed_end = state.pending_target_end(self.id);
+                state.flushed_offset = state.flushed_offset.max(confirmed_end);
+                Ok(())
+            }
+            Err(err) => {
+                self.tracker.lock_state().record_failure(&err);
+                error!("Segment {path:?}: async flush failed, poisoning segment: {err}");
+                Err(err)
+            }
+        }
     }
 }
 
@@ -110,8 +270,8 @@ pub struct Segment {
     index: Vec<(usize, usize)>,
     /// The crc of the last appended entry.
     crc: u32,
-    /// Offset of last flush.
-    flush_offset: usize,
+    /// Shared flush synchronization, confirmed flush offset, and terminal failure state.
+    flush_tracker: Arc<FlushTracker>,
 }
 
 impl Segment {
@@ -214,7 +374,7 @@ impl Segment {
             path: path.as_ref().to_path_buf(),
             index: Vec::new(),
             crc: seed,
-            flush_offset: 0,
+            flush_tracker: Arc::new(FlushTracker::new(0)),
         };
         debug!("{segment:?}: created");
         Ok(segment)
@@ -295,16 +455,17 @@ impl Segment {
             }
         }
 
-        let mut segment = Segment {
+        let segment = Segment {
             mmap,
             path: path.as_ref().to_path_buf(),
             index,
             crc,
-            flush_offset: 0,
+            flush_tracker: Arc::new(FlushTracker::new(0)),
         };
 
         // Bump flush offset next to last entry, we don't need to flush any existing data
-        segment.flush_offset = segment.size();
+        let initial_flush_offset = segment.size();
+        segment.flush_tracker.lock_state().flushed_offset = initial_flush_offset;
 
         debug!("{segment:?}: opened");
         Ok(segment)
@@ -328,8 +489,25 @@ impl Segment {
         })
     }
 
+    pub(crate) fn flush_tracker(&self) -> Arc<FlushTracker> {
+        Arc::clone(&self.flush_tracker)
+    }
+
+    pub(crate) fn flush_error(&self) -> Option<FlushError> {
+        self.flush_tracker.lock_state().failed.clone()
+    }
+
+    pub(crate) fn wait_flush_complete(&self) -> Result<()> {
+        self.flush_tracker.wait_complete()
+    }
+
+    pub(crate) fn flush_offset(&self) -> usize {
+        self.flush_tracker.lock_state().flushed_offset
+    }
+
     /// Appends an entry to the segment, returning the index of the new entry,
-    /// or `None` if there is insufficient space for the entry.
+    /// or `None` if there is insufficient space for the entry or the segment has
+    /// previously suffered a flush failure.
     ///
     /// The entry may be immediately read from the log, but it is not guaranteed
     /// to be durably stored on disk until the segment is flushed.
@@ -337,7 +515,9 @@ impl Segment {
     where
         T: Deref<Target = [u8]>,
     {
-        if !self.sufficient_capacity(entry.len()) {
+        if self.flush_tracker.lock_state().failed.is_some()
+            || !self.sufficient_capacity(entry.len())
+        {
             return None;
         }
         trace!("{:?}: appending {} byte entry", self, entry.len());
@@ -409,82 +589,95 @@ impl Segment {
             self.crc = self._read_entry_crc(self.index.len() - 1);
         }
 
-        // Zero all deleted entries so that we will not read the data back after a crash
+        // Clamp flushed_offset and pending async flush targets before zeroing the
+        // truncated tail so unstarted workers only flush retained bytes. Recorded
+        // flush errors remain sticky.
         let zero_start = self.size();
-        self.as_mut_slice()[zero_start..zero_end].fill(0);
+        {
+            let mut state = self.flush_tracker.lock_state();
+            state.flushed_offset = min(state.flushed_offset, zero_start);
+            for (_, target_end) in &mut state.pending_flushes {
+                *target_end = min(*target_end, zero_start);
+            }
+        }
 
-        // Move flush offset back to write new changes on next flush
-        self.flush_offset = min(self.flush_offset, zero_start);
+        // Zero all deleted entries so that we will not read the data back after a crash
+        self.as_mut_slice()[zero_start..zero_end].fill(0);
     }
 
     /// Flushes recently written entries to durable storage.
     pub fn flush(&mut self) -> Result<()> {
         trace!("{self:?}: flushing");
-        let start = self.flush_offset;
+        self.flush_tracker.wait_pending()?;
+        let _flush_guard = self.flush_tracker.lock_flush()?;
+
+        let start = {
+            let state = self.flush_tracker.lock_state();
+            state.check_ok()?;
+            state.flushed_offset
+        };
+
         let end = self.size();
 
-        match start.cmp(&end) {
+        let flush_res = match start.cmp(&end) {
             Ordering::Equal => {
                 // nothing to flush
                 trace!("{self:?}: nothing to flush");
+                Ok(())
             }
             Ordering::Less => {
                 // flush new elements added since last flush
                 trace!("{self:?}: flushing byte range [{start}, {end})");
                 let mut view = unsafe { self.mmap.clone() };
-                view.restrict(start, end - start)?;
-                view.flush()?;
+                view.restrict(start, end - start)
+                    .and_then(|()| view.flush())
             }
             Ordering::Greater => {
                 // most likely truncated in between flushes
                 // register new flush offset & flush the whole segment
                 error!("{self:?}: invalid flush range, flushing everything");
-                self.mmap.flush()?;
+                self.mmap.flush()
+            }
+        };
+
+        match flush_res {
+            Ok(()) => {
+                self.flush_tracker.lock_state().flushed_offset = end;
+                Ok(())
+            }
+            Err(err) => {
+                self.flush_tracker.lock_state().record_failure(&err);
+                error!("{self:?}: flush failed, marking segment as poisoned: {err}");
+                Err(err)
             }
         }
+    }
 
-        self.flush_offset = end;
-        Ok(())
+    pub(crate) fn prepare_flush_async(&mut self) -> Result<PendingAsyncFlush> {
+        let end = self.size();
+        let id = {
+            let mut state = self.flush_tracker.lock_state();
+            state.check_ok()?;
+            debug_assert!(state.flushed_offset <= end);
+            let id = state.next_flush_id;
+            state.next_flush_id = id.wrapping_add(1);
+            state.pending_flushes.push((id, end));
+            id
+        };
+        Ok(PendingAsyncFlush {
+            view: unsafe { self.mmap.clone() },
+            path: self.path.clone(),
+            tracker: Arc::clone(&self.flush_tracker),
+            id,
+        })
     }
 
     /// Flushes recently written entries to durable storage.
     pub fn flush_async(&mut self) -> thread::JoinHandle<Result<()>> {
         trace!("{self:?}: async flushing");
-        let start = self.flush_offset;
-        let end = self.size();
-
-        match start.cmp(&end) {
-            Ordering::Equal => thread::spawn(move || Ok(())), // nothing to flush
-            Ordering::Less => {
-                // flush new elements added since last flush
-                let mut view = unsafe { self.mmap.clone() };
-                self.flush_offset = end;
-
-                let log_msg = if log_enabled!(log::Level::Trace) {
-                    format!("{self:?}: async flushing byte range [{start}, {end})")
-                } else {
-                    String::new()
-                };
-
-                thread::spawn(move || {
-                    trace!("{log_msg}");
-                    view.restrict(start, end - start).and_then(|_| view.flush())
-                })
-            }
-            Ordering::Greater => {
-                // most likely truncated in between flushes
-                // register new flush offset & flush the whole segment
-                let view = unsafe { self.mmap.clone() };
-                self.flush_offset = end;
-
-                let log_msg =
-                    format!("{self:?}: invalid flush range, flushing everything asynchronously");
-
-                thread::spawn(move || {
-                    error!("{log_msg}");
-                    view.flush()
-                })
-            }
+        match self.prepare_flush_async() {
+            Ok(pending) => thread::spawn(move || pending.run()),
+            Err(err) => thread::spawn(move || Err(err)),
         }
     }
 
@@ -493,6 +686,7 @@ impl Segment {
     /// If the current segment length is insufficient then it is resized. This
     /// is potentially a very slow operation.
     pub fn ensure_capacity(&mut self, entry_size: usize) -> Result<()> {
+        self.flush_tracker.lock_state().check_ok()?;
         let required_capacity =
             entry_size + padding(entry_size) + HEADER_LEN + CRC_LEN + self.size();
         // Sanity check the 8-byte alignment invariant.
@@ -613,8 +807,9 @@ impl Segment {
             path,
             index,
             crc: _,
-            flush_offset,
+            flush_tracker,
         } = self;
+        let flush_offset = flush_tracker.lock_state().flushed_offset;
         let mmap_len = mmap.len();
 
         // Unmaps the file before `fs::remove_file` else access will be denied
@@ -659,14 +854,14 @@ impl fmt::Debug for Segment {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self {
             path,
-            flush_offset,
             mmap: _,
             index: _,
             crc: _,
+            flush_tracker: _,
         } = self;
         f.debug_struct("Segment")
             .field("path", path)
-            .field("flush_offset", flush_offset)
+            .field("flush_offset", &self.flush_offset())
             .field("entries", &self.len())
             .field(
                 "space",
@@ -718,9 +913,10 @@ pub fn segment_overhead() -> usize {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::io::{ErrorKind, Seek, SeekFrom, Write};
     use std::path::Path;
+    use std::sync::mpsc;
 
     use rand::Rng;
     use tempfile::{Builder, TempDir};
@@ -728,6 +924,35 @@ mod test {
     use super::{Segment, padding};
     use crate::segment::{HEADER_LEN, entry_size_disk};
     use crate::test_utils::EntryGenerator;
+
+    pub(crate) const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub(crate) fn release_later(tx: mpsc::Sender<()>) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = tx.send(());
+        });
+    }
+
+    impl Segment {
+        pub(crate) fn set_flush_hook(&self, hook: crate::mmap_view_sync::FlushHook) {
+            *self.mmap.hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        }
+
+        pub(crate) fn pause_flush(&self, fail: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let ((etx, erx), (rtx, rrx)) = (mpsc::channel(), mpsc::channel());
+            let mut gate = Some((etx, rrx, fail.then(|| ErrorKind::BrokenPipe.into())));
+            self.set_flush_hook(Box::new(move |_, _| {
+                if let Some((etx, rrx, err)) = gate.take() {
+                    let _ = etx.send(());
+                    rrx.recv_timeout(WAIT).unwrap();
+                    return err.map_or(Ok(()), Err);
+                }
+                Ok(())
+            }));
+            (erx, rtx)
+        }
+    }
 
     #[test]
     fn test_pad_len() {
@@ -814,47 +1039,47 @@ mod test {
         assert_eq!(segment.len(), 4);
 
         // Until we flush, flush offset remains zero
-        assert_eq!(segment.flush_offset, 0);
+        assert_eq!(segment.flush_offset(), 0);
         segment.flush().unwrap();
-        assert_eq!(segment.flush_offset, HEADER_LEN + entry_size_disk(1) * 4);
+        assert_eq!(segment.flush_offset(), HEADER_LEN + entry_size_disk(1) * 4);
 
         // Truncate to keep one entry
         segment.truncate(1);
         assert_eq!(segment.len(), 1);
-        assert_eq!(segment.flush_offset, HEADER_LEN + entry_size_disk(1));
+        assert_eq!(segment.flush_offset(), HEADER_LEN + entry_size_disk(1));
 
         // Add a new items (index 2, 3), flush offset remains at index 1 until we flush
         segment.append(&b"12345".as_slice()).unwrap();
         segment.append(&b"67890".as_slice()).unwrap();
         assert_eq!(segment.len(), 3);
-        assert_eq!(segment.flush_offset, HEADER_LEN + entry_size_disk(1));
+        assert_eq!(segment.flush_offset(), HEADER_LEN + entry_size_disk(1));
 
         // Flush and reload
         // This was broken before <https://github.com/qdrant/wal/pull/99>, as it wouldn't fully
         // flush the last two appended operations
         segment.flush().unwrap();
         assert_eq!(
-            segment.flush_offset,
+            segment.flush_offset(),
             HEADER_LEN + entry_size_disk(1) + entry_size_disk(5) * 2,
         );
         let mut segment = load_segment(&dir);
         assert_eq!(segment.len(), 3);
         assert_eq!(
-            segment.flush_offset,
+            segment.flush_offset(),
             HEADER_LEN + entry_size_disk(1) + entry_size_disk(5) * 2,
         );
 
         // Truncate all (clear) and assert flush offset is bumped
         segment.truncate(0);
         assert_eq!(segment.len(), 0);
-        assert_eq!(segment.flush_offset, HEADER_LEN);
+        assert_eq!(segment.flush_offset(), HEADER_LEN);
 
         // Flush and reload
         segment.flush().unwrap();
-        assert_eq!(segment.flush_offset, HEADER_LEN);
+        assert_eq!(segment.flush_offset(), HEADER_LEN);
         let segment = load_segment(&dir);
         assert_eq!(segment.len(), 0);
-        assert_eq!(segment.flush_offset, HEADER_LEN);
+        assert_eq!(segment.flush_offset(), HEADER_LEN);
     }
 
     #[test]
@@ -919,6 +1144,57 @@ mod test {
         let segment = load_segment(&dir);
         assert_eq!(segment.len(), 3);
         assert_eq!(&*segment.entry(2).unwrap(), b"3");
+    }
+
+    #[test]
+    fn test_async_flush_truncate_and_poisoning() {
+        let (a, b, c) = (&[0xAAu8; 64][..], &[0x11u8; 512][..], &[0x22u8; 128][..]);
+        let (mut seg, dir) = create_segment(4096);
+        seg.append(&a).unwrap();
+        let size_a = seg.size();
+        seg.append(&b).unwrap();
+        // Unstarted stale flush flushes retained dirty prefix only.
+        seg.set_flush_hook(Box::new(move |o, l| {
+            assert_eq!((o, l), (0, size_a));
+            Ok(())
+        }));
+        let stale = seg.prepare_flush_async().unwrap();
+        seg.truncate(1);
+        stale.run().unwrap();
+        assert_eq!(seg.flush_offset(), size_a);
+        // In-flight async flush does not overshoot concurrent truncate + shorter replacement.
+        seg.append(&b).unwrap();
+        let (entered, release) = seg.pause_flush(false);
+        let h = seg.flush_async();
+        entered.recv_timeout(WAIT).unwrap();
+        seg.truncate(1);
+        seg.append(&c).unwrap();
+        release.send(()).unwrap();
+        h.join().unwrap().unwrap();
+        assert_eq!(seg.flush_offset(), size_a);
+        seg.flush().unwrap();
+        assert_eq!(&*load_segment(&dir).entry(1).unwrap(), c);
+        // Paused async error blocks sync flush, keeps flush_offset, and persists across truncate.
+        let flushed = seg.flush_offset();
+        seg.append(&b).unwrap();
+        let (entered, release) = seg.pause_flush(true);
+        let h = seg.flush_async();
+        entered.recv_timeout(WAIT).unwrap();
+        assert_eq!(seg.flush_offset(), flushed);
+        release_later(release);
+        assert_eq!(seg.flush().unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(h.join().unwrap().unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(seg.flush_offset(), flushed);
+        seg.truncate(1);
+        assert!(seg.flush().is_err() && seg.ensure_capacity(64).is_err());
+        assert!(seg.append(&a).is_none() && seg.flush_async().join().unwrap().is_err());
+        // Panic inside async flush hook poisons segment and wakes waiters.
+        let (mut s, _d) = create_segment(4096);
+        s.append(&a).unwrap();
+        s.set_flush_hook(Box::new(|_, _| panic!("flush panic")));
+        let h = s.flush_async();
+        assert!(s.wait_flush_complete().unwrap_err().kind() == ErrorKind::Other);
+        assert!(h.join().is_err() && s.append(&a).is_none());
     }
 
     #[test]
