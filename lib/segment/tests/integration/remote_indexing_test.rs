@@ -385,13 +385,14 @@ fn payload_blocks_only_graph_is_built_remotely() {
 #[test]
 fn field_over_budget_is_submitted_with_a_main_graph() {
     const TAGS_KEY: &str = "tags";
+    const POINTS: u64 = 900;
     let _scope = ambient::test_guard();
     let mut rng = StdRng::seed_from_u64(11);
-    let (_dir, mut segment) = segment(&mut rng);
-    // 12 of 60 tags per point: about 270 points per tag, and 10.8 times the points of the
+    let (_dir, mut segment) = segment_of(&mut rng, POINTS, None, None);
+    // 12 of 60 tags per point: about 160 points per tag, and 10.8 times the points of the
     // segment in all the blocks of the field, above its budget of 8 times, and within the 16
     // times of a high effort
-    for n in (0..NUM_VECTORS).filter(|n| n % 10 != 0) {
+    for n in (0..POINTS).filter(|n| n % 10 != 0) {
         let tags: Vec<String> = rand::seq::index::sample(&mut rng, 60, 12)
             .iter()
             .map(|tag| format!("t{tag}"))

@@ -109,6 +109,10 @@ pub struct FeatureFlags {
     /// cluster takes updates, and read clusters are kept in sync with partial snapshots.
     /// Enables metrics about partial snapshot recoveries in `/metrics`. Partial snapshot
     /// endpoints and their telemetry work regardless.
+    //
+    // Also enables the `last_recovery_attempt` and `consecutive_failed_recoveries` partial
+    // snapshot telemetry fields, which are hidden from the API schema. Not in the doc comment
+    // above, so the schema stays the same.
     pub cross_region_read_write_segregation: bool,
 
     /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],

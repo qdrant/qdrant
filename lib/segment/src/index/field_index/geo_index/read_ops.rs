@@ -145,6 +145,11 @@ pub trait GeoIndexRead {
             }
         })?;
 
+        // Immutable indexes built before latitude 90 was clamped in `encode_max_precision` have such
+        // points under south pole hashes. Removing them decrements the counts of north pole hashes
+        // instead, which can leave fewer values than points.
+        total_values = max(total_values, total_points);
+
         // Assume all selected points have `max_values_per_point` value hits.
         // Therefore number of points can't be less than `total_hits / max_values_per_point`
         // Note: max_values_per_point is never zero here because we check it above

@@ -171,7 +171,7 @@ fn filtered_hnsw_discover_precision() {
     let max_failures = 5; // out of 100
     let dim = 8;
     let m = 16;
-    let num_vectors: u64 = 5_000;
+    let num_vectors: u64 = 3_000; // about 750 per keyword, above the full scan threshold of 512
     let ef = 64;
     let ef_construct = 64;
     let distance = Distance::Cosine;

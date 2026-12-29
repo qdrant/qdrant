@@ -10,7 +10,7 @@ use segment::types::SnapshotFormat;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use shard::snapshots::snapshot_utils::{SnapshotMergePlan, SnapshotUtils};
 
-use super::{REPLICA_STATE_FILE, ShardReplicaSet};
+use super::{PartialSnapshotRecoveryGuard, REPLICA_STATE_FILE, ShardReplicaSet};
 use crate::common::file_utils::{move_dir, move_file};
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::dummy_shard::DummyShard;
@@ -143,7 +143,7 @@ impl ShardReplicaSet {
 
     pub fn try_take_partial_snapshot_recovery_lock(
         &self,
-    ) -> CollectionResult<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    ) -> CollectionResult<PartialSnapshotRecoveryGuard> {
         self.partial_snapshot_meta.try_take_recovery_lock()
     }
 
