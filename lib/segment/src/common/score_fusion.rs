@@ -127,26 +127,32 @@ pub fn min_max_norm(points: Vec<ScoredPoint>) -> Vec<ScoredPoint> {
 /// Welford's method for stable one-pass mean and variance calculation.
 /// <https://jonisalonen.com/2013/deriving-welfords-method-for-computing-variance/>
 ///
+/// Computations run in `f64` and only the final result is narrowed to `f32`: the
+/// DBSF normalization subtracts a large common score from each value, so the
+/// sample variance can be many orders of magnitude smaller than the mean and
+/// loses most of its significant digits in `f32` (see #11780).
+///
 /// # Panics
 ///
 /// Panics if the given vector of points has less than 2 elements.
-fn welfords_mean_variance(points: &[ScoredPoint]) -> (f32, f32) {
+fn welfords_mean_variance(points: &[ScoredPoint]) -> (f64, f64) {
     debug_assert!(
         points.len() > 1,
         "Not enough points to calculate mean and variance"
     );
 
-    let mut mean = 0.0;
-    let mut aggregate = 0.0;
+    let mut mean = 0.0f64;
+    let mut aggregate = 0.0f64;
     for (p, k) in points.iter().zip(1usize..) {
-        let old_delta = p.score - mean;
-        mean += old_delta / (k as f32);
+        let score = f64::from(p.score);
+        let old_delta = score - mean;
+        mean += old_delta / (k as f64);
 
-        let delta = p.score - mean;
+        let delta = score - mean;
         aggregate += old_delta * delta;
     }
 
-    let sample_variance = aggregate / (points.len() as f32 - 1.0);
+    let sample_variance = aggregate / (points.len() as f64 - 1.0);
 
     (mean, sample_variance)
 }
@@ -166,8 +172,19 @@ pub fn distr_norm(mut points: Vec<ScoredPoint>) -> Vec<ScoredPoint> {
     let std_dev = variance.sqrt();
     let min = mean - 3.0 * std_dev;
     let max = mean + 3.0 * std_dev;
+    let span = max - min;
 
-    norm(points, min, max)
+    // Protect against division by zero (e.g. identical scores).
+    if span == 0.0 {
+        points.iter_mut().for_each(|p| p.score = 0.5);
+        return points;
+    }
+
+    points.iter_mut().for_each(|p| {
+        p.score = ((f64::from(p.score) - min) / span) as ScoreType;
+    });
+
+    points
 }
 
 #[cfg(test)]
@@ -190,10 +207,10 @@ mod tests {
         }
     }
 
-    fn assert_close(a: f32, b: f32) {
+    fn assert_close(a: f64, b: f64) {
         // Choose the more relaxed tolerance, absolute or relative based on the values.
-        let abs_tolerance = 1e-5f32;
-        let rel_tolerance = 1e-4f32;
+        let abs_tolerance = 1e-5f64;
+        let rel_tolerance = 1e-4f64;
 
         let diff = (a - b).abs();
         let max_val = a.abs().max(b.abs());
@@ -208,9 +225,9 @@ mod tests {
     proptest! {
         #[test]
         fn welford_calc_vs_naive(scores in prop::collection::vec(-100.0..100.0f32, 2..1000)) {
-            let naive_mean = scores.iter().sum::<f32>() / scores.len() as f32;
-            let naive_variance = scores.iter().map(|p| (p - naive_mean).powi(2)).sum::<f32>()
-                / (scores.len() - 1) as f32;
+            let naive_mean = scores.iter().map(|&s| f64::from(s)).sum::<f64>() / scores.len() as f64;
+            let naive_variance = scores.iter().map(|&s| (f64::from(s) - naive_mean).powi(2)).sum::<f64>()
+                / (scores.len() - 1) as f64;
 
             let points = scores
                 .into_iter()
@@ -221,6 +238,75 @@ mod tests {
 
             assert_close(mean, naive_mean);
             assert_close(variance, naive_variance);
+        }
+    }
+
+    #[test]
+    fn welford_keeps_small_variance_at_large_mean() {
+        let ulp = 2.0f32.powi(-23);
+        // Three scores one f32 ULP apart just above 1.0. In f32, intermediate
+        // rounding loses half of the variance of these closely spaced values.
+        let scores = [1.0 + ulp, 1.0 + 2.0 * ulp, 1.0 + 3.0 * ulp];
+        let points: Vec<_> = scores
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| point(i, s))
+            .collect();
+
+        let (mean, variance) = welfords_mean_variance(&points);
+        let exact_mean = 1.0 + 2.0 * f64::from(ulp);
+        let exact_variance = f64::from(ulp).powi(2);
+
+        assert!(
+            (mean - exact_mean).abs() < 1e-15,
+            "mean {mean} != {exact_mean}"
+        );
+        assert!(
+            (variance - exact_variance).abs() / exact_variance < 1e-6,
+            "variance {variance} != {exact_variance}"
+        );
+    }
+
+    #[test]
+    fn dbsf_is_invariant_to_score_offset() {
+        let ulp = 2.0f32.powi(-23);
+        let unshifted = [ulp, 2.0 * ulp, 3.0 * ulp];
+        let shifted = [1.0 + ulp, 1.0 + 2.0 * ulp, 1.0 + 3.0 * ulp];
+
+        let normalize = |scores: [f32; 3]| -> Vec<ScoreType> {
+            distr_norm(
+                scores
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| point(i, s))
+                    .collect_vec(),
+            )
+            .into_iter()
+            .map(|p| p.score)
+            .collect_vec()
+        };
+        assert_eq!(normalize(unshifted), normalize(shifted));
+
+        // Adding 1.0 to every score of the first prefetch must not change the
+        // fused ranking across two DBSF sources.
+        let other_scores = [0.75, 0.5, 0.125];
+        for list in [unshifted, shifted] {
+            let fused = score_fusion(
+                [
+                    list.iter()
+                        .enumerate()
+                        .map(|(i, &s)| point(i + 1, s))
+                        .collect_vec(),
+                    other_scores
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &s)| point(i + 1, s))
+                        .collect_vec(),
+                ],
+                ScoreFusion::dbsf(),
+            );
+            let ids: Vec<_> = fused.iter().map(|p| p.id.as_u64()).collect();
+            assert_eq!(ids, vec![2, 3, 1], "unexpected fused order for {list:?}");
         }
     }
 }
