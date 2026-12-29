@@ -69,6 +69,30 @@ impl StreamFallback {
 
         expected_cost_exceeds_index && points_left_cost_exceeds_index
     }
+
+    /// Further checks after which [`Self::should_abandon`] holds for a stream at `checks` and
+    /// `matches` that finds no other match, if it ever does.
+    #[must_use]
+    pub fn misses_until_abandoned(&self, checks: usize, matches: usize) -> Option<usize> {
+        let Self {
+            check_cost,
+            index_cost,
+            limit,
+            stream_len,
+        } = *self;
+        if matches >= limit || check_cost == 0 {
+            return None;
+        }
+        let checks = checks as u128;
+        let check_cost = check_cost as u128;
+        let index_cost = index_cost as u128;
+
+        let missing = (limit - matches) as u128;
+        let first = index_cost * (matches as u128 + 1) / (missing * check_cost);
+        let last = (stream_len as u128).checked_sub(index_cost / check_cost + 1)?;
+        let next = first.max(checks + 1);
+        (next <= last).then(|| (next - checks) as usize)
+    }
 }
 
 /// Outcome of a filtered stream that may be abandoned, see [`StreamFallback`].
@@ -168,6 +192,27 @@ mod tests {
         assert!(fallback.should_abandon(800, 0));
         // 100 points left cost no more than the index
         assert!(!fallback.should_abandon(900, 0));
+    }
+
+    #[test]
+    fn test_misses_until_abandoned() {
+        for (check_cost, index_cost, limit) in [(1, 100, 10), (16, 1_600, 10), (3, 1_000, 7)] {
+            let fallback = StreamFallback {
+                check_cost,
+                index_cost,
+                limit,
+                stream_len: 400,
+            };
+            for (checks, matches) in itertools::iproduct!(0..400, 0..=limit) {
+                let abandoned_after =
+                    (1..=400).find(|n| fallback.should_abandon(checks + n, matches));
+                assert_eq!(
+                    fallback.misses_until_abandoned(checks, matches),
+                    abandoned_after,
+                    "{fallback:?} {checks} {matches}",
+                );
+            }
+        }
     }
 
     #[test]

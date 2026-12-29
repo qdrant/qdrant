@@ -19,6 +19,8 @@ mod vector_index_search_common;
 mod visited_pool;
 
 pub use condition_checker::ConditionCheckerEnum;
+#[cfg(feature = "testing")]
+pub use condition_checker::TestBitOfId;
 pub use payload_index_base::*;
 pub use universal_io::UniversalReadExt;
 pub use vector_index_base::*;

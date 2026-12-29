@@ -11,6 +11,7 @@ mod search;
 mod segment_ops;
 mod shared_filter;
 mod stream_fallback;
+mod stream_matches;
 mod vectors;
 
 use std::collections::HashMap;
