@@ -82,27 +82,31 @@ impl Segment {
     ) -> OperationResult<()> {
         let num_points = self.id_tracker.borrow().total_point_count();
 
+        let mut effective_config = config.clone();
+        effective_config.storage_type = if self.appendable_flag {
+            // Override storage type to appendable chunked mmap
+            VectorStorageType::from_on_disk(config.is_cold())
+        } else {
+            // Immutable segment can't use appendable chunked storage; upgrade to Mmap
+            VectorStorageType::Mmap
+        };
+        // Use plain index for new vectors
+        effective_config.index = crate::types::Indexes::Plain {};
+        effective_config.quantization_config = None;
+
         let mut vector_storage = if self.appendable_flag {
             // Appendable segment: create real writable storage
             let storage_path = get_vector_storage_path(&self.segment_path, vector_name);
-            // Use the configured storage type for appendable segments
-            let config_for_open = VectorDataConfig {
-                // Override storage type to appendable chunked mmap
-                storage_type: VectorStorageType::from_on_disk(config.is_cold()),
-                // Use plain index for new vectors
-                index: crate::types::Indexes::Plain {},
-                ..config.clone()
-            };
             let index_path = get_vector_index_path(&self.segment_path, vector_name);
-            open_vector_storage(&config_for_open, &storage_path, &index_path)?
+            open_vector_storage(&effective_config, &storage_path, &index_path)?
         } else {
             // Immutable segment: create empty placeholder
             new_empty_dense_vector_storage(
-                config.size,
-                config.distance,
-                config.datatype.unwrap_or_default(),
-                config.is_cold(),
-                config.multivector_config,
+                effective_config.size,
+                effective_config.distance,
+                effective_config.datatype.unwrap_or_default(),
+                effective_config.is_cold(),
+                effective_config.multivector_config,
                 num_points,
             )
         };
@@ -138,7 +142,7 @@ impl Segment {
         );
         self.segment_config
             .vector_data
-            .insert(vector_name.to_owned(), config.clone());
+            .insert(vector_name.to_owned(), effective_config);
 
         Ok(())
     }
