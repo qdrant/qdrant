@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::mem;
 use std::sync::Arc;
 
-use collection::collection::Collection;
+use collection::collection::{Collection, OnTransferFailure, OnTransferSuccess};
 use collection::collection_state;
 use collection::shards::CollectionId;
 use collection::shards::collection_shard_distribution::CollectionShardDistribution;
@@ -446,10 +446,8 @@ impl TableOfContent {
         Ok(())
     }
 
-    fn on_transfer_failure_callback(
-        proposal_sender: Option<OperationSender>,
-    ) -> collection::collection::OnTransferFailure {
-        Arc::new(move |transfer, collection_name, reason| {
+    fn on_transfer_failure_callback(proposal_sender: Option<OperationSender>) -> OnTransferFailure {
+        OnTransferFailure::new(move |transfer, collection_name, reason| {
             if let Some(proposal_sender) = &proposal_sender {
                 let operation = ConsensusOperations::abort_transfer(
                     collection_name.clone(),
@@ -466,10 +464,8 @@ impl TableOfContent {
         })
     }
 
-    fn on_transfer_success_callback(
-        proposal_sender: Option<OperationSender>,
-    ) -> collection::collection::OnTransferSuccess {
-        Arc::new(move |transfer, collection_name| {
+    fn on_transfer_success_callback(proposal_sender: Option<OperationSender>) -> OnTransferSuccess {
+        OnTransferSuccess::new(move |transfer, collection_name| {
             if let Some(proposal_sender) = &proposal_sender {
                 let operation =
                     ConsensusOperations::finish_transfer(collection_name.clone(), transfer.clone());

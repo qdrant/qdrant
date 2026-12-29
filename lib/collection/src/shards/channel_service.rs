@@ -13,15 +13,19 @@ use tonic::transport::{Channel, Uri};
 use tonic::{Request, Status};
 use url::Url;
 
-use crate::operations::types::{CollectionError, CollectionResult, PeerMetadata};
+mod shared_peers;
+
+pub use shared_peers::{SharedPeerAddresses, SharedPeerMetadata};
+
+use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::shard::PeerId;
 
 #[derive(Clone)]
 pub struct ChannelService {
     // Shared with consensus_state
-    pub id_to_address: Arc<parking_lot::RwLock<HashMap<PeerId, Uri>>>,
+    pub id_to_address: SharedPeerAddresses,
     // Shared with consensus_state
-    pub id_to_metadata: Arc<parking_lot::RwLock<HashMap<PeerId, PeerMetadata>>>,
+    pub id_to_metadata: SharedPeerMetadata,
     pub channel_pool: Arc<TransportChannelPool>,
     /// Port at which the public REST API is exposed for the current peer.
     pub current_rest_port: u16,
@@ -297,6 +301,7 @@ impl Default for ChannelService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operations::types::PeerMetadata;
 
     #[test]
     fn test_is_peer_host() {

@@ -39,9 +39,9 @@ use segment::json_path::JsonPath;
 use segment::types::{Condition, FieldCondition, Filter, PayloadSchemaType, Range};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::CollectionUpdateOperations;
 use crate::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted,
@@ -236,7 +236,7 @@ async fn build_facet_fixture() -> ShardFixture {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         update_runtime,

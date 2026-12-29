@@ -15,7 +15,6 @@ use rstest::rstest;
 use segment::types::Distance;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
@@ -23,7 +22,9 @@ use tonic::{Request, Response, Status};
 use super::*;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use crate::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use crate::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
 };
@@ -34,7 +35,7 @@ use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_trait::WaitUntil;
 use crate::wal_delta::LockedWal;
@@ -514,7 +515,7 @@ async fn serve_recording_remote(
 
 async fn local_wal(replica_set: &ShardReplicaSet) -> LockedWal {
     match replica_set.local.read().await.deref() {
-        Some(Shard::Local(local)) => Arc::clone(&local.wal.wal),
+        Some(Shard::Local(local)) => local.wal.wal.clone(),
         _ => panic!("replica set must have a plain local shard"),
     }
 }
@@ -599,7 +600,7 @@ async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
     let payload_index_schema_file = collection_dir.path().join("payload-schema.json");
     let payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>> =
         Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
-    let shared_config = Arc::new(RwLock::new(config));
+    let shared_config = SharedCollectionConfig::new(config);
 
     ShardReplicaSet::build(
         TEST_SHARD_ID,
@@ -626,9 +627,9 @@ async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
 }
 
 fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+    ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
 }
 
-fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_shard_transfer, _reason| {})
+fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_shard_transfer, _reason| {})
 }

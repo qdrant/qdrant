@@ -12,10 +12,10 @@ use segment::types::{
 };
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::collection::payload_index_schema::{self, PayloadIndexSchema};
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::operations::{CollectionUpdateOperations, CreateIndex, FieldIndexOperations};
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
@@ -41,7 +41,7 @@ async fn test_payload_missing_index_check() {
         0,
         collection_name.clone(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         update_runtime.clone(),

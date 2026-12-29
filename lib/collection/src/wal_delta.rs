@@ -1,9 +1,12 @@
 pub mod source_rank;
 pub mod tagged_from;
 
+mod locked_wal;
+
 use std::fmt::Debug;
 use std::sync::Arc;
 
+pub use locked_wal::LockedWal;
 use parking_lot::Mutex as ParkingMutex;
 use shard::wal::{SerdeWal, WalRawRecord};
 use thiserror::Error;
@@ -14,8 +17,6 @@ use crate::operations::{ClockTag, OperationWithClockTag};
 use crate::orphan_points::{OrphanPoints, OrphanPointsError, find_orphan_points};
 use crate::shards::local_shard::clock_map::{ClockMap, RecoveryPoint};
 use crate::wal_delta::tagged_from::TaggedFrom;
-
-pub(crate) type LockedWal = Arc<Mutex<SerdeWal<OperationWithClockTag>>>;
 
 /// A WAL that is recoverable, with operations having clock tags and a corresponding clock map.
 pub struct RecoverableWal {
@@ -74,7 +75,7 @@ impl RecoverableWal {
         // caller is cancelled while waiting for a lock, the clock is not advanced yet. After that
         // nothing awaits, so the clock advance and the WAL write can't be separated by a cancel.
         let mut newest_clocks = self.newest_clocks.lock().await;
-        let mut wal_lock = Mutex::lock_owned(self.wal.clone()).await;
+        let mut wal_lock = self.wal.lock_owned().await;
 
         let Some(clock_tag) = &mut operation.clock_tag else {
             let op_num = wal_lock.write(&record)?;
@@ -175,7 +176,7 @@ impl RecoverableWal {
 
         let oldest_clocks = self.oldest_clocks.lock().await.to_recovery_point();
 
-        let wal = Mutex::lock_owned(self.wal.clone()).await;
+        let wal = self.wal.lock_owned().await;
 
         AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
             resolve_wal_delta(
@@ -209,7 +210,7 @@ impl RecoverableWal {
         source_clocks: &RecoveryPoint,
         max_points: usize,
     ) -> Result<OrphanPoints, OrphanPointsError> {
-        let wal = Mutex::lock_owned(self.wal.clone()).await;
+        let wal = self.wal.lock_owned().await;
         let source_clocks = source_clocks.clone();
 
         AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
@@ -480,7 +481,7 @@ mod tests {
         let wal = SerdeWal::new(dir.path(), options).unwrap();
         (
             RecoverableWal::new(
-                Arc::new(Mutex::new(wal)),
+                LockedWal::new(wal),
                 Arc::new(Mutex::new(ClockMap::default())),
                 Arc::new(Mutex::new(ClockMap::default())),
                 Arc::new(ParkingMutex::new(TaggedFrom::default())),

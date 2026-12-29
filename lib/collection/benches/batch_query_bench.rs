@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use api::rest::SearchRequestInternal;
 use collection::common::adaptive_handle::AdaptiveSearchHandle;
-use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
+use collection::config::{
+    CollectionConfigInternal, CollectionParams, SharedCollectionConfig, WalConfig,
+};
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted,
@@ -30,7 +32,6 @@ use serde_json::Map;
 use shard::search::CoreSearchRequestBatch;
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Runtime;
-use tokio::sync::RwLock;
 
 fn setup() -> (TempDir, LocalShard, Runtime) {
     let storage_dir = Builder::new().prefix("storage").tempdir().unwrap();
@@ -75,7 +76,7 @@ fn setup() -> (TempDir, LocalShard, Runtime) {
 
     let optimizers_config = collection_config.optimizer_config.clone();
 
-    let shared_config = Arc::new(RwLock::new(collection_config));
+    let shared_config = SharedCollectionConfig::new(collection_config);
 
     let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
     let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");

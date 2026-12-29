@@ -19,7 +19,7 @@ use crate::operations::types::{CollectionError, NodeType, VectorsConfig};
 use crate::operations::vector_params_builder::VectorParamsBuilder;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::collection_shard_distribution::CollectionShardDistribution;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState};
+use crate::shards::replica_set::{AbortShardTransferCallback, ChangePeerFromState};
 use crate::shards::shard_config::{ShardConfig, ShardType};
 use crate::shards::shard_holder::SHARD_KEY_MAPPING_FILE;
 use crate::shards::shard_holder::shard_mapping::ShardKeyMapping;
@@ -27,15 +27,15 @@ use crate::shards::shard_path;
 use crate::tests::fixtures::TEST_OPTIMIZERS_CONFIG;
 
 pub fn dummy_on_replica_failure() -> ChangePeerFromState {
-    Arc::new(move |_peer_id, _shard_id, _from_state| {})
+    ChangePeerFromState::new(|_peer_id, _shard_id, _from_state| {})
 }
 
 pub fn dummy_request_shard_transfer() -> RequestShardTransfer {
-    Arc::new(move |_transfer| {})
+    RequestShardTransfer::new(|_transfer| {})
 }
 
-pub fn dummy_abort_shard_transfer() -> AbortShardTransfer {
-    Arc::new(|_transfer, _reason| {})
+pub fn dummy_abort_shard_transfer() -> AbortShardTransferCallback {
+    AbortShardTransferCallback::new(|_transfer, _reason| {})
 }
 
 fn read_generations(shard_path: &Path) -> ShardGenerations {

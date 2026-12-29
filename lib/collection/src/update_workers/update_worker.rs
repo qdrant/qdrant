@@ -20,6 +20,7 @@ use crate::profiling::interface::log_request_to_collector;
 use crate::shards::CollectionId;
 use crate::shards::update_tracker::UpdateTracker;
 use crate::update_handler::{OperationData, Optimizer, OptimizerSignal, UpdateSignal};
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::UpdateWorkers;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::update_workers::internal_update_result::InternalUpdateResult;
@@ -50,7 +51,7 @@ impl UpdateWorkers {
         optimize_sender: Sender<OptimizerSignal>,
         wal: LockedWal,
         segments: LockedSegmentHolder,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         prevent_unoptimized: bool,
         optimizers: Arc<Vec<Arc<Optimizer>>>,
@@ -350,7 +351,7 @@ impl UpdateWorkers {
         wait: bool,
         wal: LockedWal,
         segments: LockedSegmentHolder,
-        update_operation_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         max_segment_size_bytes: Option<NonZeroUsize>,
         handoff: Handoff,
@@ -419,11 +420,11 @@ mod tests {
     use shard::segment_holder::SegmentHolder;
     use shard::wal::SerdeWal;
     use tempfile::Builder;
-    use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc, oneshot, watch};
+    use tokio::sync::{mpsc, oneshot, watch};
     use wal::WalOptions;
 
     use super::*;
-    use crate::config::CollectionConfigInternal;
+    use crate::config::{CollectionConfigInternal, SharedCollectionConfig};
     use crate::operations::types::VectorsConfig;
     use crate::operations::vector_params_builder::VectorParamsBuilder;
     use crate::optimizers_builder::build_optimizers;
@@ -481,7 +482,7 @@ mod tests {
         config.params.vectors =
             VectorsConfig::Single(VectorParamsBuilder::new(DIM as u64, Distance::Dot).build());
         config.optimizer_config.max_segment_size = Some(1);
-        let config = Arc::new(TokioRwLock::new(config));
+        let config = SharedCollectionConfig::new(config);
 
         let optimizers = {
             let read = config.read().await;
@@ -501,7 +502,7 @@ mod tests {
             Arc::new(SaveOnDisk::load_or_init_default(dir.path().join("payload.schema")).unwrap());
         let wal: SerdeWal<OperationWithClockTag> =
             SerdeWal::new(dir.path(), WalOptions::default()).unwrap();
-        let wal = Arc::new(TokioMutex::new(wal));
+        let wal = LockedWal::new(wal);
 
         let (update_sender, update_receiver) = mpsc::channel(8);
         let (optimize_sender, _optimize_receiver) = mpsc::channel(8);
@@ -514,7 +515,7 @@ mod tests {
             optimize_sender,
             wal,
             segments.clone(),
-            Arc::new(TokioRwLock::new(())),
+            UpdateOperationLock::new(),
             UpdateTracker::default(),
             false,
             optimizers,

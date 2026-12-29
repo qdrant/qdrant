@@ -15,20 +15,21 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use segment::types::ShardKey;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use super::ShardHolder;
 use super::shard_mapping::ShardKeyMapping;
 use crate::collection::payload_index_schema::PayloadIndexSchema;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::config::{CollectionConfigInternal, ShardingMethod};
+use crate::config::{ShardingMethod, SharedCollectionConfig};
 use crate::hash_ring::HashRingRouter;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
-use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState, ShardReplicaSet};
+use crate::shards::replica_set::{
+    AbortShardTransferCallback, ChangePeerFromState, ShardReplicaSet,
+};
 use crate::shards::resharding::ReshardingStage;
 use crate::shards::shard::{PeerId, ShardId};
 use crate::shards::shard_config::ShardConfig;
@@ -319,13 +320,13 @@ impl ShardHolder {
         &mut self,
         collection_path: &Path,
         collection_id: &CollectionId,
-        collection_config: Arc<RwLock<CollectionConfigInternal>>,
+        collection_config: SharedCollectionConfig,
         effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         channel_service: ChannelService,
         on_peer_failure: ChangePeerFromState,
-        abort_shard_transfer: AbortShardTransfer,
+        abort_shard_transfer: AbortShardTransferCallback,
         this_peer_id: PeerId,
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,

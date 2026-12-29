@@ -25,9 +25,9 @@ use shard::segment_holder::{FlushMode, SegmentHolder, TmpSegmentAbsorbLimits};
 use shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 use tempfile::Builder;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
 
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::SharedCollectionConfig;
 use crate::shards::local_shard::LocalShard;
 use crate::shards::local_shard::snapshot::{proxy_all_segments_and_apply, snapshot_all_segments};
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
@@ -286,7 +286,7 @@ async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         Handle::current(),
@@ -386,7 +386,7 @@ async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         Handle::current(),
@@ -511,7 +511,7 @@ async fn test_flush_pass_respects_wal_ack_pin_taken_while_it_runs() {
         0,
         "test".to_string(),
         collection_dir.path(),
-        Arc::new(RwLock::new(config.clone())),
+        SharedCollectionConfig::new(config.clone()),
         Arc::new(Default::default()),
         payload_index_schema,
         Handle::current(),

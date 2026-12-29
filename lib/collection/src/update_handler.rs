@@ -26,6 +26,7 @@ use crate::operations::types::CollectionResult;
 use crate::shards::CollectionId;
 use crate::shards::local_shard::LocalShardClocks;
 use crate::shards::update_tracker::UpdateTracker;
+use crate::update_operation_lock::UpdateOperationLock;
 use crate::update_workers::UpdateWorkers;
 use crate::update_workers::applied_seq::AppliedSeqHandler;
 use crate::update_workers::internal_update_result::InternalUpdateResult;
@@ -124,13 +125,9 @@ pub struct UpdateHandler {
     /// Whether we have ever triggered optimizers since starting.
     has_triggered_optimizers: Arc<AtomicBool>,
 
-    /// Scroll read lock
-    /// The lock, which must prevent updates during scroll + retrieve operations
-    /// Consistency of scroll operations is especially important for internal processes like
-    /// re-sharding and shard transfer, so explicit lock for those operations is required.
-    ///
-    /// Write lock must be held for updates, while read lock must be held for scroll
-    scroll_read_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Shared with [`LocalShard`](crate::shards::local_shard::LocalShard), which takes it to block
+    /// updates during scroll + retrieve operations.
+    update_operation_lock: UpdateOperationLock,
 
     update_tracker: UpdateTracker,
 
@@ -156,7 +153,7 @@ impl UpdateHandler {
         prevent_unoptimized: bool,
         clocks: LocalShardClocks,
         shard_path: PathBuf,
-        scroll_read_lock: Arc<tokio::sync::RwLock<()>>,
+        update_operation_lock: UpdateOperationLock,
         update_tracker: UpdateTracker,
         applied_seq_handler: Arc<AppliedSeqHandler>,
     ) -> Self {
@@ -184,7 +181,7 @@ impl UpdateHandler {
             clocks,
             shard_path,
             has_triggered_optimizers: Default::default(),
-            scroll_read_lock,
+            update_operation_lock,
             update_tracker,
             applied_seq_handler,
         }
@@ -210,7 +207,7 @@ impl UpdateHandler {
                 self.max_optimization_threads,
                 self.has_triggered_optimizers.clone(),
                 self.payload_index_schema.clone(),
-                self.scroll_read_lock.clone(),
+                self.update_operation_lock.clone(),
                 self.update_tracker.clone(),
                 optimization_finished_sender,
             ),
@@ -218,7 +215,7 @@ impl UpdateHandler {
 
         let wal = self.wal.clone();
         let segments = self.segments.clone();
-        let scroll_read_lock = self.scroll_read_lock.clone();
+        let update_operation_lock = self.update_operation_lock.clone();
         let update_tracker = self.update_tracker.clone();
         let collection_name = self.collection_name.clone();
         let applied_seq_handler = self.applied_seq_handler.clone();
@@ -234,7 +231,7 @@ impl UpdateHandler {
             tx,
             wal,
             segments,
-            scroll_read_lock,
+            update_operation_lock,
             update_tracker,
             self.prevent_unoptimized,
             self.optimizers.clone(),
