@@ -103,6 +103,9 @@ fn pass_kernel<S: BytesSimilarity>() -> Option<PassKernel<VectorElementTypeByte>
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Some(neon::similarity_bytes_blocked_neon_udot::<S>);
+        }
         if std::arch::is_aarch64_feature_detected!("neon") {
             return Some(neon::similarity_bytes_blocked_neon::<S>);
         }
