@@ -10,29 +10,26 @@
 use std::cmp::{max, min};
 use std::ops::Bound;
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::str::FromStr;
 
 use blobstore::Blob;
-use common::ambient::hw::HwMetric;
 use common::condition_checker::{CheckItem, ConditionChecker, Partitioner, Rest, Select};
 use common::types::PointOffsetType;
 use itertools::Either;
 use ordered_float::OrderedFloat;
-use uuid::Uuid;
 
 use super::numeric_index_read::NumericIndexRead;
 use super::{Encodable, NumericIndexInner, ReadOnlyNumericIndexInner};
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::UniversalReadExt;
 use crate::index::condition_checker::ConditionCheckerEnum;
-use crate::index::field_index::numeric_point::{Numericable, Point};
+use crate::index::field_index::numeric_point::Numericable;
 use crate::index::field_index::on_disk_point_to_values::StoredValue;
 use crate::index::field_index::stat_tools::estimate_multi_value_selection_cardinality;
 use crate::index::field_index::utils::check_boundaries;
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
 use crate::types::{
-    FieldCondition, FloatPayloadType, IntPayloadType, Match, MatchValue, PayloadKeyType, Range,
-    RangeInterface, UuidIntType, ValueVariants,
+    FieldCondition, FloatPayloadType, IntPayloadType, PayloadKeyType, Range, RangeInterface,
+    UuidIntType,
 };
 
 /// Histogram-driven cardinality estimation for a range condition.
@@ -103,29 +100,7 @@ where
     })
 }
 
-/// Estimate the number of points carrying exactly `value`.
-pub(super) fn estimate_points<T, I>(index: &I, value: &T) -> OperationResult<usize>
-where
-    T: Encodable + Numericable + StoredValue + Send + Sync + Default,
-    I: NumericIndexRead<T>,
-{
-    let start = Bound::Included(Point::new(*value, PointOffsetType::MIN));
-    let end = Bound::Included(Point::new(*value, PointOffsetType::MAX));
-
-    // We have to do 2 times binary search in mmap and immutable storage.
-    HwMetric::PayloadIndexIoRead
-        .bump(2 * ((index.total_unique_values_count()? as f32).log2().ceil() as usize));
-
-    let range_size = index.values_range_size(start, end)?;
-    if range_size == 0 {
-        return Ok(0);
-    }
-    let avg_values_per_point =
-        index.total_unique_values_count()? as f32 / index.get_points_count() as f32;
-    Ok((range_size as f32 / avg_values_per_point).max(1.0).round() as usize)
-}
-
-/// Point iterator for a `match`/`range` field condition.
+/// Point iterator for a `range` field condition.
 ///
 /// Returns `Ok(None)` when the condition is not one a numeric index can
 /// serve.
@@ -137,20 +112,6 @@ where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,
 {
-    if let Some(Match::Value(MatchValue {
-        value: ValueVariants::String(keyword),
-    })) = &condition.r#match
-    {
-        let keyword = keyword.as_str();
-
-        if let Ok(uuid) = Uuid::from_str(keyword) {
-            let value = T::from_u128(uuid.as_u128());
-            let start = Bound::Included(Point::new(value, PointOffsetType::MIN));
-            let end = Bound::Included(Point::new(value, PointOffsetType::MAX));
-            return Ok(Some(Box::new(index.values_range(start, end)?)));
-        }
-    }
-
     let Some(range_cond) = condition.range.as_ref() else {
         return Ok(None);
     };
@@ -172,7 +133,7 @@ where
     Ok(Some(Box::new(index.values_range(start_bound, end_bound)?)))
 }
 
-/// Cardinality estimation for a `match`/`range` field condition.
+/// Cardinality estimation for a `range` field condition.
 pub(super) fn estimate_cardinality<T, I>(
     index: &I,
     condition: &FieldCondition,
@@ -181,22 +142,6 @@ where
     T: Encodable + Numericable + StoredValue + Send + Sync + Default,
     I: NumericIndexRead<T>,
 {
-    if let Some(Match::Value(MatchValue {
-        value: ValueVariants::String(keyword),
-    })) = &condition.r#match
-    {
-        let keyword = keyword.as_str();
-        if let Ok(uuid) = Uuid::from_str(keyword) {
-            let key = T::from_u128(uuid.as_u128());
-
-            let estimated_count = estimate_points(index, &key)?;
-            return Ok(Some(
-                CardinalityEstimation::exact(estimated_count)
-                    .with_primary_clause(PrimaryCondition::Condition(Box::new(condition.clone()))),
-            ));
-        }
-    }
-
     condition
         .range
         .as_ref()
