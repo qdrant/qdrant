@@ -63,8 +63,8 @@ BLOCKED_ERROR_MESSAGE = "Snapshot recovery from remote URLs is disabled"
 
 
 def assert_url_recovery_blocked(response: requests.Response):
-    assert response.status_code == 403, (
-        f"Expected 403 Forbidden, got {response.status_code}: {response.text}"
+    assert response.status_code == 400, (
+        f"Expected 400 Bad Request, got {response.status_code}: {response.text}"
     )
     error = response.json()["status"]["error"]
     assert BLOCKED_ERROR_MESSAGE in error, (
@@ -75,7 +75,7 @@ def assert_url_recovery_blocked(response: requests.Response):
 # Assert that disabling URL-based snapshot recovery through the
 # `QDRANT__SERVICE__ENABLE_SNAPSHOT_URL_RECOVERY=false` environment variable is
 # actually respected by every snapshot recovery endpoint that accepts a remote
-# URL: the service must reject `http`/`https` locations with a `403 Forbidden`
+# URL: the service must reject `http`/`https` locations with a `400 Bad Request`
 # response before attempting any download.
 def test_disable_url_snapshot_recovery(tmp_path: pathlib.Path):
     assert_project_root()
@@ -195,7 +195,7 @@ def test_disable_url_snapshot_recovery_internal_grpc(tmp_path: pathlib.Path):
 
         with pytest.raises(grpc.RpcError) as error:
             recover(request, timeout=10)
-        assert error.value.code() == grpc.StatusCode.PERMISSION_DENIED, (
+        assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT, (
             f"{url} with priority {priority} from peer {from_peer_id}: "
             f"{error.value.code()} {error.value.details()}"
         )

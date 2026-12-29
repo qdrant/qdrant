@@ -199,7 +199,7 @@ impl ServiceConfig {
     /// Must be checked before connecting to a URL a user provided.
     pub fn check_snapshot_url_recovery(&self, url: &Url) -> Result<(), StorageError> {
         if !self.enable_snapshot_url_recovery {
-            return Err(StorageError::forbidden(
+            return Err(StorageError::bad_request(
                 "Snapshot recovery from remote URLs is disabled in the configuration",
             ));
         }
@@ -1051,7 +1051,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(service.check_snapshot_url_recovery(&allowed).is_err());
+        assert!(matches!(
+            service.check_snapshot_url_recovery(&allowed),
+            Err(StorageError::BadRequest { description })
+                if description == "Snapshot recovery from remote URLs is disabled in the configuration",
+        ));
 
         // Invalid entry must fail to load, rather than be ignored
         let result = service_config(
