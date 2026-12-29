@@ -32,6 +32,7 @@ tracy = ["tracing-tracy"]
 tracing-tracy = ["tracing", "dep:tracing-tracy"]
 tokio-tracing = ["tokio/tracing"]
 dial9 = ["storage/dial9"]
+otel = ["tracing", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 stacktrace = ["rstack-self"]
 chaos-testing = []
 data-consistency-check = ["collection/data-consistency-check"]
@@ -148,6 +149,10 @@ tracing-log = { version = "0.2", default-features = false, features = [
     "std",
 ] }
 tracing-tracy = { version = "0.12.0", features = ["ondemand"], optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
 
 # Only usable with `--cfg tokio_unstable`, see `src/tracing/mod.rs`
 [target.'cfg(tokio_unstable)'.dependencies]
@@ -329,6 +334,10 @@ tonic-prost = { version = "0.14.6" }
 tonic-prost-build = { version = "0.14.6" }
 tonic-reflection = "0.14.6"
 tracing = { version = "0.1", features = ["async-await"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 uuid = { version = "1.23", features = ["v4", "serde"] }
 validator = { version = "0.20.0", features = ["derive"] }
 zerocopy = { version = "0.8.50", features = ["derive"] }
