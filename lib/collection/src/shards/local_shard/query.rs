@@ -74,13 +74,10 @@ impl LocalShard {
         timeout: Duration,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let start_time = std::time::Instant::now();
-        let searches_f = self.do_search(
-            Arc::new(CoreSearchRequestBatch {
-                searches: request.searches,
-            }),
-            search_runtime_handle,
-            timeout,
-        );
+        let searches = Arc::new(CoreSearchRequestBatch {
+            searches: request.searches,
+        });
+        let searches_f = self.do_search(searches.clone(), search_runtime_handle, timeout);
 
         let scrolls_f =
             self.query_scroll_batch(Arc::new(request.scrolls), search_runtime_handle, timeout);
@@ -96,7 +93,13 @@ impl LocalShard {
         let timeout = timeout.saturating_sub(start_time.elapsed());
 
         let plans_futures = request.root_plans.into_iter().map(|root_plan| {
-            self.resolve_plan(root_plan, &prefetch_holder, search_runtime_handle, timeout)
+            self.resolve_plan(
+                root_plan,
+                &searches,
+                &prefetch_holder,
+                search_runtime_handle,
+                timeout,
+            )
         });
 
         let batched_scored_points = futures::future::try_join_all(plans_futures).await?;
@@ -171,6 +174,7 @@ impl LocalShard {
     async fn resolve_plan(
         &self,
         root_plan: RootPlan,
+        searches: &CoreSearchRequestBatch,
         prefetch_holder: &PrefetchResults,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
@@ -181,6 +185,24 @@ impl LocalShard {
             with_vector,
             with_prefetch_scores,
         } = root_plan;
+
+        if let Some(idx) = merge_plan.plain_search() {
+            let points = prefetch_holder.get(FetchedSource::Search(idx))?;
+            let search = searches.searches.get(idx).ok_or_else(|| {
+                CollectionError::service_error("Expected a planned search to exist")
+            })?;
+            let points = self
+                .fill_search_result(
+                    search,
+                    points,
+                    with_payload,
+                    with_vector,
+                    search_runtime_handle,
+                    timeout,
+                )
+                .await?;
+            return Ok(vec![points]);
+        }
 
         // resolve merging plan
         let results = self
