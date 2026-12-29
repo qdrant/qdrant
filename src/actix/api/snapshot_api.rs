@@ -665,8 +665,6 @@ async fn recover_partial_snapshot(
     };
 
     let future = cancel::future::spawn_cancel_on_drop(async move |cancel| {
-        let _recovery_lock = recovery_lock;
-
         let collection_pass = multipass.issue_pass(&collection);
 
         let cancel_safe = async {
@@ -709,6 +707,7 @@ async fn recover_partial_snapshot(
         replica_set
             .partial_snapshot_meta
             .count_recovery(received_bytes);
+        recovery_lock.succeed();
 
         Ok(())
     })
@@ -771,7 +770,6 @@ async fn recover_partial_snapshot_from(
     };
 
     let future = cancel::future::spawn_cancel_on_drop(async move |cancel| {
-        let _recovery_lock = recovery_lock;
         let download_start_time = tokio::time::Instant::now();
 
         let cancel_safe = async {
@@ -853,7 +851,10 @@ async fn recover_partial_snapshot_from(
         let (collection, partial_snapshot_temp_path, bytes_downloaded) =
             match create_partial_snapshot_result {
                 Ok(output) => output,
-                Err(StorageError::EmptyPartialSnapshot { .. }) => return Ok(false),
+                Err(StorageError::EmptyPartialSnapshot { .. }) => {
+                    recovery_lock.succeed();
+                    return Ok(false);
+                }
                 Err(err) => return Err(err),
             };
 
@@ -889,6 +890,7 @@ async fn recover_partial_snapshot_from(
         replica_set
             .partial_snapshot_meta
             .count_recovery(bytes_downloaded);
+        recovery_lock.succeed();
 
         Ok(true)
     })

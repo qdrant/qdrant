@@ -7,8 +7,8 @@ use collection::operations::snapshot_ops::{
     ShardSnapshotLocation, SnapshotDescription, SnapshotPriority,
 };
 use collection::operations::verification::VerificationPass;
-use collection::shards::replica_set::ShardReplicaSet;
 use collection::shards::replica_set::replica_set_state::ReplicaState;
+use collection::shards::replica_set::{PartialSnapshotRecoveryGuard, ShardReplicaSet};
 use collection::shards::shard::{PeerId, ShardId};
 use collection::shards::shard_holder::recovery_guard::RecoveryProgressHandle;
 use collection::shards::shard_holder::shard_not_found_error;
@@ -22,7 +22,6 @@ use storage::content_manager::snapshots::download_result::DownloadResult;
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::AccessRequirements;
-use tokio::sync::OwnedRwLockWriteGuard;
 
 use super::auth::Auth;
 use super::http_client::HttpClient;
@@ -453,7 +452,7 @@ pub async fn try_take_partial_snapshot_recovery_lock(
     shard_id: ShardId,
     auth: &Auth,
     pass: &VerificationPass,
-) -> Result<Option<OwnedRwLockWriteGuard<()>>, StorageError> {
+) -> Result<PartialSnapshotRecoveryGuard, StorageError> {
     let collection_pass = auth
         .check_global_access(
             AccessRequirements::new().manage(),
@@ -465,7 +464,7 @@ pub async fn try_take_partial_snapshot_recovery_lock(
         .toc(auth, pass)
         .get_collection(&collection_pass)
         .await?
-        .try_take_partial_snapshot_recovery_lock(shard_id, RecoveryType::Partial)
+        .try_take_partial_snapshot_recovery_lock(shard_id)
         .await?;
 
     Ok(recovery_lock)
