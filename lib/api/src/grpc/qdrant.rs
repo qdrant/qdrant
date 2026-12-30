@@ -407,6 +407,7 @@ pub struct GeoRadius {
     pub center: ::core::option::Option<GeoPoint>,
     /// In meters
     #[prost(float, tag = "2")]
+    #[validate(custom(function = "crate::grpc::validate::validate_geo_radius_meters"))]
     pub radius: f32,
 }
 #[allow(clippy::all)]

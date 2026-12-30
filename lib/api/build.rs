@@ -326,6 +326,7 @@ fn configure_validation(builder: Builder) -> Builder {
             ("GeoPolygon.exterior", "custom(function = \"crate::grpc::validate::validate_geo_polygon_exterior\"), nested"),
             ("GeoPolygon.interiors", "custom(function = \"crate::grpc::validate::validate_geo_polygon_interiors\"), nested"),
             ("GeoRadius.center", ""),
+            ("GeoRadius.radius", "custom(function = \"crate::grpc::validate::validate_geo_radius_meters\")"),
             ("GeoDistance.origin", ""),
             ("Filter.should", ""),
             ("Filter.must", ""),

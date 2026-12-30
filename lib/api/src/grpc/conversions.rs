@@ -2408,10 +2408,15 @@ impl TryFrom<GeoRadius> for segment::types::GeoRadius {
             GeoRadius {
                 center: Some(c),
                 radius,
-            } => Ok(Self {
-                center: segment::types::GeoPoint::from(c),
-                radius: OrderedFloat(FloatPayloadType::from(radius)),
-            }),
+            } => {
+                let radius = FloatPayloadType::from(radius);
+                segment::types::validate_geo_radius_meters(radius)
+                    .map_err(|err| Status::invalid_argument(err.to_string()))?;
+                Ok(Self {
+                    center: segment::types::GeoPoint::from(c),
+                    radius: OrderedFloat(radius),
+                })
+            }
             _ => Err(Status::invalid_argument("Malformed GeoRadius type")),
         }
     }
@@ -4410,5 +4415,25 @@ mod tests {
         let filter = nested_filter(MAX_FILTER_NESTING + 1);
         let err = segment::types::Filter::try_from(filter).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn geo_radius_conversion_rejects_invalid_radius() {
+        let radius = |radius: f32| GeoRadius {
+            center: Some(GeoPoint {
+                lon: 13.4,
+                lat: 52.5,
+            }),
+            radius,
+        };
+
+        assert!(segment::types::GeoRadius::try_from(radius(1000.0)).is_ok());
+        assert!(segment::types::GeoRadius::try_from(radius(0.0)).is_ok());
+        // Infinity matches every point
+        let infinite = segment::types::GeoRadius::try_from(radius(f32::INFINITY)).unwrap();
+        assert_eq!(infinite.radius.0, f64::INFINITY);
+        assert!(segment::types::GeoRadius::try_from(radius(-1.0)).is_err());
+        assert!(segment::types::GeoRadius::try_from(radius(f32::NAN)).is_err());
+        assert!(segment::types::GeoRadius::try_from(radius(f32::NEG_INFINITY)).is_err());
     }
 }
