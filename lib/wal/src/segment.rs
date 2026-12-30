@@ -2,6 +2,8 @@ use std::cmp::{Ordering, min};
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
 #[cfg(target_os = "windows")]
 use std::time::Duration;
 use std::{fmt, mem, ptr, thread};
@@ -112,6 +114,9 @@ pub struct Segment {
     crc: u32,
     /// Offset of last flush.
     flush_offset: usize,
+    /// Set once a flush fails. The kernel may drop the pages it failed to write and report
+    /// success on the next flush, so the segment can't be trusted after that.
+    flush_failed: Arc<AtomicBool>,
 }
 
 impl Segment {
@@ -215,6 +220,7 @@ impl Segment {
             index: Vec::new(),
             crc: seed,
             flush_offset: 0,
+            flush_failed: Arc::default(),
         };
         debug!("{segment:?}: created");
         Ok(segment)
@@ -301,6 +307,7 @@ impl Segment {
             index,
             crc,
             flush_offset: 0,
+            flush_failed: Arc::default(),
         };
 
         // Bump flush offset next to last entry, we don't need to flush any existing data
@@ -417,6 +424,11 @@ impl Segment {
         self.flush_offset = min(self.flush_offset, zero_start);
     }
 
+    /// Returns `true` if any flush of this segment has failed.
+    pub(crate) fn flush_failed(&self) -> bool {
+        self.flush_failed.load(atomic::Ordering::Relaxed)
+    }
+
     /// Flushes recently written entries to durable storage.
     pub fn flush(&mut self) -> Result<()> {
         trace!("{self:?}: flushing");
@@ -433,13 +445,13 @@ impl Segment {
                 trace!("{self:?}: flushing byte range [{start}, {end})");
                 let mut view = unsafe { self.mmap.clone() };
                 view.restrict(start, end - start)?;
-                view.flush()?;
+                track_flush(&self.flush_failed, view.flush())?;
             }
             Ordering::Greater => {
                 // most likely truncated in between flushes
                 // register new flush offset & flush the whole segment
                 error!("{self:?}: invalid flush range, flushing everything");
-                self.mmap.flush()?;
+                track_flush(&self.flush_failed, self.mmap.flush())?;
             }
         }
 
@@ -452,6 +464,8 @@ impl Segment {
         trace!("{self:?}: async flushing");
         let start = self.flush_offset;
         let end = self.size();
+
+        let flush_failed = self.flush_failed.clone();
 
         match start.cmp(&end) {
             Ordering::Equal => thread::spawn(move || Ok(())), // nothing to flush
@@ -468,7 +482,8 @@ impl Segment {
 
                 thread::spawn(move || {
                     trace!("{log_msg}");
-                    view.restrict(start, end - start).and_then(|_| view.flush())
+                    view.restrict(start, end - start)?;
+                    track_flush(&flush_failed, view.flush())
                 })
             }
             Ordering::Greater => {
@@ -482,7 +497,7 @@ impl Segment {
 
                 thread::spawn(move || {
                     error!("{log_msg}");
-                    view.flush()
+                    track_flush(&flush_failed, view.flush())
                 })
             }
         }
@@ -614,6 +629,7 @@ impl Segment {
             index,
             crc: _,
             flush_offset,
+            flush_failed: _,
         } = self;
         let mmap_len = mmap.len();
 
@@ -660,6 +676,7 @@ impl fmt::Debug for Segment {
         let Self {
             path,
             flush_offset,
+            flush_failed: _,
             mmap: _,
             index: _,
             crc: _,
@@ -674,6 +691,14 @@ impl fmt::Debug for Segment {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// Sets `flush_failed` if the flush failed.
+fn track_flush(flush_failed: &AtomicBool, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        flush_failed.store(true, atomic::Ordering::Relaxed);
+    }
+    result
 }
 
 /// Copies data from `src` to `dst`
@@ -728,6 +753,12 @@ mod test {
     use super::{Segment, padding};
     use crate::segment::{HEADER_LEN, entry_size_disk};
     use crate::test_utils::EntryGenerator;
+
+    impl Segment {
+        pub(crate) fn fail_flush(&self) {
+            super::track_flush(&self.flush_failed, Err(ErrorKind::Other.into())).unwrap_err();
+        }
+    }
 
     #[test]
     fn test_pad_len() {
