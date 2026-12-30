@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "turbo_simd"
 harness = false
+
+[[bench]]
+name = "binary_encode"
+harness = false
