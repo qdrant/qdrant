@@ -332,6 +332,13 @@ fn populate_simple(slice: &[u8]) {
     );
 }
 
+#[cfg(any(unix, test))]
+fn fits_in_single_page(addr: usize, len: usize, page_size: usize) -> bool {
+    debug_assert!(page_size.is_power_of_two());
+    let offset_in_page = addr & (page_size - 1);
+    len <= page_size - offset_in_page
+}
+
 /// Call [`will_need`] unless the region fits into a single page.
 ///
 /// Use-case: the `region` is inside `MADV_RANDOM` memory map, but it spans
@@ -342,17 +349,13 @@ fn populate_simple(slice: &[u8]) {
 pub fn will_need_multiple_pages(region: &[u8]) {
     cfg_select! {
         unix => {
-            let Some(page_mask) = page_size().map(|s| s - 1) else {
+            let Some(page_size) = page_size() else {
                 return;
             };
 
-            let offset_in_page = region.as_ptr().addr() & page_mask;
-            if offset_in_page + region.len() <= page_mask {
-                // Data fits within a single page, do nothing.
-                return;
+            if !fits_in_single_page(region.as_ptr().addr(), region.len(), page_size) {
+                will_need(region);
             }
-
-            will_need(region);
         }
         _ => _ = region,
     }
@@ -454,4 +457,42 @@ fn get_page_size() -> Result<usize, String> {
         return Err(format!("Page size {page_size} is not a power of two"));
     }
     Ok(page_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fits_in_single_page;
+
+    const PAGE_SIZE: usize = 4096;
+
+    #[test]
+    fn empty_region_fits_at_any_offset() {
+        for offset in 0..PAGE_SIZE {
+            assert!(fits_in_single_page(offset, 0, PAGE_SIZE));
+        }
+    }
+
+    #[test]
+    fn aligned_region_fits_up_to_one_page() {
+        assert!(fits_in_single_page(0, PAGE_SIZE, PAGE_SIZE));
+        assert!(!fits_in_single_page(0, PAGE_SIZE + 1, PAGE_SIZE));
+    }
+
+    #[test]
+    fn last_byte_fits_in_page() {
+        assert!(fits_in_single_page(PAGE_SIZE - 1, 1, PAGE_SIZE));
+        assert!(!fits_in_single_page(PAGE_SIZE - 1, 2, PAGE_SIZE));
+    }
+
+    #[test]
+    fn unaligned_region_fits_up_to_next_page() {
+        let addr = 0x10_0000 + 100;
+        assert!(fits_in_single_page(addr, 3996, PAGE_SIZE));
+        assert!(!fits_in_single_page(addr, 3997, PAGE_SIZE));
+    }
+
+    #[test]
+    fn large_length_does_not_overflow() {
+        assert!(!fits_in_single_page(1, usize::MAX, PAGE_SIZE));
+    }
 }
