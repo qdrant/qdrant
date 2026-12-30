@@ -203,6 +203,25 @@ impl CollectionUpdateOperations {
             Self::StagingOperation(_) => None,
         }
     }
+
+    /// If this operation creates a payload index, return the field it indexes.
+    ///
+    /// Used during WAL replay to skip building an index that was dropped from the collection's
+    /// payload index schema after this operation was written.
+    pub fn created_field_index(&self) -> Option<&JsonPath> {
+        match self {
+            Self::FieldIndexOperation(FieldIndexOperations::CreateIndex(op)) => {
+                Some(&op.field_name)
+            }
+            Self::FieldIndexOperation(FieldIndexOperations::DeleteIndex(_))
+            | Self::PointOperation(_)
+            | Self::VectorOperation(_)
+            | Self::PayloadOperation(_)
+            | Self::VectorNameOperation(_) => None,
+            #[cfg(feature = "staging")]
+            Self::StagingOperation(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, EnumDiscriminants, Hash)]

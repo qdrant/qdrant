@@ -80,4 +80,22 @@ impl PendingChange {
             PendingChange::VectorNameChange { intent, .. } => intent.version(),
         }
     }
+
+    /// If this change creates a payload index, return the field it indexes.
+    pub fn created_field_index(&self) -> Option<&PayloadKeyType> {
+        match self {
+            PendingChange::IndexChange { field_name, change } => match change {
+                ProxyIndexChange::Create(_, _) => Some(field_name),
+                ProxyIndexChange::Delete(_) | ProxyIndexChange::DeleteIfIncompatible(_, _) => None,
+            },
+            PendingChange::DeletePoint {
+                point_id: _,
+                versions: _,
+            }
+            | PendingChange::VectorNameChange {
+                vector_name: _,
+                intent: _,
+            } => None,
+        }
+    }
 }
