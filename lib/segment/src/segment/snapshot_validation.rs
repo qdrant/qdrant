@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use common::ambient;
+use common::fs::{atomic_save_json, read_json};
 use common::reason::reason;
 use common::storage_version::StorageVersion;
 use common::universal_io::{MmapFile, MmapFs};
@@ -15,8 +16,10 @@ use sparse::common::types::{QuantizedU8, Weight};
 use sparse::index::inverted_index::InvertedIndex;
 use sparse::index::inverted_index::inverted_index_compressed_mmap::InvertedIndexCompressedMmap;
 
+use super::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use super::{Segment, SegmentVersion};
 use crate::common::operation_error::{OperationError, OperationResult};
+use crate::data_types::manifest::SegmentManifest;
 use crate::index::field_index::full_text_index;
 use crate::index::payload_config::{PayloadConfig, PayloadIndexType};
 use crate::index::sparse_index::sparse_index_config::SparseIndexConfig;
@@ -35,7 +38,7 @@ pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<
     // A payload config that fails to load fails loading the segment, leave that to the load
     if let Ok(Some(payload_config)) = PayloadConfig::load_universal(&MmapFs, &payload_config_path) {
         for (field, index) in payload_config.indices.iter() {
-            validate_full_text_index(field, &index.schema, &payload_index_path)?;
+            validate_full_text_index(field, &index.schema, segment_path, &payload_index_path)?;
         }
     }
 
@@ -50,7 +53,7 @@ pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<
     let state = Segment::load_state(segment_path)?;
     for (vector_name, sparse_config) in &state.config.sparse_vector_data {
         let index_path = get_vector_index_path(segment_path, vector_name);
-        validate_sparse_vector_index(vector_name, &sparse_config.index, &index_path)?;
+        validate_sparse_vector_index(vector_name, &sparse_config.index, segment_path, &index_path)?;
     }
 
     Ok(())
@@ -65,6 +68,7 @@ pub(super) fn validate_restored_segment(segment_path: &Path) -> OperationResult<
 fn validate_sparse_vector_index(
     vector_name: &VectorName,
     config: &SparseIndexConfig,
+    segment_path: &Path,
     path: &Path,
 ) -> OperationResult<()> {
     if !config.index_type.is_persisted() {
@@ -93,7 +97,7 @@ fn validate_sparse_vector_index(
         log::warn!(
             "Sparse vector index {vector_name:?} from snapshot is invalid, removing it to rebuild on load: {err}",
         );
-        fs::remove_dir_all(path)?;
+        remove_invalid_index(segment_path, path)?;
     }
 
     Ok(())
@@ -108,6 +112,7 @@ fn validate_sparse_vector_index(
 fn validate_full_text_index(
     field: &JsonPath,
     schema: &PayloadFieldSchema,
+    segment_path: &Path,
     payload_index_path: &Path,
 ) -> OperationResult<()> {
     let params = schema.expand();
@@ -121,9 +126,33 @@ fn validate_full_text_index(
         log::warn!(
             "Full-text index of payload field {field} from snapshot is invalid, removing it to rebuild on load: {err}",
         );
-        fs::remove_dir_all(&path)?;
+        remove_invalid_index(segment_path, &path)?;
     }
 
+    Ok(())
+}
+
+/// Remove the directory of an invalid index, and its files from the manifest of a segment restored
+/// from a partial snapshot.
+///
+/// The manifest lists the files that the segment has after the snapshot is merged into a shard.
+/// If it still listed the removed files, they would look like files that are missing,
+/// or the shard would keep its own older ones.
+fn remove_invalid_index(segment_path: &Path, index_path: &Path) -> OperationResult<()> {
+    fs::remove_dir_all(index_path)?;
+
+    // Only partial snapshots have a manifest
+    let manifest_path = segment_path.join(SEGMENT_MANIFEST_FILE_NAME);
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+
+    let mut manifest: SegmentManifest = read_json(&manifest_path)?;
+    manifest
+        .file_versions
+        .retain(|file, _version| !segment_path.join(file).starts_with(index_path));
+
+    atomic_save_json(&manifest_path, &manifest)?;
     Ok(())
 }
 

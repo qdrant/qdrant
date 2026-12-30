@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::flags::FeatureFlags;
+use common::fs::{atomic_save_json, read_json};
 use common::types::DeferredBehavior;
 use half::f16;
 use posting_list::CHUNK_LEN;
@@ -23,16 +24,19 @@ use uuid::Uuid;
 use zerocopy::FromBytes as _;
 
 use crate::data_types::index::TextIndexParams;
+use crate::data_types::manifest::SegmentManifest;
 use crate::data_types::named_vectors::NamedVectors;
 use crate::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal};
 use crate::entry::entry_point::{
     NonAppendableSegmentEntry as _, ReadSegmentEntry as _, SegmentEntry as _,
 };
+use crate::entry::snapshot_entry::SnapshotEntry as _;
 use crate::index::payload_config::PayloadIndexType;
 use crate::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use crate::json_path::JsonPath;
 use crate::payload_json;
 use crate::segment::Segment;
+use crate::segment::snapshot::SEGMENT_MANIFEST_FILE_NAME;
 use crate::segment_constructor::segment_builder::SegmentBuilder;
 use crate::segment_constructor::{
     build_segment, get_payload_index_path, get_vector_index_path, load_segment,
@@ -159,6 +163,54 @@ fn test_restore_rebuilds_mismatching_sparse_index_datatype() {
     stored_config.save(&config_path).unwrap();
 
     assert_restore_rebuilds_sparse_index(&segment_path);
+}
+
+/// The manifest of a partial snapshot must not list the files of an index that was removed
+#[test]
+fn test_restore_removes_invalid_index_from_manifest() {
+    let _scope = ambient::test_guard();
+    let segments_dir = Builder::new().prefix("segments").tempdir().unwrap();
+    let segment_path = build_indexed_segment(
+        segments_dir.path(),
+        SparseIndexType::Mmap,
+        VectorStorageDatatype::Float32,
+    );
+    let index_path = get_vector_index_path(&segment_path, SPARSE);
+
+    let segment = load_segment(
+        &segment_path,
+        Uuid::nil(),
+        None,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
+    let manifest = segment.get_segment_manifest().unwrap();
+    drop(segment);
+
+    let manifest_path = segment_path.join(SEGMENT_MANIFEST_FILE_NAME);
+    atomic_save_json(&manifest_path, &manifest).unwrap();
+
+    // A sound index stays in the manifest
+    Segment::restore_snapshot_in_place(&segment_path).unwrap();
+    assert_eq!(
+        read_json::<SegmentManifest>(&manifest_path).unwrap(),
+        manifest,
+    );
+
+    corrupt_first_remainder::<f32>(&segment_path);
+    Segment::restore_snapshot_in_place(&segment_path).unwrap();
+    assert!(!index_path.exists());
+
+    let mut expected = manifest.clone();
+    expected
+        .file_versions
+        .retain(|file, _version| segment_path.join(file).exists());
+    assert!(expected.file_versions.len() < manifest.file_versions.len());
+    assert_eq!(
+        read_json::<SegmentManifest>(&manifest_path).unwrap(),
+        expected,
+    );
 }
 
 /// Restoring removes the invalid sparse index, and loading the segment rebuilds a sound one
