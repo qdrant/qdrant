@@ -6,12 +6,15 @@ use common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
 use common::generic_consts::Random;
 use common::top_k::TopK;
 use common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
+use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
 
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::vectors::QueryVector;
+use crate::id_tracker::IdTrackerRead;
 use crate::index::hnsw_index::chunk_spread::ChunkSpread;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
+use crate::types::PointIdType;
 use crate::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
@@ -431,10 +434,105 @@ impl<'a> FilteredScorer<'a> {
     }
 }
 
+const LARGEST_REASONABLE_ALLOCATION_SIZE: usize = 1_048_576;
+
+pub trait ExternalIdLookup {
+    fn lookup_external_id(&self, offset: PointOffsetType) -> Option<PointIdType>;
+}
+
+impl<T: IdTrackerRead> ExternalIdLookup for T {
+    fn lookup_external_id(&self, offset: PointOffsetType) -> Option<PointIdType> {
+        self.external_id(offset)
+    }
+}
+
+struct ExactTopK<'a> {
+    k: usize,
+    elements: Vec<(ScoredPointOffset, PointIdType)>,
+    threshold: ScoreType,
+    threshold_id: Option<PointIdType>,
+    id_lookup: &'a dyn ExternalIdLookup,
+}
+
+impl<'a> ExactTopK<'a> {
+    fn new(k: usize, id_lookup: &'a dyn ExternalIdLookup) -> Self {
+        assert!(k > 0, "k must be greater than zero");
+        let capacity = k.saturating_mul(2).min(LARGEST_REASONABLE_ALLOCATION_SIZE);
+        Self {
+            k,
+            elements: Vec::with_capacity(capacity),
+            threshold: ScoreType::NEG_INFINITY,
+            threshold_id: None,
+            id_lookup,
+        }
+    }
+
+    fn push(&mut self, point: ScoredPointOffset) {
+        if point.score.is_nan() || point.score < self.threshold {
+            return;
+        }
+        let Some(ext_id) = self.id_lookup.lookup_external_id(point.idx) else {
+            return;
+        };
+        if point.score == self.threshold
+            && let Some(threshold_id) = self.threshold_id
+            && ext_id >= threshold_id
+        {
+            return;
+        }
+        self.elements.push((point, ext_id));
+        if self.elements.len() >= self.k.saturating_mul(2) {
+            let k = self.k;
+            let (_, kth, _) = self.elements.select_nth_unstable_by(k - 1, cmp_exact_desc);
+            self.threshold = kth.0.score;
+            self.threshold_id = Some(kth.1);
+            self.elements.truncate(k);
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<ScoredPointOffset> {
+        self.elements.sort_unstable_by(cmp_exact_desc);
+        self.elements.truncate(self.k);
+        self.elements.into_iter().map(|(point, _)| point).collect()
+    }
+}
+
+#[inline(always)]
+fn cmp_exact_desc(
+    a: &(ScoredPointOffset, PointIdType),
+    b: &(ScoredPointOffset, PointIdType),
+) -> std::cmp::Ordering {
+    OrderedFloat(b.0.score)
+        .cmp(&OrderedFloat(a.0.score))
+        .then_with(|| a.1.cmp(&b.1))
+}
+
+enum TopKCollector<'a> {
+    Approx(TopK),
+    Exact(ExactTopK<'a>),
+}
+
+impl<'a> TopKCollector<'a> {
+    #[inline]
+    fn push(&mut self, point: ScoredPointOffset) {
+        match self {
+            Self::Approx(top_k) => top_k.push(point),
+            Self::Exact(top_k) => top_k.push(point),
+        }
+    }
+
+    fn into_vec(self) -> Vec<ScoredPointOffset> {
+        match self {
+            Self::Approx(top_k) => top_k.into_vec(),
+            Self::Exact(top_k) => top_k.into_vec(),
+        }
+    }
+}
+
 // We keep each scorer with its queue to reduce allocations and improve data locality.
 struct BatchSearch<'a> {
     raw_scorer: Box<dyn RawScorer + 'a>,
-    top_k: TopK,
+    top_k: TopKCollector<'a>,
 }
 
 pub struct BatchFilteredSearcher<'a> {
@@ -442,6 +540,7 @@ pub struct BatchFilteredSearcher<'a> {
     filters: ScorerFilters<'a>,
     /// Scoring path of the chunks of [`Self::peek_top_iter`]
     spread: ChunkSpread,
+    top: usize,
 }
 
 impl<'a> BatchFilteredSearcher<'a> {
@@ -468,7 +567,7 @@ impl<'a> BatchFilteredSearcher<'a> {
                     Some(quantized_vectors) => quantized_vectors.raw_scorer(query),
                     None => vectors.build_raw_scorer(query),
                 };
-                let top_k = TopK::new(top);
+                let top_k = TopKCollector::Approx(TopK::new(top));
                 raw_scorer.map(|raw_scorer| BatchSearch { raw_scorer, top_k })
             })
             .collect::<Result<_, _>>()?;
@@ -483,6 +582,7 @@ impl<'a> BatchFilteredSearcher<'a> {
             scorer_batch,
             filters,
             spread,
+            top,
         })
     }
 
@@ -504,7 +604,7 @@ impl<'a> BatchFilteredSearcher<'a> {
                 let raw_scorer = new_raw_scorer(vector.to_owned(), vector_storage).unwrap();
                 BatchSearch {
                     raw_scorer,
-                    top_k: TopK::new(top),
+                    top_k: TopKCollector::Approx(TopK::new(top)),
                 }
             })
             .collect();
@@ -517,6 +617,7 @@ impl<'a> BatchFilteredSearcher<'a> {
                 vector_storage.datatype(),
                 vector_storage.dense_chunk_reads(),
             ),
+            top,
         }
     }
 
@@ -573,6 +674,7 @@ impl<'a> BatchFilteredSearcher<'a> {
             mut scorer_batch,
             filters,
             spread: _,
+            top: _,
         } = self;
 
         // Ignore points without an entry in `point_deleted` (absent entries count as
@@ -613,6 +715,15 @@ impl<'a> BatchFilteredSearcher<'a> {
             .map(|BatchSearch { top_k, .. }| top_k.into_vec())
             .collect();
         Ok(results)
+    }
+
+    /// Enable deterministic tie-breaking by external point ID for exact search.
+    pub fn with_exact_id_tracker<I: IdTrackerRead>(mut self, id_tracker: &'a I) -> Self {
+        let top = self.top;
+        for batch in &mut self.scorer_batch {
+            batch.top_k = TopKCollector::Exact(ExactTopK::new(top, id_tracker));
+        }
+        self
     }
 
     /// This function expects deferred points to be already filtered from the iterator.
@@ -972,6 +1083,58 @@ mod tests {
                     "{vectors:?}, {distance:?}, point {point}, id {id}: {score} != {internal}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exact_top_k_rejects_nan_and_treats_signed_zeros_equally() {
+        struct IdentityLookup;
+        impl ExternalIdLookup for IdentityLookup {
+            fn lookup_external_id(&self, offset: PointOffsetType) -> Option<PointIdType> {
+                Some(PointIdType::NumId(u64::from(offset)))
+            }
+        }
+
+        let lookup = IdentityLookup;
+
+        // NaN scores must be rejected rather than admitted.
+        let mut top_nan = ExactTopK::new(2, &lookup);
+        top_nan.push(ScoredPointOffset {
+            idx: 0,
+            score: ScoreType::NAN,
+        });
+        top_nan.push(ScoredPointOffset { idx: 1, score: 1.0 });
+        let res = top_nan.into_vec();
+        assert_eq!(res, vec![ScoredPointOffset { idx: 1, score: 1.0 }]);
+
+        // -0.0 and +0.0 must be treated as equal across all k values so pagination
+        // prefixes stay consistent.
+        let inputs = [
+            ScoredPointOffset {
+                idx: 0,
+                score: -1.0,
+            },
+            ScoredPointOffset {
+                idx: 1,
+                score: -0.0,
+            },
+            ScoredPointOffset { idx: 2, score: 0.0 },
+            ScoredPointOffset { idx: 3, score: 0.0 },
+        ];
+        let mut full = ExactTopK::new(inputs.len(), &lookup);
+        for p in inputs {
+            full.push(p);
+        }
+        let full_ids: Vec<_> = full.into_vec().into_iter().map(|p| p.idx).collect();
+        assert_eq!(full_ids, vec![1, 2, 3, 0]);
+
+        for k in 1..=inputs.len() {
+            let mut collector = ExactTopK::new(k, &lookup);
+            for p in inputs {
+                collector.push(p);
+            }
+            let ids: Vec<_> = collector.into_vec().into_iter().map(|p| p.idx).collect();
+            assert_eq!(ids, full_ids[..k], "k={k}");
         }
     }
 }
