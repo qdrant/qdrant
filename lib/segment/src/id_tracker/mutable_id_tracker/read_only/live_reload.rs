@@ -12,11 +12,13 @@ use common::universal_io::{
 use super::{ReadOnlyAppendableIdTracker, TrackerFiles};
 use crate::common::operation_error::OperationResult;
 use crate::id_tracker::mutable_id_tracker::change::MappingChange;
-use crate::id_tracker::mutable_id_tracker::mappings_storage::{mappings_path, read_mappings_iter};
+use crate::id_tracker::mutable_id_tracker::mappings_storage::{
+    MappingRecord, mappings_path, read_mapping_records,
+};
 use crate::id_tracker::mutable_id_tracker::versions_storage::{
     VERSION_ELEMENT_SIZE, versions_path,
 };
-use crate::types::SeqNumberType;
+use crate::types::{PointIdType, SeqNumberType};
 
 /// Set of point offsets that changed during a [`ReadOnlyAppendableIdTracker::live_reload`].
 ///
@@ -219,7 +221,7 @@ impl<S: UniversalRead> ReadOnlyAppendableIdTracker<S> {
 
         // Consume new mapping changes. Inserts are buffered until committed (their version exists);
         // deletes act on the committed mapping immediately, and cancel still-pending inserts.
-        let changes = self.read_new_mapping_changes(fs, preloaded)?;
+        let changes = self.read_new_mapping_changes(fs, preloaded, committed)?;
 
         for change in &changes {
             log::trace!(target: "live-reload", "Read mapping in {:?} change: {:?}", self.segment_path, change);
@@ -338,6 +340,7 @@ impl<S: UniversalRead> ReadOnlyAppendableIdTracker<S> {
         &mut self,
         fs: &impl UniversalReadFs<File = S>,
         preloaded: bool,
+        committed: PointOffsetType,
     ) -> OperationResult<Vec<MappingChange>> {
         // The mappings file is absent until the writer flushes the first point; open it lazily once
         // it appears. Until then there is nothing to read.
@@ -382,14 +385,140 @@ impl<S: UniversalRead> ReadOnlyAppendableIdTracker<S> {
         let mut reader = Cursor::new(bytes.as_ref());
 
         let mut changes = Vec::new();
-        for change in read_mappings_iter(&mut reader) {
-            changes.push(change?);
-        }
-        let consumed = reader.position();
+        let mut pending_legacy: Option<(MappingChange, u64)> = None;
+        let mut rewind_to: Option<u64> = None;
 
+        for record in read_mapping_records(&mut reader) {
+            match record? {
+                MappingRecord::Legacy {
+                    change,
+                    start_offset,
+                } => {
+                    if let Some((prev, _)) = pending_legacy.replace((change, start_offset)) {
+                        changes.push(prev);
+                    }
+                }
+                MappingRecord::Framed(entries) => {
+                    if let Some((prev, _)) = pending_legacy.take() {
+                        changes.push(prev);
+                    }
+                    changes.extend(entries);
+                }
+                MappingRecord::ZeroTail => {
+                    if let Some((prev, start_offset)) = pending_legacy.take() {
+                        let is_torn_legacy_insert = matches!(
+                            prev,
+                            MappingChange::Insert(external_id, internal_id)
+                                if Self::live_owner_for_slot(
+                                    &self.mappings,
+                                    &self.staged_inserts,
+                                    &self.unversioned_inserts,
+                                    self.held_deletes.as_ref(),
+                                    &changes,
+                                    committed,
+                                    internal_id,
+                                )
+                                .is_some_and(|owner| owner != external_id)
+                        );
+                        if is_torn_legacy_insert {
+                            log::warn!(
+                                "Ignoring torn legacy mapping entry at offset {} before zero-filled tail",
+                                start + start_offset,
+                            );
+                            rewind_to = Some(start_offset);
+                        } else {
+                            changes.push(prev);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some((prev, _)) = pending_legacy.take() {
+            changes.push(prev);
+        }
+
+        let consumed = rewind_to.unwrap_or_else(|| reader.position());
         self.mappings_read_to = start + consumed;
 
         Ok(changes)
+    }
+
+    /// Resolve the live owner of `slot` after applying `staged_inserts`, any newly-committed
+    /// `unversioned_inserts`, and the already-accepted `changes` from the current reload batch.
+    ///
+    /// Mirrors `replay_mappings`'s live-owner check for a legacy unframed `Insert` immediately
+    /// preceding an all-zero tail, so read-only followers and `UpdateOnlyAppendableIdTracker` agree
+    /// with `MutableIdTracker::open` on the safe log boundary.
+    fn live_owner_for_slot(
+        mappings: &crate::id_tracker::point_mappings::PointMappings,
+        staged_inserts: &std::collections::HashMap<PointIdType, PointOffsetType>,
+        unversioned_inserts: &std::collections::HashMap<
+            PointIdType,
+            smallvec::SmallVec<[PointOffsetType; 1]>,
+        >,
+        held_deletes: Option<&super::held_deletes::HeldMappingDeletes>,
+        changes: &[MappingChange],
+        committed: PointOffsetType,
+        slot: PointOffsetType,
+    ) -> Option<PointIdType> {
+        let same_track = |a: PointOffsetType, b: PointOffsetType| {
+            mappings
+                .deferred_internal_id()
+                .is_none_or(|cutoff| (a < cutoff) == (b < cutoff))
+        };
+
+        let mut owner = mappings.external_id(slot);
+
+        for (&external_id, &staged_slot) in staged_inserts {
+            if staged_slot == slot {
+                owner = Some(external_id);
+            } else if owner == Some(external_id) && same_track(staged_slot, slot) {
+                owner = None;
+            }
+        }
+        for (&external_id, internal_ids) in unversioned_inserts {
+            let covered = internal_ids.partition_point(|&internal_id| internal_id < committed);
+            if let Some(&landed_slot) = internal_ids[..covered].last() {
+                if landed_slot == slot {
+                    owner = Some(external_id);
+                } else if owner == Some(external_id) && same_track(landed_slot, slot) {
+                    owner = None;
+                }
+            } else if let Some(&first_unversioned) = internal_ids.first()
+                && first_unversioned == slot
+                && mappings.heads(&external_id).next().is_none()
+                && !staged_inserts.contains_key(&external_id)
+            {
+                owner = Some(external_id);
+            }
+        }
+
+        for &change in changes {
+            match change {
+                MappingChange::Insert(external_id, internal_id) => {
+                    if internal_id == slot {
+                        owner = Some(external_id);
+                    } else if owner == Some(external_id)
+                        && internal_id < committed
+                        && same_track(internal_id, slot)
+                    {
+                        owner = None;
+                    }
+                }
+                MappingChange::DeleteVersioned(_, version)
+                    if held_deletes.is_some_and(|held| !held.covers(version)) => {}
+                MappingChange::Delete(external_id)
+                | MappingChange::DeleteVersioned(external_id, _) => {
+                    if owner == Some(external_id) {
+                        owner = None;
+                    }
+                }
+            }
+        }
+
+        owner
     }
 
     /// Append versions flushed since the last reload, returning the new committed version count.

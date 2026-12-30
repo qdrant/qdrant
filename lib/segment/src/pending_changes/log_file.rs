@@ -290,6 +290,20 @@ enum ReadEntry {
     Err(std::io::Error),
 }
 
+/// Returns `true` if every remaining byte in `reader` up to EOF is `0x00`.
+fn is_all_zero_to_eof(reader: &mut impl std::io::Read) -> std::io::Result<bool> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if buf[..read].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+}
+
 /// Read a single entry from the given reader, with `remaining` bytes left in the file.
 fn read_entry(reader: &mut impl std::io::Read, remaining: u64) -> ReadEntry {
     if remaining == 0 {
@@ -303,6 +317,20 @@ fn read_entry(reader: &mut impl std::io::Read, remaining: u64) -> ReadEntry {
         Ok(entry_len) => entry_len,
         Err(err) => return ReadEntry::Err(err),
     };
+
+    // On a power loss (e.g. ext4 committing the grown file size before the appended data blocks),
+    // the unfinished tail reads back as zeros. An entry length of 0 followed exclusively by zeros to
+    // EOF is an unfinished append; non-zero bytes after it indicate mid-file corruption.
+    if entry_len == 0 {
+        return match is_all_zero_to_eof(reader) {
+            Ok(true) => ReadEntry::Truncated,
+            Ok(false) => ReadEntry::Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "zero-length entry followed by non-zero data",
+            )),
+            Err(err) => ReadEntry::Err(err),
+        };
+    }
 
     // If the length prefix points past the end of the file the entry is torn, no matter whether
     // the prefix itself is garbage or the payload just did not make it to disk
@@ -325,13 +353,23 @@ fn read_entry(reader: &mut impl std::io::Read, remaining: u64) -> ReadEntry {
 
     match serde_json::from_slice(&payload) {
         Ok(change) => ReadEntry::Change(Box::new(change), entry_bytes),
-        // The payload bytes are all present but malformed; only a torn write of the very last
-        // entry can explain that, anything before it is corruption
+        // The payload bytes are all present but malformed; a torn write of the very last entry or
+        // a multi-entry flush whose tail was zero-filled on power loss can explain that, whereas
+        // non-zero data after it indicates mid-file corruption.
         Err(err) if entry_bytes == remaining => {
             log::warn!("Pending changes log ends with malformed entry, truncating: {err}");
             ReadEntry::Truncated
         }
-        Err(err) => ReadEntry::Err(err.into()),
+        Err(err) => match is_all_zero_to_eof(reader) {
+            Ok(true) => {
+                log::warn!(
+                    "Pending changes log ends with malformed entry before zero-filled tail, truncating: {err}"
+                );
+                ReadEntry::Truncated
+            }
+            Ok(false) => ReadEntry::Err(std::io::Error::from(err)),
+            Err(io_err) => ReadEntry::Err(io_err),
+        },
     }
 }
 
