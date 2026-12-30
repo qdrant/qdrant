@@ -506,6 +506,54 @@ fn test_sync_indexes() {
 }
 
 #[test]
+fn test_info_index_schema_follows_pending_index_changes() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let original_segment = LockedSegment::new(build_segment_1(dir.path()));
+
+    let _scope = ambient::test_guard();
+
+    let color: PayloadKeyType = "color".parse().unwrap();
+    let location: PayloadKeyType = "location".parse().unwrap();
+    original_segment
+        .get()
+        .write()
+        .create_field_index(10, &color, Some(&PayloadSchemaType::Keyword.into()))
+        .unwrap();
+
+    let mut proxy_segment = ProxySegment::new(original_segment.clone());
+    let schema = proxy_segment.info().unwrap().index_schema;
+    assert!(schema.contains_key(&color));
+    assert!(!schema.contains_key(&location));
+
+    // Changes made while proxied go to the pending log, not the wrapped
+    // segment. Info must report them, as get_indexed_fields does.
+    proxy_segment.delete_field_index(11, &color).unwrap();
+    proxy_segment
+        .create_field_index(12, &location, Some(&PayloadSchemaType::Geo.into()))
+        .unwrap();
+    assert!(
+        original_segment
+            .get()
+            .read()
+            .get_indexed_fields()
+            .contains_key(&color)
+    );
+
+    let indexed = proxy_segment.get_indexed_fields();
+    for schema in [
+        proxy_segment.info().unwrap().index_schema,
+        proxy_segment.size_info().index_schema,
+    ] {
+        assert!(!schema.contains_key(&color));
+        assert_eq!(schema[&location].data_type, PayloadSchemaType::Geo);
+        assert_eq!(
+            schema.keys().collect::<std::collections::HashSet<_>>(),
+            indexed.keys().collect()
+        );
+    }
+}
+
+#[test]
 fn test_take_snapshot() {
     let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
     let original_segment = LockedSegment::new(build_segment_1(dir.path()));
