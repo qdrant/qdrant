@@ -9,7 +9,10 @@ use rand::RngExt;
 struct ItemWithStats<T: Clone> {
     pub item: T,
     pub usage: AtomicUsize,
+    /// Last successfully completed use, in milliseconds since the pool was created
     pub last_success: AtomicUsize,
+    /// Last sign of life, in milliseconds since the pool was created
+    pub last_activity: AtomicUsize,
 }
 
 impl<T: Clone> ItemWithStats<T> {
@@ -18,6 +21,7 @@ impl<T: Clone> ItemWithStats<T> {
             item,
             usage: AtomicUsize::new(0),
             last_success: AtomicUsize::new(last_used_since),
+            last_activity: AtomicUsize::new(last_used_since),
         }
     }
 }
@@ -40,7 +44,41 @@ pub struct CountedItem<T: Clone> {
     init_at: Instant,
 }
 
+/// Reports activity of an item, without counting as its user.
+#[derive(Clone)]
+pub struct ActivityReporter<T: Clone> {
+    item: Arc<ItemWithStats<T>>,
+    init_at: Instant,
+}
+
+impl<T: Clone> ActivityReporter<T> {
+    pub fn report_activity(&self) {
+        self.item
+            .last_activity
+            .store(millis_since(self.init_at), Ordering::Relaxed);
+    }
+}
+
+fn millis_since(init_at: Instant) -> usize {
+    init_at.elapsed().as_millis() as usize
+}
+
+/// Time since the `last_event`, which is in milliseconds since `init_at`.
+fn event_age(init_at: Instant, last_event: &AtomicUsize) -> Duration {
+    let time_since_init = millis_since(init_at);
+    let last_event = last_event.load(Ordering::Relaxed);
+    // Another user of the item may report an event after we took the current time
+    Duration::from_millis(time_since_init.saturating_sub(last_event) as u64)
+}
+
 impl<T: Clone> CountedItem<T> {
+    pub fn activity_reporter(&self) -> ActivityReporter<T> {
+        ActivityReporter {
+            item: self.item.clone(),
+            init_at: self.init_at,
+        }
+    }
+
     fn new(item_id: u64, item: Arc<ItemWithStats<T>>, init_at: Instant) -> Self {
         item.usage.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -54,17 +92,21 @@ impl<T: Clone> CountedItem<T> {
         &self.item.item
     }
 
+    /// Report a successfully completed use of the item. Also counts as activity.
     pub fn report_success(&self) {
-        let time_since_init = Instant::now().duration_since(self.init_at).as_millis() as usize;
-        self.item
-            .last_success
-            .store(time_since_init, Ordering::Relaxed);
+        let now = millis_since(self.init_at);
+        self.item.last_success.store(now, Ordering::Relaxed);
+        self.item.last_activity.store(now, Ordering::Relaxed);
     }
 
+    /// Time since the item was last used successfully.
     pub fn last_success_age(&self) -> Duration {
-        let time_since_init = Instant::now().duration_since(self.init_at).as_millis() as usize;
-        let time_since_last_success = self.item.last_success.load(Ordering::Relaxed);
-        Duration::from_millis((time_since_init - time_since_last_success) as u64)
+        event_age(self.init_at, &self.item.last_success)
+    }
+
+    /// Time since the item last showed any sign of life, even if no use of it has completed.
+    pub fn last_activity_age(&self) -> Duration {
+        event_age(self.init_at, &self.item.last_activity)
     }
 }
 
@@ -183,6 +225,28 @@ mod tests {
         item.item().fetch_sub(1, Ordering::SeqCst);
         item.report_success();
         drop(item);
+    }
+
+    #[test]
+    fn test_activity_is_not_success() {
+        const PAUSE: Duration = Duration::from_millis(50);
+
+        let mut pool = DynamicPool::new(vec![()], 5, 1);
+        let item = pool.choose().unwrap();
+
+        // Activity must not hide that there was no success
+        std::thread::sleep(PAUSE);
+        item.activity_reporter().report_activity();
+        assert!(item.last_success_age() >= PAUSE);
+        assert!(item.last_activity_age() < item.last_success_age());
+
+        // Success counts as both
+        std::thread::sleep(PAUSE);
+        let activity_age = item.last_activity_age();
+        let success_age = item.last_success_age();
+        item.report_success();
+        assert!(item.last_activity_age() < activity_age);
+        assert!(item.last_success_age() < success_age);
     }
 
     #[test]

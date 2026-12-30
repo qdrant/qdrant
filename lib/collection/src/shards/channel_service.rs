@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use api::grpc::qdrant::WaitOnConsensusCommitRequest;
 use api::grpc::qdrant::qdrant_internal_client::QdrantInternalClient;
+use api::grpc::tracked_channel::TrackedChannel;
 use api::grpc::transport_channel_pool::{PoolInterceptor, TransportChannelPool};
 use futures::Future;
 use futures::future::try_join_all;
 use semver::Version;
 use tonic::codegen::InterceptedService;
-use tonic::transport::{Channel, Uri};
+use tonic::transport::Uri;
 use tonic::{Request, Status};
 use url::Url;
 
@@ -153,7 +154,7 @@ impl ChannelService {
     pub async fn with_qdrant_client<T, O: Future<Output = Result<T, Status>>>(
         &self,
         peer_id: PeerId,
-        f: impl Fn(QdrantInternalClient<InterceptedService<Channel, PoolInterceptor>>) -> O,
+        f: impl Fn(QdrantInternalClient<InterceptedService<TrackedChannel, PoolInterceptor>>) -> O,
     ) -> CollectionResult<T> {
         let address = self
             .id_to_address

@@ -491,6 +491,7 @@ dependencies = [
  "ahash",
  "chrono",
  "common",
+ "http-body",
  "itertools 0.15.0",
  "ordered-float 5.5.1",
  "parking_lot 0.13.0",
