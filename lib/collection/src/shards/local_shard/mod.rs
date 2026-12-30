@@ -303,7 +303,6 @@ impl LocalShard {
         search_runtime: AdaptiveSearchHandle,
     ) -> Self {
         let segment_holder = LockedSegmentHolder::new(segment_holder);
-        let config = collection_config.read().await;
         let locked_wal = Arc::new(Mutex::new(wal));
         let optimizers_log = Arc::new(ParkingMutex::new(Default::default()));
         let total_optimized_points = Arc::new(AtomicUsize::new(0));
@@ -351,8 +350,6 @@ impl LocalShard {
         let (update_sender, update_receiver) =
             mpsc::channel(shared_storage_config.update_queue_size);
         update_handler.run_workers(update_receiver);
-
-        drop(config); // release `shared_config` from borrow checker
 
         Self {
             collection_name,
