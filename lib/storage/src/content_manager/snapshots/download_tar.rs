@@ -15,6 +15,7 @@ use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::StorageError;
+use crate::content_manager::errors::error_with_causes;
 
 /// Timeout for stream reads - if no data is received within this duration, the download fails.
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -103,6 +104,30 @@ impl<R: Read> Read for CancellableReader<R> {
             return Err(std::io::Error::other("download cancelled"));
         }
         self.inner.read(buf)
+    }
+}
+
+/// A sync Read wrapper that remembers why a read failed.
+///
+/// `tar` reports a failed read as a failure to unpack a file, or to read the next one.
+/// So a lost connection would look like a problem with the disk or the archive.
+struct ErrorRecordingReader<R> {
+    inner: R,
+    /// Failed read, with all its causes
+    error: Option<String>,
+}
+
+impl<R> ErrorRecordingReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, error: None }
+    }
+}
+
+impl<R: Read> Read for ErrorRecordingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|err| {
+            self.error = Some(error_with_causes(err));
+        })
     }
 }
 
@@ -301,20 +326,28 @@ pub async fn unpack_tar_response(
         // that might still be in BufReader.
         let cancellable_reader = CancellableReader::new(sync_reader, cancel);
 
+        // Wrap the reader to report failed reads
+        let mut error_reader = ErrorRecordingReader::new(cancellable_reader);
+
         // Wrap the reader with optional hashing
-        let hashing_reader = HashingReader::new(cancellable_reader, compute_checksum);
+        let hashing_reader = HashingReader::new(&mut error_reader, compute_checksum);
 
-        let mut reader = tar_unpack_reader(hashing_reader, &target_dir).map_err(|e| {
-            StorageError::service_error(format!("Failed to unpack tar archive: {e}"))
-        })?;
+        let result = tar_unpack_reader(hashing_reader, &target_dir).and_then(|mut reader| {
+            // Drain any remaining bytes to ensure the full stream is hashed and counted,
+            // and that the download fails if the connection breaks before its end.
+            // Tar files have trailing padding that Archive doesn't read.
+            std::io::copy(&mut reader, &mut std::io::sink())?;
+            Ok(reader.finalize())
+        });
 
-        // Drain any remaining bytes to ensure the full stream is hashed and counted,
-        // and that the download fails if the server fails to send all of it.
-        // Tar files have trailing padding that Archive doesn't read.
-        let mut buf = [0u8; 8192];
-        while reader.read(&mut buf)? > 0 {}
+        result.map_err(|err| {
+            let description = match error_reader.error {
+                Some(read_error) => format!("Failed to download tar archive: {read_error}"),
+                None => format!("Failed to unpack tar archive: {}", error_with_causes(&err)),
+            };
 
-        Ok::<UnpackedTar, StorageError>(reader.finalize())
+            StorageError::service_error(description)
+        })
     })
     .await
     .map_err(|e| StorageError::service_error(format!("Download task failed: {e}")))?
@@ -444,10 +477,10 @@ mod tests {
         );
     }
 
-    /// Serve a response that stops in the middle of the first file.
+    /// Serve a response that stops after `sent` bytes.
     ///
     /// Returns the response, and a future that completes when the client closes the connection.
-    async fn stalled_response() -> (reqwest::Response, impl Future<Output = ()>) {
+    async fn stalled_response(sent: usize) -> (reqwest::Response, impl Future<Output = ()>) {
         let snapshot = include_bytes!("./test-shard.snapshot");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -459,7 +492,7 @@ mod tests {
                 snapshot.len()
             );
             socket.write_all(headers.as_bytes()).await.unwrap();
-            socket.write_all(&snapshot[..3000]).await.unwrap();
+            socket.write_all(&snapshot[..sent]).await.unwrap();
 
             // Reads the request, then waits until the connection is closed
             let mut buf = [0u8; 1024];
@@ -471,9 +504,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_unpack_tar_response_reports_read_timeout() {
+        let _scope = ambient::async_test_guard();
+
+        // Before the first file, and in the middle of it
+        for sent in [0, 3000] {
+            let (response, _closed) = stalled_response(sent).await;
+            let temp_dir = tempfile::tempdir().unwrap();
+
+            let timeout = Duration::from_millis(100);
+            let err = unpack_tar_response(response, temp_dir.path(), false, None, timeout)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                err.contains("Failed to download tar archive: stream read timeout"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_cancelled_unpack_tar_response_closes_connection() {
         let _scope = ambient::async_test_guard();
-        let (response, closed) = stalled_response().await;
+        let (response, closed) = stalled_response(3000).await;
         let temp_dir = tempfile::tempdir().unwrap();
 
         let unpack = unpack_tar_response(

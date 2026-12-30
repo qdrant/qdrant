@@ -371,21 +371,28 @@ impl From<reqwest::Error> for StorageError {
     fn from(err: reqwest::Error) -> Self {
         // reqwest only displays the top level error, not what caused it. Include the causes, so
         // that users can tell a rejected TLS certificate from an unreachable server.
-        let mut description = format!("Http request error: {err}");
+        Self::service_error(format!("Http request error: {}", error_with_causes(&err)))
+    }
+}
 
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            let cause_description = cause.to_string();
-            // Some errors already display their cause
-            if !description.ends_with(&cause_description) {
-                description.push_str(": ");
-                description.push_str(&cause_description);
-            }
-            source = cause.source();
+/// Description of an error, followed by all its causes.
+pub(crate) fn error_with_causes(err: &dyn std::error::Error) -> String {
+    let mut description = err.to_string();
+    let mut source = err.source();
+
+    while let Some(cause) = source {
+        let cause_description = cause.to_string();
+
+        // Some errors already display their cause
+        if !description.ends_with(&cause_description) {
+            description.push_str(": ");
+            description.push_str(&cause_description);
         }
 
-        Self::service_error(description)
+        source = cause.source();
     }
+
+    description
 }
 
 impl From<tokio::task::JoinError> for StorageError {
