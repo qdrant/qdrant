@@ -33,6 +33,11 @@ impl MappingChange {
             }
         }
     }
+
+    /// Size of the persisted entry in bytes
+    pub(super) fn operation_size(&self) -> usize {
+        self.change_type().operation_size()
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
