@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use common::tar_unpack::tar_unpack_file;
 use fs_err as fs;
-use segment::common::operation_error::OperationResult;
+use segment::common::operation_error::{OperationError, OperationResult};
+use segment::pending_changes::is_pending_changes_log_file;
 use segment::segment::Segment;
 
 use crate::files::{
@@ -60,6 +61,54 @@ impl SnapshotUtils {
 
         for entry in entries {
             Segment::restore_snapshot_in_place(&entry.path())?;
+        }
+
+        Ok(())
+    }
+
+    /// Checks that each file a partial snapshot needs is either in the snapshot, or in the shard it
+    /// would be merged into.
+    ///
+    /// The source leaves a file out of the snapshot if the shard claimed to have it. But the shard
+    /// can change after it sent its manifest: for example, the optimizer can replace a segment and
+    /// delete its files. Merging the snapshot would then produce a segment with missing files.
+    ///
+    /// This only checks that the files exist. It doesn't detect files with other contents,
+    /// for example if a shard transfer replaced the shard, but a segment kept its ID.
+    ///
+    /// `snapshot_path` must be a snapshot that was already restored in place,
+    /// see [`Self::restore_unpacked_snapshot`].
+    pub fn check_missing_files(
+        shard_path: &Path,
+        snapshot_path: &Path,
+        snapshot_manifest: &SnapshotManifest,
+    ) -> OperationResult<()> {
+        let shard_segments_path = segments_path(shard_path);
+        let snapshot_segments_path = segments_path(snapshot_path);
+
+        for (segment_id, segment_manifest) in snapshot_manifest.iter() {
+            let shard_segment_path = shard_segments_path.join(segment_id);
+            let snapshot_segment_path = snapshot_segments_path.join(segment_id);
+
+            for (file, _version) in segment_manifest.file_versions() {
+                // The source always sends pending changes logs. If one is not in the snapshot,
+                // the source deleted it after listing it, because it was no longer needed.
+                if is_pending_changes_log_file(file) {
+                    continue;
+                }
+
+                let file_exists = snapshot_segment_path.join(file).exists()
+                    || shard_segment_path.join(file).exists();
+
+                if !file_exists {
+                    return Err(OperationError::validation_error(format!(
+                        "partial snapshot doesn't match the shard, which probably changed after \
+                         the snapshot was requested: file {} of segment {segment_id} is neither \
+                         in the snapshot nor in the shard",
+                        file.display(),
+                    )));
+                }
+            }
         }
 
         Ok(())
@@ -183,6 +232,8 @@ mod tests {
     use std::collections::HashMap;
 
     use segment::data_types::manifest::{FileVersion, SegmentManifest};
+    use segment::pending_changes::pending_changes_log_path;
+    use uuid::Uuid;
 
     use super::*;
     use crate::files::generations_path;
@@ -219,6 +270,45 @@ mod tests {
             &manifest,
         );
         assert_eq!(plan.delete_files, [storage_dir.join("tracker_journal.dat")]);
+    }
+
+    /// Each file must be in the snapshot or in the shard, except pending changes logs
+    #[test]
+    fn test_check_missing_files() {
+        let shard_dir = tempfile::Builder::new().tempdir().unwrap();
+        let snapshot_dir = tempfile::Builder::new().tempdir().unwrap();
+
+        let segment_id = "segment";
+        let shard_segment = segments_path(shard_dir.path()).join(segment_id);
+        let snapshot_segment = segments_path(snapshot_dir.path()).join(segment_id);
+        fs::create_dir_all(&shard_segment).unwrap();
+        fs::create_dir_all(&snapshot_segment).unwrap();
+
+        let skipped = PathBuf::from("skipped.dat");
+        let sent = PathBuf::from("sent.dat");
+        let log = pending_changes_log_path(Path::new(""), 0, Uuid::new_v4());
+        fs::write(shard_segment.join(&skipped), []).unwrap();
+        fs::write(snapshot_segment.join(&sent), []).unwrap();
+
+        let mut manifest = SnapshotManifest::default();
+        manifest.add(SegmentManifest {
+            segment_id: segment_id.to_string(),
+            segment_version: 1,
+            file_versions: HashMap::from([
+                (skipped.clone(), FileVersion::Version(1)),
+                (sent, FileVersion::Version(1)),
+                (log, FileVersion::Unversioned),
+            ]),
+        });
+
+        let check_missing_files =
+            || SnapshotUtils::check_missing_files(shard_dir.path(), snapshot_dir.path(), &manifest);
+        check_missing_files().unwrap();
+
+        fs::remove_file(shard_segment.join(&skipped)).unwrap();
+        let err = check_missing_files().unwrap_err();
+        assert!(matches!(err, OperationError::ValidationError { .. }));
+        assert!(err.to_string().contains("skipped.dat"), "{err}");
     }
 
     /// Edge unpacks a snapshot without the generations file, which only server shards use

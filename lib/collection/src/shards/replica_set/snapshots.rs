@@ -279,6 +279,12 @@ impl ShardReplicaSet {
 
         let mut local = cancel::future::cancel_on_token(cancel.clone(), self.local.write()).await?;
 
+        // Check the snapshot before replacing the local shard with a dummy,
+        // so that if it's rejected, the local shard is left as is
+        if recovery_type.is_partial() {
+            SnapshotUtils::check_missing_files(&self.shard_path, replica_path, &snapshot_manifest)?;
+        }
+
         // Collect the local manifest before replacing the local shard with a dummy,
         // so that if it fails, the local shard is left as is
         let local_manifest = match local.as_ref() {
