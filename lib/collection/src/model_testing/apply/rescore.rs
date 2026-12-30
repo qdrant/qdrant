@@ -126,6 +126,7 @@ async fn query(collection: &Collection, request: &RescoreRequest) -> Vec<ScoredP
                 params: Some(search_params(request)),
                 with_vector: WithVector::Bool(request.with_vector),
                 with_payload: WithPayloadInterface::Bool(request.with_payload),
+                payload_from_index: false,
                 with_prefetch_scores: WithPrefetchScores::DISABLED,
             },
             None,

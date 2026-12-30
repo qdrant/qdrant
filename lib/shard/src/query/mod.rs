@@ -54,6 +54,8 @@ pub struct ShardQueryRequest {
     pub with_payload: WithPayloadInterface,
     /// Return the results of each point in every prefetch of the request
     pub with_prefetch_scores: WithPrefetchScores,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_from_index: bool,
 }
 
 impl ShardQueryRequest {
@@ -262,6 +264,7 @@ impl From<CoreSearchRequest> for ShardQueryRequest {
             with_vector: with_vector.unwrap_or_default(),
             with_payload: with_payload.unwrap_or_default(),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         }
     }
 }

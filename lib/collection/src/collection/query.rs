@@ -270,6 +270,7 @@ impl Collection {
                         without_payload_result,
                         Some(req.with_payload),
                         req.with_vector,
+                        req.payload_from_index,
                         read_consistency,
                         routing_token,
                         &shard_selection,
@@ -363,6 +364,7 @@ impl Collection {
             with_vector,
             with_payload: _,
             with_prefetch_scores,
+            payload_from_index: _,
         } = request;
 
         let result = match query.as_ref() {

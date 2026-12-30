@@ -289,6 +289,23 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         })
     }
 
+    fn values_is_null(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            ReadOnlyFieldIndex::NullIndex(idx) => NullIndexRead::values_is_null(idx, point_id),
+            ReadOnlyFieldIndex::Nested(idx) => idx.values_is_null(point_id),
+            ReadOnlyFieldIndex::IntIndex(_)
+            | ReadOnlyFieldIndex::DatetimeIndex(_)
+            | ReadOnlyFieldIndex::IntMapIndex(_)
+            | ReadOnlyFieldIndex::KeywordIndex(_)
+            | ReadOnlyFieldIndex::FloatIndex(_)
+            | ReadOnlyFieldIndex::GeoIndex(_)
+            | ReadOnlyFieldIndex::FullTextIndex(_)
+            | ReadOnlyFieldIndex::BoolIndex(_)
+            | ReadOnlyFieldIndex::UuidIndex(_)
+            | ReadOnlyFieldIndex::UuidMapIndex(_) => Ok(false),
+        }
+    }
+
     fn value_retriever<'a, 'q>(
         &'a self,
         queried_points: &AHashSet<PointOffsetType>,

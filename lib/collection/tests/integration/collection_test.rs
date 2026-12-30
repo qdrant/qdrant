@@ -1056,6 +1056,7 @@ async fn test_random_sample_huge_limit_does_not_abort() {
         with_vector: false.into(),
         with_payload: false.into(),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let result = collection
@@ -1110,6 +1111,7 @@ async fn test_mmr_pagination_applies_offset_after_rescoring() {
         with_vector: false.into(),
         with_payload: false.into(),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let full = collection

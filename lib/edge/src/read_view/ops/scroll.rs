@@ -44,7 +44,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 let mut records = self.scroll_by_id(
                     offset,
                     limit_plus_one,
-                    &with_payload,
+                    &WithPayload::from(&with_payload),
                     &with_vector,
                     filter.as_ref(),
                 )?;
@@ -65,7 +65,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 }
                 let records = self.scroll_by_field(
                     limit,
-                    &with_payload,
+                    &WithPayload::from(&with_payload),
                     &with_vector,
                     filter.as_ref(),
                     &order_by,
@@ -86,17 +86,27 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             filter,
             scroll_order,
             with_payload,
+            payload_from_index,
         } = request;
+
+        let with_payload = WithPayload {
+            from_index: *payload_from_index,
+            ..WithPayload::from(with_payload)
+        };
 
         let records = match scroll_order {
             ScrollOrder::ById => {
-                self.scroll_by_id(None, *limit, with_payload, with_vector, filter.as_ref())?
+                self.scroll_by_id(None, *limit, &with_payload, with_vector, filter.as_ref())?
             }
-            ScrollOrder::ByField(order_by) => {
-                self.scroll_by_field(*limit, with_payload, with_vector, filter.as_ref(), order_by)?
-            }
+            ScrollOrder::ByField(order_by) => self.scroll_by_field(
+                *limit,
+                &with_payload,
+                with_vector,
+                filter.as_ref(),
+                order_by,
+            )?,
             ScrollOrder::Random => {
-                self.scroll_randomly(*limit, with_payload, with_vector, filter.as_ref())?
+                self.scroll_randomly(*limit, &with_payload, with_vector, filter.as_ref())?
             }
         };
 
@@ -122,7 +132,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         &self,
         offset: Option<ExtendedPointId>,
         limit: usize,
-        with_payload_interface: &WithPayloadInterface,
+        with_payload: &WithPayload,
         with_vector: &WithVector,
         filter: Option<&Filter>,
     ) -> OperationResult<Vec<RecordInternal>> {
@@ -148,7 +158,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let mut points = retrieve_over(
             self.segment_arcs(),
             &point_ids,
-            &WithPayload::from(with_payload_interface),
+            with_payload,
             with_vector,
             &self.is_stopped,
             DeferredBehavior::VisibleOnly,
@@ -166,7 +176,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
     fn scroll_by_field(
         &self,
         limit: usize,
-        with_payload_interface: &WithPayloadInterface,
+        with_payload: &WithPayload,
         with_vector: &WithVector,
         filter: Option<&Filter>,
         order_by: &OrderBy,
@@ -195,7 +205,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let points = retrieve_over(
             self.segment_arcs(),
             &point_ids,
-            &WithPayload::from(with_payload_interface),
+            with_payload,
             with_vector,
             &self.is_stopped,
             DeferredBehavior::VisibleOnly,
@@ -218,7 +228,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
     fn scroll_randomly(
         &self,
         limit: usize,
-        with_payload_interface: &WithPayloadInterface,
+        with_payload: &WithPayload,
         with_vector: &WithVector,
         filter: Option<&Filter>,
     ) -> OperationResult<Vec<RecordInternal>> {
@@ -294,7 +304,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         let random_points = retrieve_over(
             self.segment_arcs(),
             &random_point_ids,
-            &WithPayload::from(with_payload_interface),
+            with_payload,
             with_vector,
             &self.is_stopped,
             DeferredBehavior::VisibleOnly,

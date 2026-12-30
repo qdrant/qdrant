@@ -112,6 +112,7 @@ fn request(query: ScoringQuery, limit: usize, offset: usize) -> ShardQueryReques
         with_vector: false.into(),
         with_payload: false.into(),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     }
 }
 

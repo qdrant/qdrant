@@ -332,6 +332,7 @@ pub async fn group_by(
             bare_points,
             Some(with_payload),
             with_vector,
+            false,
             read_consistency,
             routing_token,
             &shard_selection,

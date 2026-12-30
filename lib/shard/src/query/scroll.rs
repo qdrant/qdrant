@@ -20,6 +20,9 @@ pub struct QueryScrollRequestInternal {
 
     /// Order the records by a payload field.
     pub scroll_order: ScrollOrder,
+
+    /// Internal hint: read single-key payload from compatible field indexes when available.
+    pub payload_from_index: bool,
 }
 
 impl QueryScrollRequestInternal {

@@ -239,6 +239,23 @@ impl FieldIndexRead for FieldIndex {
         })
     }
 
+    fn values_is_null(&self, point_id: PointOffsetType) -> OperationResult<bool> {
+        match self {
+            FieldIndex::NullIndex(index) => index.values_is_null(point_id),
+            FieldIndex::Nested(index) => index.values_is_null(point_id),
+            FieldIndex::IntIndex(_)
+            | FieldIndex::DatetimeIndex(_)
+            | FieldIndex::IntMapIndex(_)
+            | FieldIndex::KeywordIndex(_)
+            | FieldIndex::FloatIndex(_)
+            | FieldIndex::GeoIndex(_)
+            | FieldIndex::BoolIndex(_)
+            | FieldIndex::FullTextIndex(_)
+            | FieldIndex::UuidIndex(_)
+            | FieldIndex::UuidMapIndex(_) => Ok(false),
+        }
+    }
+
     fn value_retriever<'a, 'q>(
         &'a self,
         queried_points: &AHashSet<PointOffsetType>,

@@ -28,6 +28,7 @@ impl From<QueryRequest> for ShardQueryRequest {
             with_vector,
             with_payload,
             with_prefetch_scores,
+            payload_from_index: false,
         }
     }
 }

@@ -35,6 +35,10 @@ fn facet_value_ref(value: &FacetValue) -> FacetValueRef<'_> {
 }
 
 impl<F: FacetIndex, M: ElementMapRead> FacetIndex for NestedFacetView<'_, F, M> {
+    fn supports_group_keys(&self) -> bool {
+        self.inner.supports_group_keys()
+    }
+
     fn unique_values_count(&self) -> usize {
         self.inner.unique_values_count()
     }
@@ -51,13 +55,12 @@ impl<F: FacetIndex, M: ElementMapRead> FacetIndex for NestedFacetView<'_, F, M> 
                 self.element_map.point_elements(point),
                 |_element, element_values| {
                     for value in element_values {
-                        let value = value.to_owned();
-                        if !values.contains(&value) {
-                            values.push(value);
-                        }
+                        values.push(value.to_owned());
                     }
                 },
             )?;
+            values.sort_unstable();
+            values.dedup();
             f(point, &mut values.iter().map(facet_value_ref));
         }
         Ok(())
@@ -118,6 +121,13 @@ pub enum FacetView<'a, F = FacetIndexEnum<'a>, M = ElementMap> {
 }
 
 impl<F: FacetIndex, M: ElementMapRead> FacetIndex for FacetView<'_, F, M> {
+    fn supports_group_keys(&self) -> bool {
+        match self {
+            FacetView::Plain(index) => index.supports_group_keys(),
+            FacetView::Nested(index) => index.supports_group_keys(),
+        }
+    }
+
     fn unique_values_count(&self) -> usize {
         match self {
             FacetView::Plain(index) => index.unique_values_count(),

@@ -338,6 +338,7 @@ message RecommendPointsInternal {
 message GetPointsInternal {
   GetPoints get_points = 1;
   optional uint32 shard_id = 2;
+  optional bool payload_from_index = 3;
 }
 
 message CountPointsInternal {
@@ -468,6 +469,7 @@ message QueryShardPoints {
   WithPayloadSelector with_payload = 9;
   WithVectorsSelector with_vectors = 10;
   optional WithPrefetchScoresSelector with_prefetch_scores = 11;
+  optional bool payload_from_index = 12;
 }
 
 message QueryBatchPointsInternal {

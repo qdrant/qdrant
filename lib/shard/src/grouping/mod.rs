@@ -78,6 +78,7 @@ fn shape_candidates_query(
     merge_filter(&mut query.filter, key_not_empty);
 
     query.with_payload = group_by_to_payload_selector(group_by);
+    query.payload_from_index = *group_by == group_by.wildcard_indices();
 }
 
 fn increase_limit_for_group(shard_prefetch: &mut ShardPrefetch, group_size: usize) {

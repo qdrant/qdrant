@@ -66,6 +66,7 @@ fn test_try_from_double_rescore() {
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -96,6 +97,7 @@ fn test_try_from_double_rescore() {
         vec![RootPlan {
             with_vector: WithVector::Bool(true),
             with_payload: WithPayloadInterface::Bool(true),
+            payload_from_index: false,
             merge_plan: MergePlan {
                 sources: vec![Source::Prefetch(Box::from(MergePlan {
                     sources: vec![Source::SearchesIdx(0)],
@@ -150,6 +152,7 @@ fn test_try_from_limit_offset_saturates_on_overflow() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -175,6 +178,7 @@ fn test_try_from_no_prefetch() {
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -201,6 +205,7 @@ fn test_try_from_no_prefetch() {
         vec![RootPlan {
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(true),
+            payload_from_index: false,
             merge_plan: MergePlan {
                 sources: vec![Source::SearchesIdx(0)],
                 rescore_stages: None,
@@ -230,6 +235,7 @@ fn test_try_from_no_prefetch_mmr() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(true),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -305,6 +311,7 @@ fn test_try_from_hybrid_query() {
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(true),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -346,6 +353,7 @@ fn test_try_from_hybrid_query() {
         vec![RootPlan {
             with_payload: WithPayloadInterface::Bool(false),
             with_vector: WithVector::Bool(true),
+            payload_from_index: false,
             merge_plan: MergePlan {
                 sources: vec![Source::SearchesIdx(0), Source::SearchesIdx(1)],
                 rescore_stages: Some(RescoreStages::collection_level(RescoreParams {
@@ -379,6 +387,7 @@ fn test_try_from_rrf_without_source() {
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]);
@@ -431,6 +440,7 @@ fn test_base_params_mapping_in_try_from() {
         with_payload: WithPayloadInterface::Bool(true),
         with_vector: WithVector::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -440,6 +450,7 @@ fn test_base_params_mapping_in_try_from() {
         vec![RootPlan {
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(false),
+            payload_from_index: false,
             merge_plan: MergePlan {
                 sources: vec![Source::SearchesIdx(0)],
                 rescore_stages: Some(RescoreStages::collection_level(RescoreParams {
@@ -528,6 +539,7 @@ fn test_detect_max_depth() {
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
     assert_eq!(request.prefetches_depth(), 0);
 
@@ -627,6 +639,7 @@ fn test_from_batch_of_requests() {
             with_payload: WithPayloadInterface::Bool(false),
             with_vector: WithVector::Bool(false),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         },
         // A no-prefetch scroll query
         ShardQueryRequest {
@@ -640,6 +653,7 @@ fn test_from_batch_of_requests() {
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(false),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         },
         // A double fusion query
         ShardQueryRequest {
@@ -669,6 +683,7 @@ fn test_from_batch_of_requests() {
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(true),
             with_prefetch_scores: WithPrefetchScores::DISABLED,
+            payload_from_index: false,
         },
     ];
 
@@ -689,6 +704,7 @@ fn test_from_batch_of_requests() {
             RootPlan {
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
+                payload_from_index: false,
                 merge_plan: MergePlan {
                     sources: vec![Source::SearchesIdx(0)],
                     rescore_stages: None,
@@ -698,6 +714,7 @@ fn test_from_batch_of_requests() {
             RootPlan {
                 with_vector: WithVector::Bool(false),
                 with_payload: WithPayloadInterface::Bool(false),
+                payload_from_index: false,
                 merge_plan: MergePlan {
                     sources: vec![Source::ScrollsIdx(0)],
                     rescore_stages: None,
@@ -707,6 +724,7 @@ fn test_from_batch_of_requests() {
             RootPlan {
                 with_vector: WithVector::Bool(true),
                 with_payload: WithPayloadInterface::Bool(true),
+                payload_from_index: false,
                 merge_plan: MergePlan {
                     sources: vec![
                         Source::Prefetch(Box::from(MergePlan {
@@ -773,6 +791,7 @@ fn test_try_from_text_without_prefetch() {
         with_vector: WithVector::Bool(true),
         with_payload: WithPayloadInterface::Bool(true),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -796,6 +815,7 @@ fn test_try_from_text_without_prefetch() {
         vec![RootPlan {
             with_payload: WithPayloadInterface::Bool(true),
             with_vector: WithVector::Bool(true),
+            payload_from_index: false,
             merge_plan: MergePlan {
                 sources: vec![Source::TextsIdx(0)],
                 rescore_stages: None,
@@ -847,6 +867,7 @@ fn test_try_from_text_prefetch_fused() {
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let planned_query = PlannedQuery::try_from(vec![request]).unwrap();
@@ -887,6 +908,7 @@ fn test_try_from_text_rescore() {
         with_payload: WithPayloadInterface::Bool(false),
         with_vector: WithVector::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
 
     let at_root = request(vec![prefetch()], ScoringQuery::Text(text_query("fox")));
@@ -966,6 +988,7 @@ fn test_try_from_text_carries_the_idf_corpus() {
         with_vector: WithVector::Bool(false),
         with_payload: WithPayloadInterface::Bool(false),
         with_prefetch_scores: WithPrefetchScores::DISABLED,
+        payload_from_index: false,
     };
     let as_prefetch = |params| ShardQueryRequest {
         prefetches: vec![ShardPrefetch {

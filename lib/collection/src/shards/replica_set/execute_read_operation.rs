@@ -56,6 +56,29 @@ impl ShardReplicaSet {
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
         Res: Resolve,
     {
+        self.execute_and_resolve_read_operation_with(
+            read_operation,
+            read_consistency,
+            routing_token,
+            local_only,
+            Res::resolve,
+        )
+        .await
+    }
+
+    pub async fn execute_and_resolve_read_operation_with<Res, F, R>(
+        &self,
+        read_operation: F,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        local_only: bool,
+        resolve: R,
+    ) -> CollectionResult<Res>
+    where
+        F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
+        Res: Default,
+        R: FnOnce(Vec<Res>, ResolveCondition) -> Res,
+    {
         if local_only {
             return self.execute_local_read_operation(read_operation).await;
         }
@@ -129,7 +152,7 @@ impl ShardReplicaSet {
         } else if responses.len() == 1 {
             Ok(responses.pop().unwrap())
         } else {
-            Ok(Res::resolve(responses, condition))
+            Ok(resolve(responses, condition))
         }
     }
 

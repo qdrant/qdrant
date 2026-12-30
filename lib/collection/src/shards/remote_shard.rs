@@ -1603,6 +1603,7 @@ impl ShardOperation for RemoteShard {
         let get_request = &GetPointsInternal {
             get_points: Some(get_points),
             shard_id: Some(self.id),
+            payload_from_index: with_payload.from_index.then_some(true),
         };
 
         let get_response = self
