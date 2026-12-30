@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
+use ahash::HashMap;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::UserData;
 use itertools::Either;
@@ -46,7 +46,7 @@ impl MutableInvertedIndex {
     pub fn new(with_positions: bool, with_doc_len: bool) -> Self {
         Self {
             postings: Vec::new(),
-            vocab: HashMap::new(),
+            vocab: HashMap::default(),
             point_to_tokens: Vec::new(),
             point_to_doc: with_positions.then_some(Vec::new()),
             point_to_doc_len: with_doc_len.then_some(Vec::new()),

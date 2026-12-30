@@ -75,6 +75,17 @@ pub trait PayloadStorageRead {
     where
         F: FnMut(PointOffsetType, &Payload) -> OperationResult<bool>;
 
+    /// Like [`Self::iter`], but the payloads may hold only the top-level `field`.
+    ///
+    /// Lets storages that parse on read skip materializing the other values.
+    fn iter_field<F>(&self, field: &str, mut callback: F) -> OperationResult<()>
+    where
+        F: FnMut(PointOffsetType, OwnedPayloadRef<'_>) -> OperationResult<bool>,
+    {
+        let _ = field;
+        self.iter(|point_id, payload| callback(point_id, OwnedPayloadRef::from(payload)))
+    }
+
     /// Return storage size in bytes
     fn get_storage_size_bytes(&self) -> OperationResult<usize>;
 
@@ -93,6 +104,11 @@ pub trait PayloadStorageRead {
 pub trait PayloadStorage: PayloadStorageRead {
     /// Overwrite payload for point_id. If payload already exists, replace it
     fn overwrite(&mut self, point_id: PointOffsetType, payload: &Payload) -> OperationResult<()>;
+
+    /// Byte-blob analogue of [`Self::overwrite`]: takes the payload in its stored encoding,
+    /// uncompressed, as [`PayloadStorageRead::read_payloads_raw`] hands it out.
+    fn overwrite_raw(&mut self, point_id: PointOffsetType, payload: Vec<u8>)
+    -> OperationResult<()>;
 
     /// Set payload for point_id. If payload already exists, merge it with existing
     fn set(&mut self, point_id: PointOffsetType, payload: &Payload) -> OperationResult<()>;

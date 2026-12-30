@@ -1,5 +1,6 @@
 pub mod build_index_result;
 pub mod collection_defaults;
+pub mod facet_counter;
 pub mod facets;
 pub mod filter_user;
 pub mod fully_qualified_point;

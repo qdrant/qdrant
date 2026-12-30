@@ -48,7 +48,7 @@ pub fn codes_in_f32() -> bool {
 
 /// Encoded TurboQuant vectors by point, read in batches.
 pub trait TurboSource: Sync {
-    type Error;
+    type Error: Send;
 
     /// Calls `f` with the position in `ids` and the encoded vector of each point.
     fn for_each_batch(

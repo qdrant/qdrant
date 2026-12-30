@@ -9,7 +9,7 @@ mod tests;
 use std::path::PathBuf;
 
 use common::ambient::hw::HwMetric;
-use common::generic_consts::AccessPattern;
+use common::generic_consts::{AccessPattern, Sequential};
 use common::universal_io::{
     MmapFile, Populate, UniversalAppend, UniversalReadFs, UniversalWrite, UniversalWriteFs,
     UserData,
@@ -430,6 +430,55 @@ where
         match &self.inner {
             BlobstoreInner::Gridstore(storage) => storage.iter(callback, hw_metric),
             BlobstoreInner::Logstore(storage) => storage.iter(callback, hw_metric),
+        }
+    }
+
+    /// Like [`Self::iter`], but each value is made by `decode` from its [`Blob`] encoding,
+    /// uncompressed, instead of [`Blob::from_bytes`].
+    ///
+    /// Lets a caller that needs only a part of each value skip decoding the rest.
+    pub fn iter_decoded<T, E>(
+        &self,
+        mut decode: impl FnMut(&[u8]) -> Result<T, E>,
+        mut callback: impl FnMut(PointOffset, T) -> Result<bool, E>,
+        hw_metric: HwMetric,
+    ) -> Result<(), E>
+    where
+        E: From<BlobstoreError>,
+    {
+        let mut batch = Vec::new();
+        let mut current_offset = 0;
+        loop {
+            // Read again for each batch, as `iter` does: no lock is held between batches
+            let max_offset = self.max_point_offset();
+            if current_offset >= max_offset {
+                return Ok(());
+            }
+            let end_offset = current_offset
+                .saturating_add(ITER_BATCH_SIZE)
+                .min(max_offset);
+            let point_offsets = (current_offset..end_offset).map(|point_offset| ((), point_offset));
+
+            let should_continue = iter_batch_in_order(
+                &mut batch,
+                |batch| {
+                    self.read_values_bytes::<Sequential, _, _>(
+                        point_offsets,
+                        |(), point_offset, bytes| {
+                            if let Some(bytes) = bytes {
+                                batch.push((point_offset, decode(bytes)?));
+                            }
+                            Ok(())
+                        },
+                        Some(hw_metric),
+                    )
+                },
+                &mut callback,
+            )?;
+            if !should_continue {
+                return Ok(());
+            }
+            current_offset = end_offset;
         }
     }
 }

@@ -265,6 +265,51 @@ fn test_read_values_bytes(
 }
 
 #[rstest]
+fn test_iter_decoded(
+    #[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode,
+    #[values(Compression::None, Compression::LZ4)] compression: Compression,
+) {
+    let (_dir, mut storage) = empty_storage_compression(mode, compression);
+
+    let _scope = ambient::test_guard();
+
+    // More than one batch, with holes
+    let rng = &mut rand::make_rng::<rand::rngs::SmallRng>();
+    let count = 2 * ITER_BATCH_SIZE + 10;
+    for point_offset in (0..count).filter(|point_offset| point_offset % 7 != 0) {
+        storage
+            .put_value(point_offset, &random_payload(rng, 1), WRITE)
+            .unwrap();
+    }
+
+    let mut expected = Vec::new();
+    storage
+        .iter::<_, BlobstoreError>(
+            |point_offset, value| {
+                expected.push((point_offset, value.to_bytes()));
+                Ok(true)
+            },
+            READ,
+        )
+        .unwrap();
+
+    for limit in [1, ITER_BATCH_SIZE as usize + 1, usize::MAX] {
+        let mut decoded = Vec::new();
+        storage
+            .iter_decoded::<_, BlobstoreError>(
+                |bytes| Ok(bytes.to_vec()),
+                |point_offset, bytes| {
+                    decoded.push((point_offset, bytes));
+                    Ok(decoded.len() < limit)
+                },
+                READ,
+            )
+            .unwrap();
+        assert_eq!(decoded, expected[..limit.min(expected.len())]);
+    }
+}
+
+#[rstest]
 fn test_read_value_lens(
     #[values(Mode::Mutable, Mode::AppendOnly)] mode: Mode,
     #[values(Compression::None, Compression::LZ4)] compression: Compression,

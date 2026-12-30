@@ -252,7 +252,7 @@ pub(crate) mod sealed {
 pub trait MatrixOperands: Sync {
     type Elem: KernelElem;
     type Combine: CombineDispatch;
-    type Error;
+    type Error: Send;
 
     /// Length of a decoded vector.
     fn depth(&self) -> usize;

@@ -114,6 +114,16 @@ impl PayloadStorage for InMemoryPayloadStorage {
         Ok(())
     }
 
+    fn overwrite_raw(
+        &mut self,
+        point_id: PointOffsetType,
+        payload: Vec<u8>,
+    ) -> OperationResult<()> {
+        self.payload
+            .insert(point_id, Payload::from_bytes(&payload)?);
+        Ok(())
+    }
+
     fn set(&mut self, point_id: PointOffsetType, payload: &Payload) -> OperationResult<()> {
         match self.payload.entry(point_id) {
             Entry::Occupied(mut e) => e.get_mut().merge(payload),

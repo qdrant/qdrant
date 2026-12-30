@@ -8,7 +8,11 @@ use crate::{CHUNK_LEN, PostingElement, PostingLen};
 
 pub struct PostingIterator<'a, V: PostingValue> {
     visitor: PostingVisitor<'a, V>,
-    current_elem: Option<PostingElement<V>>,
+    /// Id and offset of the element last returned, while there is one.
+    ///
+    /// The value is not kept: it can be read again from its offset, and most callers never seek
+    /// back to it, so storing it would clone every value only to drop the copy.
+    current: Option<(PointOffsetType, usize)>,
     offset: usize,
 }
 
@@ -16,7 +20,7 @@ impl<'a, V: PostingValue> PostingIterator<'a, V> {
     pub fn new(visitor: PostingVisitor<'a, V>) -> Self {
         Self {
             visitor,
-            current_elem: None,
+            current: None,
             offset: 0,
         }
     }
@@ -35,10 +39,10 @@ impl<'a, V: PostingValue> PostingIterator<'a, V> {
         &mut self,
         target_id: PointOffsetType,
     ) -> Option<PostingElement<V>> {
-        if let Some(current) = &self.current_elem
-            && current.id >= target_id
+        if let Some((current_id, current_offset)) = self.current
+            && current_id >= target_id
         {
-            return Some(current.clone());
+            return self.visitor.get_by_offset(current_offset);
         }
 
         if self.offset >= self.visitor.len() {
@@ -49,7 +53,7 @@ impl<'a, V: PostingValue> PostingIterator<'a, V> {
             .visitor
             .search_greater_or_equal(target_id, Some(self.offset))
         else {
-            self.current_elem = None;
+            self.current = None;
             self.offset = self.visitor.len();
             return None;
         };
@@ -57,7 +61,7 @@ impl<'a, V: PostingValue> PostingIterator<'a, V> {
         debug_assert!(offset >= self.offset);
         let greater_or_equal = self.visitor.get_by_offset(offset);
 
-        self.current_elem = greater_or_equal.clone();
+        self.current = greater_or_equal.as_ref().map(|elem| (elem.id, offset));
         self.offset = offset;
 
         greater_or_equal
@@ -68,13 +72,12 @@ impl<V: PostingValue> Iterator for PostingIterator<'_, V> {
     type Item = PostingElement<V>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next_opt = self.visitor.get_by_offset(self.offset).inspect(|_| {
+        let offset = self.offset;
+        let next = self.visitor.get_by_offset(offset).inspect(|_| {
             self.offset += 1;
         });
-
-        self.current_elem = next_opt.clone();
-
-        next_opt
+        self.current = next.as_ref().map(|elem| (elem.id, offset));
+        next
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

@@ -11,9 +11,9 @@ mod postings_iterator;
 pub(super) mod term_frequencies;
 
 use std::cmp::min;
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
+use ahash::HashMap;
 use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::UserData;
 use itertools::Itertools;

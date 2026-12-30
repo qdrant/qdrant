@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use common::ambient::hw::HwScale;
 use common::typelevel::False;
 use common::types::{PointOffsetType, ScoreType};
@@ -7,13 +5,11 @@ use quantization::EncodedVectors;
 
 use super::quantized_query_scorer::InternalScorerUnsupported;
 use crate::common::operation_error::OperationResult;
-use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::data_types::vectors::MultiDenseVectorInternal;
-use crate::spaces::metric::Metric;
-use crate::types::QuantizationConfig;
 use crate::vector_storage::quantized::quantized_multivector_storage::{
     MultivectorOffset, MultivectorOffsetsStorage, QuantizedMultivectorStorage,
 };
+use crate::vector_storage::quantized::query_preprocessor::QueryPreprocessor;
 use crate::vector_storage::query_scorer::QueryScorer;
 
 pub struct QuantizedMultiQueryScorer<'a, QuantizedStorage, OffsetStorage>
@@ -32,31 +28,16 @@ where
     QuantizedStorage: quantization::EncodedVectors,
     OffsetStorage: MultivectorOffsetsStorage,
 {
-    pub fn new_multi<TElement, TMetric>(
+    pub fn new_multi(
         raw_query: &MultiDenseVectorInternal,
         quantized_multivector_storage: &'a QuantizedMultivectorStorage<
             QuantizedStorage,
             OffsetStorage,
         >,
-        quantization_config: &QuantizationConfig,
-    ) -> Self
-    where
-        TElement: PrimitiveVectorElement,
-        TMetric: Metric<TElement>,
-    {
-        let mut query = Vec::new();
-        for inner_vector in raw_query.multi_vectors() {
-            let inner_preprocessed = TMetric::preprocess(inner_vector.to_vec());
-            let inner_converted = TElement::slice_from_float_cow(Cow::Owned(inner_preprocessed));
-            let inner_prequantized = TElement::quantization_preprocess(
-                quantization_config,
-                TMetric::distance(),
-                inner_converted,
-            );
-            query.extend_from_slice(&inner_prequantized);
-        }
-
-        let query = quantized_multivector_storage.encode_query(&query);
+        preprocessor: &QueryPreprocessor<'_>,
+    ) -> Self {
+        let query = quantized_multivector_storage
+            .encode_query(&preprocessor.multi_dense_by_vector(raw_query));
 
         Self {
             hw: HwScale {

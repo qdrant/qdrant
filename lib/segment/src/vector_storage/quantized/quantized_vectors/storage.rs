@@ -8,8 +8,6 @@ use quantization::{EncodedVectors, EncodedVectorsPQ};
 
 use super::ReadFile;
 use crate::common::operation_error::OperationResult;
-use crate::data_types::primitive::PrimitiveVectorElement;
-use crate::spaces::metric::Metric;
 use crate::vector_storage::RawScorer;
 use crate::vector_storage::quantized::quantized_chunked_mmap_storage::QuantizedChunkedStorage;
 use crate::vector_storage::quantized::quantized_multivector_storage::{
@@ -213,87 +211,39 @@ impl fmt::Debug for QuantizedVectorStorage {
 }
 
 impl QuantizedScorerDispatch for QuantizedVectorStorage {
-    fn build_metric_scorer<'a, TElement, TMetric>(
+    fn build_scorer<'a>(
         &'a self,
         builder: QuantizedScorerBuilder<'a>,
-    ) -> OperationResult<Box<dyn RawScorer + 'a>>
-    where
-        TElement: PrimitiveVectorElement,
-        TMetric: Metric<TElement> + 'a,
-    {
+    ) -> OperationResult<Box<dyn RawScorer + 'a>> {
         match self {
-            QuantizedVectorStorage::ScalarRam(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::ScalarMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::ScalarChunkedMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::PQRam(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::PQMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::PQChunkedMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::BinaryRam(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::BinaryMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::BinaryChunkedMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::TQRam(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::TQMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::TQChunkedMmap(q) => {
-                builder.new_quantized_scorer::<TElement, TMetric>(q)
-            }
-            QuantizedVectorStorage::ScalarRamMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::ScalarMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
+            QuantizedVectorStorage::ScalarRam(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::ScalarMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::ScalarChunkedMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::PQRam(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::PQMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::PQChunkedMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::BinaryRam(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::BinaryMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::BinaryChunkedMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::TQRam(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::TQMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::TQChunkedMmap(q) => builder.new_quantized_scorer(q),
+            QuantizedVectorStorage::ScalarRamMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::ScalarMmapMulti(q) => builder.new_multi_quantized_scorer(q),
             QuantizedVectorStorage::ScalarChunkedMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
+                builder.new_multi_quantized_scorer(q)
             }
-            QuantizedVectorStorage::PQRamMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::PQMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::PQChunkedMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::BinaryRamMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::BinaryMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
+            QuantizedVectorStorage::PQRamMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::PQMmapMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::PQChunkedMmapMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::BinaryRamMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::BinaryMmapMulti(q) => builder.new_multi_quantized_scorer(q),
             QuantizedVectorStorage::BinaryChunkedMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
+                builder.new_multi_quantized_scorer(q)
             }
-            QuantizedVectorStorage::TQRamMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::TQMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
-            QuantizedVectorStorage::TQChunkedMmapMulti(q) => {
-                builder.new_multi_quantized_scorer::<TElement, TMetric, _, _>(q)
-            }
+            QuantizedVectorStorage::TQRamMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::TQMmapMulti(q) => builder.new_multi_quantized_scorer(q),
+            QuantizedVectorStorage::TQChunkedMmapMulti(q) => builder.new_multi_quantized_scorer(q),
         }
     }
 

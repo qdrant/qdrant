@@ -146,6 +146,19 @@ impl PayloadStorageRead for PayloadStorageEnum {
         }
     }
 
+    fn iter_field<F>(&self, field: &str, callback: F) -> OperationResult<()>
+    where
+        F: FnMut(PointOffsetType, OwnedPayloadRef<'_>) -> OperationResult<bool>,
+    {
+        match self {
+            #[cfg(feature = "testing")]
+            PayloadStorageEnum::InMemory(s) => s.iter_field(field, callback),
+            PayloadStorageEnum::Mmap(s) => s.iter_field(field, callback),
+            #[cfg(target_os = "linux")]
+            PayloadStorageEnum::IoUring(s) => s.iter_field(field, callback),
+        }
+    }
+
     fn get_storage_size_bytes(&self) -> OperationResult<usize> {
         match self {
             #[cfg(feature = "testing")]
@@ -186,6 +199,20 @@ impl PayloadStorage for PayloadStorageEnum {
             PayloadStorageEnum::Mmap(s) => s.overwrite(point_id, payload),
             #[cfg(target_os = "linux")]
             PayloadStorageEnum::IoUring(s) => s.overwrite(point_id, payload),
+        }
+    }
+
+    fn overwrite_raw(
+        &mut self,
+        point_id: PointOffsetType,
+        payload: Vec<u8>,
+    ) -> OperationResult<()> {
+        match self {
+            #[cfg(feature = "testing")]
+            PayloadStorageEnum::InMemory(s) => s.overwrite_raw(point_id, payload),
+            PayloadStorageEnum::Mmap(s) => s.overwrite_raw(point_id, payload),
+            #[cfg(target_os = "linux")]
+            PayloadStorageEnum::IoUring(s) => s.overwrite_raw(point_id, payload),
         }
     }
 

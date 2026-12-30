@@ -1,10 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, HashMap, HashMapExt as _};
 use common::bitvec::{BitSlice, DeletedBitVec};
 use common::mmap::{Advice, AdviceSetting};
 use common::persisted_hashmap::UniversalHashMap;
