@@ -6,6 +6,7 @@ use shard::locked_segment::LockedSegment;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
 
 use crate::config::CollectionConfigInternal;
+use crate::optimizers_builder::OptimizersConfig;
 
 /// Returns the number of vectors which will be excluded from requests with `indexed_only` enabled.
 /// Note: For vectors names without any excluded vectors, we return `0` instead of skipping them in the output.
@@ -14,9 +15,9 @@ use crate::config::CollectionConfigInternal;
 pub fn get_index_only_excluded_vectors(
     segment_holder: &[LockedSegment],
     collection_config: &CollectionConfigInternal,
+    effective_optimizers_config: &OptimizersConfig,
 ) -> HashMap<VectorNameBuf, usize> {
-    let indexing_threshold = collection_config
-        .optimizer_config
+    let indexing_threshold = effective_optimizers_config
         .indexing_threshold
         .unwrap_or(DEFAULT_INDEXING_THRESHOLD_KB);
 

@@ -26,6 +26,7 @@ impl LocalShard {
             Ok((vec![], HashMap::default()))
         } else {
             let locked_collection_config = self.collection_config.clone();
+            let shared_storage_config = self.shared_storage_config.clone();
             let is_stopped_guard = StoppingGuard::new();
             let is_stopped = is_stopped_guard.get_is_stopped();
             let handle = tokio::task::spawn_blocking(move || {
@@ -55,8 +56,13 @@ impl LocalShard {
                 }
 
                 let collection_config = locked_collection_config.blocking_read();
-                let indexed_only_excluded_vectors =
-                    indexed_only::get_index_only_excluded_vectors(&segments, &collection_config);
+                let effective_optimizers_config = shared_storage_config
+                    .effective_optimizers_config(&collection_config.optimizer_config);
+                let indexed_only_excluded_vectors = indexed_only::get_index_only_excluded_vectors(
+                    &segments,
+                    &collection_config,
+                    &effective_optimizers_config,
+                );
 
                 Ok((segments_telemetry, indexed_only_excluded_vectors))
             });
