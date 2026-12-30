@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
 use collection::operations::CollectionUpdateOperations;
@@ -138,7 +139,7 @@ async fn test_wal_less_snapshot_clocks_not_ahead_of_data() {
         }),
         CollectionShardDistribution::all_local(Some(1), PEER_ID),
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),

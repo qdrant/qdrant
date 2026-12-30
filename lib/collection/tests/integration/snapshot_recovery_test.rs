@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use actix_web::Responder as _;
 use ahash::AHashMap;
+use api::grpc::internal_api_key::InternalApiKey;
 use api::rest::SearchRequestInternal;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams, WalConfig};
@@ -87,7 +88,7 @@ async fn create_collection(
         Arc::new(storage_config),
         shard_distribution,
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
@@ -162,7 +163,7 @@ async fn _test_snapshot_and_recover_collection(node_type: NodeType) {
         recover_dir.path(),
         snapshots_path.path(),
         Default::default(),
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
@@ -378,7 +379,7 @@ async fn test_partial_snapshot_recovery_on_peer_with_missing_shards() {
         }),
         distribution,
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),

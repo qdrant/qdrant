@@ -7,6 +7,7 @@ pub mod dynamic_pool;
 #[rustfmt::skip] // tonic uses `prettyplease` to format its output
 #[path = "grpc.health.v1.rs"]
 pub mod grpc_health_v1;
+pub mod internal_api_key;
 pub mod ops;
 pub mod pre_encoded;
 #[cfg(feature = "remote-indexing")]

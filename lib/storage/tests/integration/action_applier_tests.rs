@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use collection::collection_state::{self, ShardInfo};
 use collection::config::{CollectionConfigInternal, ShardingMethod};
 use collection::hash_ring::HashRingRouter;
@@ -2833,7 +2834,7 @@ fn proxy_action_replay(action: Action, queue: bool) {
         0,
         "test".into(),
         1,
-        ChannelService::new(6333, false, None, None),
+        ChannelService::new(6333, false, InternalApiKey::none()),
     );
     let context = AmbientContext::request("test", toc.get_collection_hw_metrics("test".into()));
     let point = PointStructPersisted {

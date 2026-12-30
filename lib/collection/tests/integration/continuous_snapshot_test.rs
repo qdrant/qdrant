@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::CollectionUpdateOperations;
@@ -82,7 +83,7 @@ async fn test_continuous_snapshot() {
         Arc::new(storage_config),
         shard_distribution,
         None,
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),

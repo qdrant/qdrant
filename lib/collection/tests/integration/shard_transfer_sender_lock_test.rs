@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use api::grpc::qdrant::collections_internal_server::{
     CollectionsInternal, CollectionsInternalServer,
 };
@@ -123,7 +124,7 @@ async fn test_sender_releases_shard_holder(
         .add_service(ShardSnapshotsServer::new(peer));
     let server_task = AbortOnDropHandle::new(tokio::spawn(server.serve_with_incoming(incoming)));
 
-    let channel_service = ChannelService::new(6333, false, None, None);
+    let channel_service = ChannelService::new(6333, false, InternalApiKey::none());
     channel_service
         .id_to_address
         .write()

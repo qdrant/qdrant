@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::grpc::internal_api_key::InternalApiKey;
 use collection::collection::Collection;
 use collection::config::{CollectionConfigInternal, CollectionParams, ShardingMethod, WalConfig};
 use collection::operations::cluster_ops::ReshardingDirection;
@@ -75,7 +76,7 @@ async fn custom_sharded_collection(path: &Path) -> Collection {
     };
 
     // Creating a shard key validates that the placement peers are known
-    let channel_service = ChannelService::new(REST_PORT, false, None, None);
+    let channel_service = ChannelService::new(REST_PORT, false, InternalApiKey::none());
     channel_service
         .id_to_address
         .write()
@@ -195,7 +196,7 @@ async fn restore_snapshot(snapshot_path: &Path, path: &Path) -> Collection {
         path,
         &path.join("snapshots"),
         Arc::default(),
-        ChannelService::new(REST_PORT, false, None, None),
+        ChannelService::new(REST_PORT, false, InternalApiKey::none()),
         dummy_on_replica_failure(),
         dummy_request_shard_transfer(),
         dummy_abort_shard_transfer(),
