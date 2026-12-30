@@ -17,9 +17,9 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use super::auto_oversampling::with_auto_oversampling;
-use super::search_plan::{Sampling, candidate_limit};
-use super::segment_search::{SegmentResult, SegmentResultKind, search_in_segment};
-use super::shard_rescore::{RescoreJob, rescore_in_segment};
+use super::search_plan::{candidate_limit, Sampling};
+use super::segment_search::{search_in_segment, SegmentResult, SegmentResultKind};
+use super::shard_rescore::{rescore_in_segment, RescoreJob};
 use super::{BatchOffset, SegmentOffset, SegmentSearchExecutedResult, SegmentsSearcher};
 use crate::collection_manager::holders::segment_holder::LockedSegment;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
@@ -81,8 +81,16 @@ impl ResultPool {
     ) {
         let aggregator = &mut self.aggregators[batch_id];
         for point in points {
-            // The points are sorted: the aggregator keeps none of the following ones either
+            // Lists are score-ordered, not fully ordered by `ScoredPoint::cmp` (which
+            // also compares id). Stop only once the remaining scores cannot enter the
+            // heap; equal-score worse-id points may be followed by a better-id tie.
             if aggregator.rejects(&point) {
+                let same_score = aggregator
+                    .lowest()
+                    .is_some_and(|lowest| lowest.score == point.score);
+                if same_score {
+                    continue;
+                }
                 break;
             }
             let newest_version = point_versions.get(&point.id);
