@@ -5,8 +5,10 @@ use async_trait::async_trait;
 use common::ambient;
 use common::ambient::hw;
 use common::types::DeferredBehavior;
+use segment::common::operation_error::OperationError;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::data_types::order_by::OrderBy;
+use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
 use segment::types::{
     ExtendedPointId, Filter, ScoredPoint, WithPayload, WithPayloadInterface, WithVector,
 };
@@ -20,11 +22,8 @@ use tokio::time::error::Elapsed;
 
 use crate::collection_manager::segments_searcher::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-#[cfg(feature = "staging")]
-use crate::operations::CollectionUpdateOperations;
-use crate::operations::OperationWithClockTag;
 use crate::operations::generalizer::Generalizer;
-use crate::operations::point_ops::PointStructRawPersisted;
+use crate::operations::point_ops::{PointStructRawPersisted, VectorStructPersisted};
 use crate::operations::shared_storage_config::DEFAULT_UPDATE_QUEUE_RAM_BUFFER;
 use crate::operations::types::{
     CollectionError, CollectionInfo, CollectionResult, CountResult, PointRequestInternal,
@@ -32,7 +31,9 @@ use crate::operations::types::{
 };
 use crate::operations::universal_query::planned_query::PlannedQuery;
 use crate::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
+use crate::operations::vector_ops::VectorOperations;
 use crate::operations::verification::operation_rate_cost::{BASE_COST, filter_rate_cost};
+use crate::operations::{CollectionUpdateOperations, OperationWithClockTag};
 use crate::profiling::interface::log_request_to_collector;
 use crate::shards::local_shard::LocalShard;
 use crate::shards::local_shard::filter_update_limit::FilterUpdateLimitCheck;
@@ -66,10 +67,21 @@ impl LocalShard {
     /// `limit_check` decides if `max_filter_update_points` applies to this replica.
     pub async fn submit_update(
         &self,
-        operation: OperationWithClockTag,
+        mut operation: OperationWithClockTag,
         wait: WaitUntil,
         limit_check: FilterUpdateLimitCheck,
     ) -> CollectionResult<SubmitOutcome> {
+        // Reject unknown vector names before the WAL write. Apply-time rejection
+        // still returns an error to a waiting client, but the record would remain
+        // in the WAL and succeed on replay once that name is created (#12268).
+        //
+        // Queue-proxy transfer replays historical WAL records with `clock_tag.force`.
+        // Those records were valid when the sender wrote them; the receiver's current
+        // config may already reflect a later `DeleteVectorName`. Rejecting them drops
+        // the whole operation (including surviving vector names) and the replica
+        // diverges. Strip names that no longer exist, matching local WAL replay.
+        self.prepare_update_vector_names(&mut operation).await?;
+
         // Filter/condition-resolving operations must never reach the WAL as-is:
         // resolve them to concrete point ids first (issue #9575). Every replica
         // resolves against its own state; replicas holding the same data resolve
@@ -85,6 +97,66 @@ impl LocalShard {
         let _update_lock = self.update_lock.read().await;
 
         self.append_and_dispatch(operation, wait).await
+    }
+
+    /// Client `UpdateVectors` must name vectors that exist in the current schema.
+    /// Transfer-replayed records (`clock_tag.force`) instead drop names that were
+    /// deleted after the sender applied the operation.
+    async fn prepare_update_vector_names(
+        &self,
+        operation: &mut OperationWithClockTag,
+    ) -> CollectionResult<()> {
+        let CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(_)) =
+            &operation.operation
+        else {
+            return Ok(());
+        };
+
+        if operation.clock_tag.as_ref().is_some_and(|tag| tag.force) {
+            let valid_vector_names = self.collection_config.read().await.params.vector_names();
+            operation.operation.retain_vector_names(&valid_vector_names);
+            return Ok(());
+        }
+
+        self.check_update_vector_names(&operation.operation).await
+    }
+
+    /// Ensure every vector name referenced by an `UpdateVectors` operation exists
+    /// in the current collection schema (dense, default, and sparse).
+    async fn check_update_vector_names(
+        &self,
+        operation: &CollectionUpdateOperations,
+    ) -> CollectionResult<()> {
+        let CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(update)) =
+            operation
+        else {
+            return Ok(());
+        };
+
+        let valid_vector_names = self.collection_config.read().await.params.vector_names();
+
+        for point in &update.points {
+            match &point.vector {
+                VectorStructPersisted::Single(_) | VectorStructPersisted::MultiDense(_) => {
+                    if !valid_vector_names.contains(DEFAULT_VECTOR_NAME) {
+                        return Err(CollectionError::from(
+                            OperationError::vector_name_not_exists(DEFAULT_VECTOR_NAME),
+                        ));
+                    }
+                }
+                VectorStructPersisted::Named(named) => {
+                    for name in named.keys() {
+                        if !valid_vector_names.contains(name) {
+                            return Err(CollectionError::from(
+                                OperationError::vector_name_not_exists(name.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Fail if the disk is too full to safely grow the WAL.
