@@ -2,9 +2,11 @@ import math
 import random
 
 import pytest
+import requests
 
 from .helpers.collection_setup import basic_collection_setup, drop_collection
-from .helpers.helpers import request_with_validation
+from .helpers.helpers import qdrant_host_headers, request_with_validation
+from .helpers.settings import QDRANT_HOST
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -404,3 +406,45 @@ def test_discover_lookup(collection_name, collection_name_lookup):
 
     # check if results are the same
     assert discover_result_by_id == discover_result_by_vector, f"discover_result_by_id: {discover_result_by_id}, discover_result_by_vector: {discover_result_by_vector}"
+
+
+def test_discover_missing_lookup_from_collection(collection_name):
+    # The legacy discover endpoints are no longer part of the OpenAPI schema,
+    # so they are called directly instead of through the validation helper.
+    missing_collection = "missing_lookup_from_collection"
+    body = {
+        "target": [0.2, 0.1, 0.9, 0.7],
+        "context": [
+            {
+                "positive": [1.0, 0.0, 0.0, 0.0],
+                "negative": [0.0, 0.0, 0.0, 2.0],
+            },
+        ],
+        "limit": 5,
+        "lookup_from": {"collection": missing_collection},
+    }
+
+    response = requests.post(
+        url=f"{QDRANT_HOST}/collections/{collection_name}/points/discover",
+        headers=qdrant_host_headers(),
+        json=body,
+    )
+    assert response.status_code == 404, response.text
+    assert missing_collection in response.json()["status"]["error"]
+
+    response = requests.post(
+        url=f"{QDRANT_HOST}/collections/{collection_name}/points/discover/batch",
+        headers=qdrant_host_headers(),
+        json={"searches": [body]},
+    )
+    assert response.status_code == 404, response.text
+    assert missing_collection in response.json()["status"]["error"]
+
+    # Requests without lookup_from keep working
+    body.pop("lookup_from")
+    response = requests.post(
+        url=f"{QDRANT_HOST}/collections/{collection_name}/points/discover",
+        headers=qdrant_host_headers(),
+        json=body,
+    )
+    assert response.ok, response.text
