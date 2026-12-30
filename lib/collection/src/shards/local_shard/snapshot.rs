@@ -90,19 +90,19 @@ impl LocalShard {
         let segments_path = Self::segments_path(&self.path);
         let (segment_config, deferred_internal_id, absorb_limits) = {
             let collection_config = self.collection_config.read().await;
+            let effective_optimizers_config = self
+                .shared_storage_config
+                .effective_optimizers_config(&collection_config.optimizer_config);
+
             (
                 collection_config.to_base_segment_config(),
                 collection_config.params.get_deferred_point_id(
                     &collection_config.hnsw_config,
-                    collection_config
-                        .optimizer_config
-                        .get_deferred_points_threshold_bytes(),
+                    effective_optimizers_config.get_deferred_points_threshold_bytes(),
                 ),
                 TmpSegmentAbsorbLimits {
                     max_points: self.shared_storage_config.temp_segment_absorb_max_points,
-                    indexing_threshold_kb: collection_config
-                        .optimizer_config
-                        .get_indexing_threshold_kb(),
+                    indexing_threshold_kb: effective_optimizers_config.get_indexing_threshold_kb(),
                 },
             )
         };
