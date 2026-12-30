@@ -1,4 +1,4 @@
-use std::cmp::{Ordering, min};
+use std::cmp::{Ordering, max, min};
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -112,6 +112,8 @@ pub struct Segment {
     crc: u32,
     /// Offset of last flush.
     flush_offset: usize,
+    /// High-water mark of bytes zeroed by `truncate()` that have not yet been flushed.
+    truncated_end: usize,
 }
 
 impl Segment {
@@ -215,6 +217,7 @@ impl Segment {
             index: Vec::new(),
             crc: seed,
             flush_offset: 0,
+            truncated_end: 0,
         };
         debug!("{segment:?}: created");
         Ok(segment)
@@ -301,6 +304,7 @@ impl Segment {
             index,
             crc,
             flush_offset: 0,
+            truncated_end: 0,
         };
 
         // Bump flush offset next to last entry, we don't need to flush any existing data
@@ -413,15 +417,39 @@ impl Segment {
         let zero_start = self.size();
         self.as_mut_slice()[zero_start..zero_end].fill(0);
 
-        // Move flush offset back to write new changes on next flush
+        // Move flush offset back and record the end of the zeroed tail so the next flush
+        // syncs `[flush_offset..max(size, truncated_end)]` even when `flush_offset == size`.
         self.flush_offset = min(self.flush_offset, zero_start);
+        self.truncated_end = max(self.truncated_end, zero_end);
+    }
+
+    pub(crate) fn has_pending_truncate_flush(&self) -> bool {
+        self.truncated_end > 0
+    }
+
+    pub(crate) fn has_pending_flush(&self) -> bool {
+        self.flush_offset < max(self.size(), self.truncated_end)
+    }
+
+    pub(crate) fn flush_offset(&self) -> usize {
+        self.flush_offset
+    }
+
+    pub(crate) fn mark_unflushed_from(&mut self, offset: usize) {
+        self.flush_offset = min(self.flush_offset, offset);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_flush_range(&self) -> Option<(usize, usize)> {
+        let end = max(self.size(), self.truncated_end);
+        (self.flush_offset < end).then_some((self.flush_offset, end))
     }
 
     /// Flushes recently written entries to durable storage.
     pub fn flush(&mut self) -> Result<()> {
         trace!("{self:?}: flushing");
         let start = self.flush_offset;
-        let end = self.size();
+        let end = max(self.size(), self.truncated_end);
 
         match start.cmp(&end) {
             Ordering::Equal => {
@@ -429,7 +457,7 @@ impl Segment {
                 trace!("{self:?}: nothing to flush");
             }
             Ordering::Less => {
-                // flush new elements added since last flush
+                // flush new elements and/or zeroed truncation tail added since last flush
                 trace!("{self:?}: flushing byte range [{start}, {end})");
                 let mut view = unsafe { self.mmap.clone() };
                 view.restrict(start, end - start)?;
@@ -443,13 +471,21 @@ impl Segment {
             }
         }
 
-        self.flush_offset = end;
+        self.flush_offset = self.size();
+        self.truncated_end = 0;
         Ok(())
     }
 
     /// Flushes recently written entries to durable storage.
     pub fn flush_async(&mut self) -> thread::JoinHandle<Result<()>> {
         trace!("{self:?}: async flushing");
+        if self.has_pending_truncate_flush() {
+            // Complete pending truncation flushes synchronously so the zeroed tail
+            // is durable before returning and remains retryable if `msync()` fails.
+            let res = self.flush();
+            return thread::spawn(move || res);
+        }
+
         let start = self.flush_offset;
         let end = self.size();
 
@@ -614,6 +650,7 @@ impl Segment {
             index,
             crc: _,
             flush_offset,
+            truncated_end: _,
         } = self;
         let mmap_len = mmap.len();
 
@@ -663,6 +700,7 @@ impl fmt::Debug for Segment {
             mmap: _,
             index: _,
             crc: _,
+            truncated_end: _,
         } = self;
         f.debug_struct("Segment")
             .field("path", path)
@@ -855,6 +893,57 @@ mod test {
         let segment = load_segment(&dir);
         assert_eq!(segment.len(), 0);
         assert_eq!(segment.flush_offset, HEADER_LEN);
+    }
+
+    #[test]
+    fn test_truncate_flushes_zeroed_tail() {
+        init_logger();
+        let (mut seg, dir) = create_segment(4096);
+        for entry in [b"a", b"b", b"c", b"d"] {
+            seg.append(&entry.as_slice()).unwrap();
+        }
+        seg.flush().unwrap();
+        let full_size = seg.size();
+
+        // Repeated truncation and shorter replacement keep `full_size` as the flush end.
+        seg.truncate(2);
+        assert_eq!(seg.pending_flush_range(), Some((seg.size(), full_size)));
+        seg.truncate(1);
+        let t1 = seg.size();
+        seg.append(&b"x".as_slice()).unwrap();
+        assert!(seg.size() < full_size);
+        assert_eq!(seg.pending_flush_range(), Some((t1, full_size)));
+        seg.flush().unwrap();
+        assert_eq!(seg.pending_flush_range(), None);
+        drop(seg);
+
+        // `flush_async()` completes a pending truncation flush synchronously before returning.
+        let mut seg = load_segment(&dir);
+        assert_eq!(seg.len(), 2);
+        let before_clear = seg.size();
+        seg.truncate(0);
+        assert_eq!(seg.pending_flush_range(), Some((HEADER_LEN, before_clear)));
+        let handle = seg.flush_async();
+        assert_eq!(seg.pending_flush_range(), None);
+        handle.join().unwrap().unwrap();
+
+        // Longer replacement before flushing grows the pending range past `truncated_end`.
+        seg.append(&b"a".as_slice()).unwrap();
+        seg.append(&b"b".as_slice()).unwrap();
+        seg.flush().unwrap();
+        let old_size = seg.size();
+        seg.truncate(1);
+        let t2 = seg.size();
+        let long = b"0123456789abcdefghijklmn";
+        seg.append(&long.as_slice()).unwrap();
+        assert!(seg.size() > old_size);
+        assert_eq!(seg.pending_flush_range(), Some((t2, seg.size())));
+        seg.flush().unwrap();
+        drop(seg);
+
+        let reopened = load_segment(&dir);
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(&*reopened.entry(1).unwrap(), long);
     }
 
     #[test]
