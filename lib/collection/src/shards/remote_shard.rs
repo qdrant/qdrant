@@ -1629,6 +1629,7 @@ impl ShardOperation for RemoteShard {
         result.map_err(|e| e.into())
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "remote_shard.query_batch", skip_all, fields(otel.kind = "client")))]
     async fn query_batch(
         &self,
         requests: Arc<Vec<ShardQueryRequest>>,
