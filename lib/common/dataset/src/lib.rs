@@ -22,9 +22,13 @@ pub enum Dataset {
 
     // payload csv dataset
     HMArticles,
+
+    // Dense, 2.1M × 384, cosine: https://github.com/qdrant/vector-db-benchmark
+    ArxivTitles384,
 }
 
 impl Dataset {
+    /// The file, or the directory a tarball unpacks into.
     pub fn download(&self) -> Result<PathBuf> {
         download_cached(&self.url())
     }
@@ -44,6 +48,10 @@ impl Dataset {
             Dataset::HMArticles => {
                 "https://storage.googleapis.com/qdrant-tests/h%26m-articles.csv.gz".to_string()
             }
+            Dataset::ArxivTitles384 => {
+                "https://storage.googleapis.com/ann-filtered-benchmark/datasets/arxiv_no_filters.tar.gz"
+                    .to_string()
+            }
         }
     }
 }
@@ -62,8 +70,13 @@ fn download_cached(url: &str) -> Result<PathBuf> {
     // Cache directory, e.g. "target/datasets".
     let cache_dir = cargo_target_dir()?.join("datasets");
 
-    // Cache file path, e.g. "target/datasets/base_full.csr".
-    let cache_path = cache_dir.join(basename);
+    // Cache path, e.g. "target/datasets/base_full.csr", or a directory for a tarball.
+    let basename = Path::new(basename);
+    let is_tar = basename.extension().is_some_and(|ext| ext == "tar");
+    let cache_path = match is_tar {
+        true => cache_dir.join(basename.file_stem().unwrap()),
+        false => cache_dir.join(basename),
+    };
 
     if cache_path.exists() {
         return Ok(cache_path);
@@ -93,10 +106,18 @@ fn download_cached(url: &str) -> Result<PathBuf> {
     );
 
     // Download + decompress.
-    std::io::copy(
-        &mut GzDecoder::new(pb.wrap_read(resp)),
-        &mut File::create(&tmp_fname)?,
-    )?;
+    let mut decoder = GzDecoder::new(pb.wrap_read(resp));
+    match is_tar {
+        true => {
+            if fs::exists(&tmp_fname)? {
+                fs::remove_dir_all(&tmp_fname)?;
+            }
+            common::tar_unpack::tar_unpack_reader(decoder, Path::new(&tmp_fname))?;
+        }
+        false => {
+            std::io::copy(&mut decoder, &mut File::create(&tmp_fname)?)?;
+        }
+    }
 
     fs::rename(&tmp_fname, &cache_path)
         .with_context(|| format!("Failed to rename {tmp_fname:?} to {cache_path:?}"))?;

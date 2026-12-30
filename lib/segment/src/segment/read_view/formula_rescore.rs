@@ -231,10 +231,15 @@ mod tests {
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
         let _scope = ambient::test_guard();
 
-        let points = (1..=100u64).map(|id| (PointIdType::NumId(id), json!({"n": id * 10})));
+        let vector = [1.0, 0.0];
+        let points =
+            (1..=100u64).map(|id| (PointIdType::NumId(id), &vector[..], json!({"n": id * 10})));
         let schema = json!({"type": "integer", "lookup": true, "range": false, "memory": "cold"});
         let schemas = [("n", serde_json::from_value(schema).unwrap())];
-        let segment = build_immutable_segment(dir.path(), Indexes::Plain {}, points, schemas);
+        let plain = Indexes::Plain {};
+        let dim = vector.len();
+        let segment =
+            build_immutable_segment(dir.path(), plain, dim, Distance::Dot, points, schemas);
         let n = JsonPath::new("n");
         assert!(segment.payload_index.borrow().field_indexes[&n][0].is_cold());
 

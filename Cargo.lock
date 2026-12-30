@@ -2004,6 +2004,7 @@ name = "dataset"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "common",
  "flate2",
  "fs-err",
  "indicatif",
@@ -7259,6 +7260,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_distr",
  "rayon",
+ "regex",
  "roaring",
  "rstest",
  "schemars",
