@@ -129,17 +129,24 @@ impl Device {
     ) -> GpuResult<Arc<Device>> {
         #[allow(unused_mut)]
         let mut extensions_cstr: Vec<CString> = vec![CString::from(ash::khr::maintenance1::NAME)];
+        let available = unsafe {
+            instance
+                .vk_instance()
+                .enumerate_device_extension_properties(vk_physical_device.vk_physical_device)?
+        };
+
+        // Portability drivers (MoltenVK) list `VK_KHR_portability_subset` and require it to be
+        // enabled. Conformant drivers on macOS (KosmicKrisp) don't list it, and device creation
+        // fails if it is requested, so enable it only when the device lists it.
         #[cfg(target_os = "macos")]
-        {
+        if available.iter().any(|extension| {
+            let name = unsafe { std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) };
+            name == ash::khr::portability_subset::NAME
+        }) {
             extensions_cstr.push(CString::from(ash::khr::portability_subset::NAME));
         }
 
         let memory_budget_support = {
-            let available = unsafe {
-                instance
-                    .vk_instance()
-                    .enumerate_device_extension_properties(vk_physical_device.vk_physical_device)?
-            };
             let lists_budget = available.iter().any(|extension| {
                 let name = unsafe { std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) };
                 name == ash::ext::memory_budget::NAME
@@ -153,11 +160,6 @@ impl Device {
         };
 
         let lists_cooperative_matrix = {
-            let available = unsafe {
-                instance
-                    .vk_instance()
-                    .enumerate_device_extension_properties(vk_physical_device.vk_physical_device)?
-            };
             available.iter().any(|extension| {
                 let name = unsafe { std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) };
                 name == ash::khr::cooperative_matrix::NAME
