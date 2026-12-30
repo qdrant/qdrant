@@ -19,6 +19,7 @@ use segment::types::{
 use shard::common::stopping_guard::StoppingGuard;
 use shard::operations::point_ops::PointStructRawPersisted;
 use shard::retrieve::record_internal::RecordInternal;
+use tokio::sync::RwLockReadGuard;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::LocalShard;
@@ -83,7 +84,7 @@ impl LocalShard {
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
-                    timeout,
+                    Some(timeout),
                     DeferredBehavior::VisibleOnly,
                 )
                 .await?
@@ -132,6 +133,27 @@ impl LocalShard {
         Ok(point_results)
     }
 
+    /// Wait for a running update operation, so a scroll never sees it partly applied
+    ///
+    /// Returns the lock, and the time that is left for the scroll. Without a timeout, this waits
+    /// until the operation is done, and the scroll gets the default search timeout. Shard transfers
+    /// need that, they must not fail if the shard is busy.
+    async fn lock_update_operation(
+        &self,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<(RwLockReadGuard<'_, ()>, Duration)> {
+        let Some(timeout) = timeout else {
+            let lock = self.update_operation_lock.read().await;
+            return Ok((lock, self.shared_storage_config.search_timeout));
+        };
+
+        let start = Instant::now();
+        let lock = tokio::time::timeout(timeout, self.update_operation_lock.read())
+            .await
+            .map_err(|_| CollectionError::timeout(timeout, "scroll, waiting for an update"))?;
+        Ok((lock, timeout.saturating_sub(start.elapsed())))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn internal_scroll_by_id(
         &self,
@@ -141,12 +163,12 @@ impl LocalShard {
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
-        timeout: Duration,
+        timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(timeout).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
-        let update_operation_lock = self.update_operation_lock.read().await;
         let segments = self.segments.clone();
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
@@ -228,12 +250,12 @@ impl LocalShard {
         with_vector: &WithVector,
         filter: Option<&Filter>,
         search_runtime_handle: &AdaptiveSearchHandle,
-        timeout: Duration,
+        timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<PointStructRawPersisted>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(timeout).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
-        let update_operation_lock = self.update_operation_lock.read().await;
         let segments = self.segments.clone();
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
@@ -321,11 +343,11 @@ impl LocalShard {
         timeout: Duration,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(Some(timeout)).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
         let segments = self.segments.clone();
 
-        let update_operation_lock = self.update_operation_lock.read().await;
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
                 return Err(CollectionError::timeout(
@@ -423,11 +445,11 @@ impl LocalShard {
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
     ) -> CollectionResult<Vec<RecordInternal>> {
+        let (update_operation_lock, timeout) = self.lock_update_operation(Some(timeout)).await?;
         let start = Instant::now();
         let stopping_guard = StoppingGuard::new();
         let segments = self.segments.clone();
 
-        let update_operation_lock = self.update_operation_lock.read().await;
         let (non_appendable, appendable) = {
             let Some(segments_guard) = segments.try_read_for(timeout) else {
                 return Err(CollectionError::timeout(timeout, "scroll_randomly"));
@@ -577,5 +599,96 @@ impl LocalShard {
         )
         .await
         .map_err(|_| CollectionError::timeout(timeout, "retrieve"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::ambient::AmbientFutureExt as _;
+    use common::budget::ResourceBudget;
+    use common::reason::reason;
+    use common::save_on_disk::SaveOnDisk;
+    use segment::data_types::order_by::OrderByInterface;
+    use shard::scroll::ScrollRequestInternal;
+    use tempfile::Builder;
+    use tokio::runtime::Handle;
+    use tokio::sync::RwLock;
+
+    use super::*;
+    use crate::operations::shared_storage_config::SharedStorageConfig;
+    use crate::shards::shard_trait::ShardOperation;
+    use crate::tests::fixtures::create_collection_config;
+
+    /// Scroll requests time out while an update operation is running, internal scrolls without a
+    /// timeout keep waiting
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_scroll_timeout_during_update_operation() {
+        const SEARCH_TIMEOUT: Duration = Duration::from_millis(100);
+        const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let schema_dir = Builder::new().prefix("test_schema").tempdir().unwrap();
+        let config = create_collection_config();
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            dir.path(),
+            Arc::new(RwLock::new(config.clone())),
+            Arc::new(SharedStorageConfig {
+                search_timeout: SEARCH_TIMEOUT,
+                ..Default::default()
+            }),
+            Arc::new(
+                SaveOnDisk::load_or_init_default(schema_dir.path().join("schema.json")).unwrap(),
+            ),
+            Handle::current(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+            config.optimizer_config.clone(),
+        )
+        .await
+        .unwrap();
+
+        let running_update = shard.update_operation_lock.write().await;
+
+        for order_by in [None, Some(OrderByInterface::Key("key".parse().unwrap()))] {
+            let request = Arc::new(ScrollRequestInternal {
+                order_by,
+                ..Default::default()
+            });
+            let scroll = shard
+                .scroll_by(request, &search_runtime, None)
+                .unmeasured(reason("test"));
+            let result = tokio::time::timeout(TEST_TIMEOUT, scroll)
+                .await
+                .expect("scroll ignores its timeout");
+            assert!(matches!(result, Err(CollectionError::Timeout { .. })));
+        }
+
+        let transfer_scroll = shard
+            .local_scroll_by_id(
+                None,
+                10,
+                &WithPayloadInterface::Bool(true),
+                &WithVector::Bool(true),
+                None,
+                &search_runtime,
+                None,
+                DeferredBehavior::WithDeferred,
+            )
+            .unmeasured(reason("test"));
+        let mut transfer_scroll = Box::pin(transfer_scroll);
+        tokio::time::timeout(SEARCH_TIMEOUT * 5, &mut transfer_scroll)
+            .await
+            .expect_err("scroll without a timeout must wait for the update operation");
+
+        drop(running_update);
+        tokio::time::timeout(TEST_TIMEOUT, transfer_scroll)
+            .await
+            .unwrap()
+            .unwrap();
+
+        shard.stop_gracefully().await;
     }
 }

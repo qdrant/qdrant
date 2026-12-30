@@ -315,7 +315,7 @@ impl ShardOperation for LocalShard {
                     with_vector,
                     filter.as_ref(),
                     search_runtime_handle,
-                    timeout,
+                    Some(timeout),
                     DeferredBehavior::VisibleOnly,
                 )
                 .await
@@ -357,7 +357,6 @@ impl ShardOperation for LocalShard {
         timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<RecordInternal>> {
-        let timeout = self.timeout_or_default_search_timeout(timeout);
         self.internal_scroll_by_id(
             offset,
             limit,
@@ -661,8 +660,8 @@ impl LocalShard {
         Ok(ordered_records)
     }
 
-    /// Byte-blob analogue of `local_scroll_by_id`: resolves the default search
-    /// timeout and delegates to [`Self::internal_scroll_by_id_raw`].
+    /// Byte-blob analogue of `local_scroll_by_id`: delegates to
+    /// [`Self::internal_scroll_by_id_raw`].
     #[allow(clippy::too_many_arguments)]
     pub async fn local_scroll_by_id_raw(
         &self,
@@ -674,7 +673,6 @@ impl LocalShard {
         timeout: Option<Duration>,
         deferred_behavior: DeferredBehavior,
     ) -> CollectionResult<Vec<PointStructRawPersisted>> {
-        let timeout = self.timeout_or_default_search_timeout(timeout);
         self.internal_scroll_by_id_raw(
             offset,
             limit,
