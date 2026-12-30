@@ -313,12 +313,6 @@ impl From<serde_json::Error> for OperationError {
     }
 }
 
-impl From<fs_extra::error::Error> for OperationError {
-    fn from(err: fs_extra::error::Error) -> Self {
-        Self::service_error(format!("File system error: {err}"))
-    }
-}
-
 impl From<geohash::GeohashError> for OperationError {
     fn from(err: geohash::GeohashError) -> Self {
         Self::service_error(format!("Geohash error: {err}"))

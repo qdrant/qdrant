@@ -89,7 +89,6 @@ itertools = { workspace = true }
 indicatif = { workspace = true }
 chrono = { workspace = true }
 schemars = { workspace = true }
-fs_extra = { workspace = true }
 semver = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
