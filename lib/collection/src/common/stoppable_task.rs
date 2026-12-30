@@ -100,14 +100,19 @@ mod tests {
 
     const STEP: Duration = Duration::from_millis(5);
 
-    /// Simple stoppable task counting steps until stopped. Panics after 1 minute.
-    fn counting_task(stop: &AtomicBool) -> usize {
-        let mut count = 0;
+    /// Maximum time a task may take to notice a stop request and exit.
+    ///
+    /// The task polls the stop flag every `STEP`, so this is only a generous safety bound for
+    /// loaded systems. It does not depend on how many steps the task managed to run.
+    const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Simple stoppable task polling until stopped. Panics after 1 minute.
+    ///
+    /// Returns the time at which it noticed the stop request.
+    fn counting_task(stop: &AtomicBool) -> Instant {
         let start = Instant::now();
 
         while !stop.load(Ordering::SeqCst) {
-            count += 1;
-
             if start.elapsed() > Duration::from_secs(60) {
                 panic!("Task is not stopped within 60 seconds");
             }
@@ -115,28 +120,27 @@ mod tests {
             thread::sleep(STEP);
         }
 
-        count
+        Instant::now()
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_task_stop() {
         let handle = spawn_stoppable(counting_task);
 
-        // Signal task to stop after ~20 steps
         sleep(STEP * 20).await;
         assert!(!handle.is_finished());
+        let asked_at = Instant::now();
         handle.ask_to_stop();
 
-        sleep(Duration::from_secs(1)).await;
-        assert!(handle.is_finished());
-
-        // Expect task counter to be between [5, 25], we cannot be exact on busy systems
+        // Measure the stop latency relative to the request, not the number of steps taken, because
+        // the latter depends on how busy the system is
         if let Some(handle) = handle.stop()
-            && let Some(count) = handle.await.unwrap()
+            && let Some(stopped_at) = handle.await.unwrap()
         {
+            let latency = stopped_at.saturating_duration_since(asked_at);
             assert!(
-                count < 25,
-                "Stoppable task should have count should be less than 25, but it is {count}",
+                latency < STOP_TIMEOUT,
+                "Stoppable task should stop within {STOP_TIMEOUT:?}, but it took {latency:?}",
             );
         }
     }
@@ -149,21 +153,23 @@ mod tests {
             .map(|_| spawn_stoppable(counting_task))
             .collect::<Vec<_>>();
 
-        // Signal tasks to stop after ~20 steps
         sleep(STEP * 20).await;
+        let asked_at = Instant::now();
         for handle in &handles {
             assert!(!handle.is_finished());
             handle.ask_to_stop();
         }
 
-        // Expect task counters to be between [5, 30], we cannot be exact on busy systems
+        // Measure the stop latency relative to the request, not the number of steps taken, because
+        // the latter depends on how busy the system is
         for handle in handles {
             if let Some(handle) = handle.stop()
-                && let Some(count) = handle.await.unwrap()
+                && let Some(stopped_at) = handle.await.unwrap()
             {
+                let latency = stopped_at.saturating_duration_since(asked_at);
                 assert!(
-                    count < 30, // 10 extra steps to stop all tasks
-                    "Stoppable task should have count should be less than 30, but it is {count}",
+                    latency < STOP_TIMEOUT,
+                    "Stoppable task should stop within {STOP_TIMEOUT:?}, but it took {latency:?}",
                 );
             }
         }
