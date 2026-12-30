@@ -145,7 +145,6 @@ async fn test_wal_less_snapshot_clocks_not_ahead_of_data() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

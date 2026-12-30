@@ -79,7 +79,6 @@ async fn snapshot_preparation_releases_shard_holder(
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

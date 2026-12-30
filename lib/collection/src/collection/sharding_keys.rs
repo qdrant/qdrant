@@ -108,7 +108,7 @@ impl Collection {
             .filter(|peer_id| *peer_id != self.this_peer_id)
             .collect();
 
-        let effective_optimizers_config = self.effective_optimizers_config().await?;
+        let effective_optimizers_config = self.effective_optimizers_config().await;
 
         ShardReplicaSet::build(
             shard_id,

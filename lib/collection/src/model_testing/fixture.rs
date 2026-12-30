@@ -251,7 +251,6 @@ pub(super) async fn fixture(
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -388,7 +387,6 @@ pub(super) async fn reopen_collection(collection_dir: &Path, snapshots_dir: &Pat
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
 }

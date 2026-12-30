@@ -89,7 +89,6 @@ async fn test_continuous_snapshot() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

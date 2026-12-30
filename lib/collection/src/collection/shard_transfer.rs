@@ -44,7 +44,7 @@ impl Collection {
             return Ok(());
         }
 
-        let effective_optimizers_config = self.effective_optimizers_config().await?;
+        let effective_optimizers_config = self.effective_optimizers_config().await;
         let shard = LocalShard::build(
             shard_id,
             self.name().to_string(),
@@ -102,7 +102,7 @@ impl Collection {
     async fn is_prevent_unoptimized(&self) -> bool {
         self.effective_optimizers_config()
             .await
-            .map(|config| config.prevent_unoptimized.unwrap_or(false))
+            .prevent_unoptimized
             .unwrap_or(false)
     }
 
@@ -237,7 +237,7 @@ impl Collection {
             //
             // This should disable queries to receiver replica even if it was active before.
             if !to_is_local && is_receiver {
-                let effective_optimizers_config = self.effective_optimizers_config().await?;
+                let effective_optimizers_config = self.effective_optimizers_config().await;
 
                 let shard = LocalShard::build(
                     to_shard_id,
@@ -960,7 +960,6 @@ mod stop_shard_transfer_tests {
             None,
             None,
             Default::default(),
-            None,
         )
         .await
         .unwrap();

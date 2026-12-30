@@ -74,7 +74,6 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -179,7 +178,6 @@ async fn test_create_snapshot_triggers_optimizers_after_unproxying() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -253,7 +251,6 @@ async fn test_snapshot_triggers_optimizers_through_replaced_sender() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

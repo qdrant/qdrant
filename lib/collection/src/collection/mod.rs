@@ -49,7 +49,6 @@ use crate::common::collection_size_stats::{
 use crate::common::is_ready::IsReady;
 use crate::config::{CollectionConfigInternal, ShardingMethod};
 use crate::operations::OperationWithClockTag;
-use crate::operations::config_diff::{DiffConfig, OptimizersConfigDiff};
 use crate::operations::shard_selector_internal::ShardSelectorInternal;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult, NodeType, OptimizersStatus};
@@ -79,7 +78,6 @@ pub struct Collection {
     pub(crate) collection_config: Arc<RwLock<CollectionConfigInternal>>,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
-    optimizers_overwrite: Option<OptimizersConfigDiff>,
     this_peer_id: PeerId,
     path: PathBuf,
     snapshots_path: PathBuf,
@@ -131,7 +129,6 @@ impl Collection {
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
-        optimizers_overwrite: Option<OptimizersConfigDiff>,
     ) -> CollectionResult<Self> {
         let start_time = std::time::Instant::now();
 
@@ -145,11 +142,8 @@ impl Collection {
         for (shard_id, mut peers) in shard_distribution.shards {
             let is_local = peers.remove(&this_peer_id);
 
-            let mut effective_optimizers_config = collection_config.optimizer_config.clone();
-            if let Some(optimizers_overwrite) = optimizers_overwrite.clone() {
-                effective_optimizers_config =
-                    effective_optimizers_config.update(&optimizers_overwrite);
-            }
+            let effective_optimizers_config = shared_storage_config
+                .effective_optimizers_config(&collection_config.optimizer_config);
 
             let shard_key = shard_key_mapping
                 .as_ref()
@@ -197,7 +191,6 @@ impl Collection {
             id: name.clone(),
             shards_holder: shared_shard_holder,
             collection_config: shared_collection_config,
-            optimizers_overwrite,
             payload_index_schema,
             shared_storage_config,
             this_peer_id,
@@ -234,7 +227,6 @@ impl Collection {
         search_runtime: Option<AdaptiveSearchHandle>,
         update_runtime: Option<Handle>,
         optimizer_resource_budget: ResourceBudget,
-        optimizers_overwrite: Option<OptimizersConfigDiff>,
     ) -> Self {
         let start_time = std::time::Instant::now();
         let stored_version = CollectionVersion::load_universal(&MmapFs, path)
@@ -273,11 +265,8 @@ impl Collection {
         let mut shard_holder =
             ShardHolder::new(path, sharding_method).expect("Can not create shard holder");
 
-        let mut effective_optimizers_config = collection_config.optimizer_config.clone();
-
-        if let Some(optimizers_overwrite) = optimizers_overwrite.clone() {
-            effective_optimizers_config = effective_optimizers_config.update(&optimizers_overwrite);
-        }
+        let effective_optimizers_config =
+            shared_storage_config.effective_optimizers_config(&collection_config.optimizer_config);
 
         let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
 
@@ -318,7 +307,6 @@ impl Collection {
             id: collection_id.clone(),
             shards_holder: shared_shard_holder,
             collection_config: shared_collection_config,
-            optimizers_overwrite,
             payload_index_schema,
             shared_storage_config,
             this_peer_id,
@@ -1146,14 +1134,11 @@ impl Collection {
         })
     }
 
-    pub async fn effective_optimizers_config(&self) -> CollectionResult<OptimizersConfig> {
+    pub async fn effective_optimizers_config(&self) -> OptimizersConfig {
         let config = self.collection_config.read().await;
 
-        if let Some(optimizers_overwrite) = self.optimizers_overwrite.clone() {
-            Ok(config.optimizer_config.update(&optimizers_overwrite))
-        } else {
-            Ok(config.optimizer_config.clone())
-        }
+        self.shared_storage_config
+            .effective_optimizers_config(&config.optimizer_config)
     }
 
     pub fn request_shard_transfer(&self, shard_transfer: ShardTransfer) {
@@ -1311,7 +1296,6 @@ common::impl_send_sync_checked!(Collection {
     collection_config,
     shared_storage_config,
     payload_index_schema,
-    optimizers_overwrite,
     this_peer_id,
     path,
     snapshots_path,

@@ -225,6 +225,7 @@ impl StorageConfig {
             self.performance.load_concurrency.clone(),
             common::defaults::search_thread_count(self.performance.max_search_threads),
             self.performance.temp_segment_absorb_max_points,
+            self.optimizers_overwrite.clone(),
         )
     }
 }
