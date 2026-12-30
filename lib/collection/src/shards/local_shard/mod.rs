@@ -161,10 +161,6 @@ pub struct LocalShard {
     /// Persist the applied op_num sequence number
     applied_seq_handler: Arc<AppliedSeqHandler>,
 
-    /// Effective optimizer config, with any node-local `optimizers_overwrite` applied.
-    /// Used everywhere the override must win over the persisted collection config.
-    effective_optimizers_config: OptimizersConfig,
-
     /// Generation history of this shard, see [`ShardGenerations`].
     ///
     /// Fixed for the lifetime of this `LocalShard`. A new list is written to disk before a shard
@@ -298,7 +294,7 @@ impl LocalShard {
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         wal: SerdeWal<OperationWithClockTag>,
         optimizers: Arc<Vec<Arc<Optimizer>>>,
-        effective_optimizers_config: OptimizersConfig,
+        effective_optimizers_config: &OptimizersConfig,
         optimizer_resource_budget: ResourceBudget,
         shard_path: &Path,
         clocks: LocalShardClocks,
@@ -385,7 +381,6 @@ impl LocalShard {
             is_gracefully_stopped: false,
             update_operation_lock: scroll_read_lock,
             applied_seq_handler,
-            effective_optimizers_config,
             generations,
         }
     }
@@ -616,7 +611,7 @@ impl LocalShard {
             payload_index_schema,
             wal,
             optimizers,
-            effective_optimizers_config,
+            &effective_optimizers_config,
             optimizer_resource_budget,
             shard_path,
             clocks,
@@ -628,7 +623,9 @@ impl LocalShard {
 
         // Apply outstanding operations from WAL
         let started = Instant::now();
-        local_shard.load_from_wal(collection_id).await?;
+        local_shard
+            .load_from_wal(collection_id, &effective_optimizers_config)
+            .await?;
         log_load_timing(shard_path, "wal_replay", started);
 
         log_load_timing(shard_path, "total", total_started);
@@ -796,7 +793,7 @@ impl LocalShard {
             payload_index_schema,
             wal,
             optimizers,
-            effective_optimizers_config,
+            &effective_optimizers_config,
             optimizer_resource_budget,
             shard_path,
             LocalShardClocks::default(),
@@ -826,7 +823,11 @@ impl LocalShard {
     }
 
     /// Loads latest collection operations from WAL
-    pub async fn load_from_wal(&self, collection_id: CollectionId) -> CollectionResult<()> {
+    async fn load_from_wal(
+        &self,
+        collection_id: CollectionId,
+        effective_optimizers_config: &OptimizersConfig,
+    ) -> CollectionResult<()> {
         let mut newest_clocks = self.wal.newest_clocks.lock().await;
         let wal = self.wal.wal.lock().await;
 
@@ -849,8 +850,7 @@ impl LocalShard {
         // reappear one by one as the worker catches up. Replaying the whole WAL synchronously here
         // (the pre-`applied_seq` behavior) keeps the shard unavailable until every acknowledged
         // operation is applied, which is what every read path assumes.
-        let prevent_unoptimized = self
-            .effective_optimizers_config
+        let prevent_unoptimized = effective_optimizers_config
             .prevent_unoptimized
             .unwrap_or_default();
         let op_num_upper_bound = if prevent_unoptimized {
@@ -1234,10 +1234,13 @@ impl LocalShard {
     }
 
     pub async fn local_update_queue_info(&self) -> ShardUpdateQueueInfo {
-        let prevent_unoptimized = self
-            .effective_optimizers_config
-            .prevent_unoptimized
-            .unwrap_or(false);
+        let prevent_unoptimized = {
+            let config = self.collection_config.read().await;
+            self.shared_storage_config
+                .effective_optimizers_config(&config.optimizer_config)
+                .prevent_unoptimized
+                .unwrap_or(false)
+        };
 
         let deferred_point_count = if prevent_unoptimized {
             let deferred_point_count = self
@@ -1862,6 +1865,5 @@ common::impl_send_sync_checked!(LocalShard {
     is_gracefully_stopped,
     update_operation_lock,
     applied_seq_handler,
-    effective_optimizers_config,
     generations,
 });

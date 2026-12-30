@@ -130,6 +130,9 @@ impl SharedStorageConfig {
 
     /// Optimizer config to use on this node: `optimizer_config` of a collection,
     /// with `optimizers_overwrite` applied on top.
+    ///
+    /// The collection config can change at any time.
+    /// Don't store the result, call this again when the config is needed.
     pub fn effective_optimizers_config(
         &self,
         optimizer_config: &OptimizersConfig,
