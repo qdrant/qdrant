@@ -722,7 +722,7 @@ impl LocalShard {
             .params
             .to_base_vector_data(config.quantization_config.as_ref());
         let sparse_vector_params = config.params.to_sparse_vector_data();
-        let segment_number = config.optimizer_config.get_number_segments();
+        let segment_number = effective_optimizers_config.get_number_segments();
         let deferred_internal_id = config.params.get_deferred_point_id(
             &config.hnsw_config,
             effective_optimizers_config.get_deferred_points_threshold_bytes(),

@@ -202,6 +202,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn optimizers_overwrite_sets_segment_number_of_new_shard() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+        let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+        let payload_index_schema =
+            Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+        let mut config = create_collection_config();
+        config.optimizer_config.default_segment_number = 1;
+
+        let optimizers_overwrite: OptimizersConfigDiff =
+            serde_json::from_str(r#"{"default_segment_number": 3}"#).unwrap();
+        let shared_storage_config = SharedStorageConfig {
+            optimizers_overwrite: Some(optimizers_overwrite),
+            ..SharedStorageConfig::default()
+        };
+
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            collection_dir.path(),
+            Arc::new(RwLock::new(config)),
+            Arc::new(shared_storage_config),
+            payload_index_schema,
+            Handle::current(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(shard.segments.read().len(), 3);
+
+        shard.stop_gracefully().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn optimizer_config_update_clears_optimizer_errors() {
         let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
         let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
