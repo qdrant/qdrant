@@ -13,7 +13,7 @@ use common::budget::ResourceBudget;
 use common::save_on_disk::SaveOnDisk;
 use common::types::DeferredBehavior;
 use segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorStructInternal};
+use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, VectorInternal, VectorStructInternal};
 use segment::pending_changes::PersistedProxyChanges;
 use segment::types::{Distance, WithPayload, WithVector};
 use sparse::common::sparse_vector::SparseVector;
@@ -32,7 +32,10 @@ use crate::operations::types::{
 };
 use crate::operations::vector_ops::{PointVectorsPersisted, UpdateVectorsOp, VectorOperations};
 use crate::operations::vector_params_builder::VectorParamsBuilder;
-use crate::operations::{CollectionUpdateOperations, CreateVectorName, VectorNameOperations};
+use crate::operations::{
+    ClockTag, CollectionUpdateOperations, CreateVectorName, DeleteVectorName,
+    OperationWithClockTag, VectorNameOperations,
+};
 use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::local_shard::LocalShard;
 use crate::shards::shard_trait::{ShardOperation, WaitUntil};
@@ -41,6 +44,23 @@ const DENSE_NAME: &str = "a";
 const SPARSE_NAME: &str = "s";
 const UNKNOWN_NAME: &str = "b";
 const DIM: usize = 2;
+
+fn named_dense_config(names: &[&str]) -> CollectionConfigInternal {
+    let mut config = named_dense_sparse_config();
+    config.params.vectors = VectorsConfig::Multi(
+        names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    VectorParamsBuilder::new(DIM as u64, Distance::Dot).build(),
+                )
+            })
+            .collect(),
+    );
+    config.params.sparse_vectors = None;
+    config
+}
 
 fn named_dense_sparse_config() -> CollectionConfigInternal {
     CollectionConfigInternal {
@@ -469,6 +489,167 @@ async fn update_vectors_default_name_is_accepted() {
         .measured(ctx)
         .await
         .expect("UpdateVectors for the default vector name should succeed");
+
+    shard.stop_gracefully().await;
+}
+
+/// Receiver-side replica of a queue-proxy WAL transfer.
+///
+/// Sequence on the sender: `CreateVectorName(b)` → `UpdateVectors(p1, {a, b})` →
+/// `DeleteVectorName(b)`. The sender applied the mixed update while `b` still
+/// existed. During WAL-delta recovery the receiver already has the later
+/// `DeleteVectorName` from consensus (`force` shard apply + current collection
+/// config without `b`). The queue proxy then forwards the historical
+/// `UpdateVectors` with `clock_tag.force = true`.
+///
+/// The pre-WAL name check reads that current config, returns `VectorNameNotExists`
+/// (`BadInput`), and `transfer_batch` / `skip_if_rejected` drop the operation.
+/// The receiver never updates vector `a`, while the sender did.
+#[tokio::test(flavor = "multi_thread")]
+async fn transferred_update_vectors_after_deleted_name_still_updates_surviving_vector() {
+    let _scope = ambient::async_test_guard();
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let collection_dir = Builder::new()
+        .prefix("uv_transfer_deleted_name")
+        .tempdir()
+        .unwrap();
+    let config = named_dense_config(&[DENSE_NAME, UNKNOWN_NAME]);
+    let config_lock = Arc::new(RwLock::new(config.clone()));
+    let collection_name = "test".to_string();
+    let update_runtime = Handle::current();
+    let search_runtime = AdaptiveSearchHandle::current_for_tests();
+
+    let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+    let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+    let payload_index_schema =
+        Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+    let shard = LocalShard::build(
+        0,
+        collection_name,
+        collection_dir.path(),
+        config_lock.clone(),
+        Arc::new(Default::default()),
+        payload_index_schema,
+        update_runtime,
+        search_runtime.clone(),
+        ResourceBudget::default(),
+        config.optimizer_config.clone(),
+    )
+    .await
+    .unwrap();
+
+    let ctx = AmbientContext::new();
+    let point_id = 1u64;
+
+    shard
+        .update(
+            CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+                PointInsertOperationsInternal::from(vec![PointStructPersisted {
+                    id: point_id.into(),
+                    vector: VectorStructPersisted::Named(HashMap::from([
+                        (
+                            DENSE_NAME.to_string(),
+                            VectorPersisted::Dense(vec![1.0, 0.0]),
+                        ),
+                        (
+                            UNKNOWN_NAME.to_string(),
+                            VectorPersisted::Dense(vec![0.0, 1.0]),
+                        ),
+                    ])),
+                    payload: None,
+                }]),
+            ))
+            .into(),
+            WaitUntil::Visible,
+            None,
+        )
+        .measured(AmbientContext::clone(&ctx))
+        .await
+        .expect("initial upsert should succeed");
+
+    // Consensus applies DeleteVectorName on the recovering replica before the
+    // WAL delta is forwarded: config and segments no longer contain `b`.
+    {
+        let mut config = config_lock.write().await;
+        match &mut config.params.vectors {
+            VectorsConfig::Multi(vectors) => {
+                vectors.remove(UNKNOWN_NAME);
+            }
+            VectorsConfig::Single(_) => panic!("test collection uses named vectors"),
+        }
+    }
+    shard
+        .update(
+            CollectionUpdateOperations::VectorNameOperation(
+                VectorNameOperations::DeleteVectorName(DeleteVectorName {
+                    vector_name: UNKNOWN_NAME.to_string(),
+                }),
+            )
+            .into(),
+            WaitUntil::Visible,
+            None,
+        )
+        .measured(AmbientContext::clone(&ctx))
+        .await
+        .expect("deleting vector b should succeed");
+
+    // Historical mixed update as the queue proxy forwards it (`force = true`).
+    let transferred = OperationWithClockTag::new(
+        update_vectors_op(
+            point_id,
+            HashMap::from([
+                (
+                    DENSE_NAME.to_string(),
+                    VectorPersisted::Dense(vec![0.0, 1.0]),
+                ),
+                (
+                    UNKNOWN_NAME.to_string(),
+                    VectorPersisted::Dense(vec![1.0, 0.0]),
+                ),
+            ]),
+        ),
+        Some(ClockTag::new(1, 0, 1).force(true)),
+    );
+
+    shard
+        .update(transferred, WaitUntil::Visible, None)
+        .measured(AmbientContext::clone(&ctx))
+        .await
+        .expect(
+            "transferred UpdateVectors must still apply to surviving vector a after b was deleted",
+        );
+
+    let live_vectors = retrieve_named_vectors(&shard, &search_runtime, point_id).await;
+    assert_eq!(
+        live_vectors.get(DENSE_NAME),
+        Some(&VectorInternal::Dense(vec![0.0, 1.0])),
+        "receiver must apply the historical update to vector a: {live_vectors:?}",
+    );
+    assert!(
+        !live_vectors.contains_key(UNKNOWN_NAME),
+        "deleted vector b must stay absent: {live_vectors:?}",
+    );
+
+    // Client requests (force = false) must still be rejected before the WAL write.
+    let err = shard
+        .update(
+            update_vectors_op(
+                point_id,
+                HashMap::from([(
+                    UNKNOWN_NAME.to_string(),
+                    VectorPersisted::Dense(vec![-1.0, 3.0]),
+                )]),
+            )
+            .into(),
+            WaitUntil::Visible,
+            None,
+        )
+        .measured(ctx)
+        .await
+        .expect_err("client UpdateVectors for a deleted name must still fail");
+    assert_unknown_vector_error(err, UNKNOWN_NAME);
 
     shard.stop_gracefully().await;
 }

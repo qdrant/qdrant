@@ -64,13 +64,19 @@ impl LocalShard {
     /// read guards on the replica set.
     pub async fn submit_update(
         &self,
-        operation: OperationWithClockTag,
+        mut operation: OperationWithClockTag,
         wait: WaitUntil,
     ) -> CollectionResult<SubmitOutcome> {
         // Reject unknown vector names before the WAL write. Apply-time rejection
         // still returns an error to a waiting client, but the record would remain
         // in the WAL and succeed on replay once that name is created (#12268).
-        self.check_update_vector_names(&operation.operation).await?;
+        //
+        // Queue-proxy transfer replays historical WAL records with `clock_tag.force`.
+        // Those records were valid when the sender wrote them; the receiver's current
+        // config may already reflect a later `DeleteVectorName`. Rejecting them drops
+        // the whole operation (including surviving vector names) and the replica
+        // diverges. Strip names that no longer exist, matching local WAL replay.
+        self.prepare_update_vector_names(&mut operation).await?;
 
         // Filter/condition-resolving operations must never reach the WAL as-is:
         // resolve them to concrete point ids first (issue #9575). Every replica
@@ -85,6 +91,28 @@ impl LocalShard {
         let _update_lock = self.update_lock.read().await;
 
         self.append_and_dispatch(operation, wait).await
+    }
+
+    /// Client `UpdateVectors` must name vectors that exist in the current schema.
+    /// Transfer-replayed records (`clock_tag.force`) instead drop names that were
+    /// deleted after the sender applied the operation.
+    async fn prepare_update_vector_names(
+        &self,
+        operation: &mut OperationWithClockTag,
+    ) -> CollectionResult<()> {
+        let CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(_)) =
+            &operation.operation
+        else {
+            return Ok(());
+        };
+
+        if operation.clock_tag.as_ref().is_some_and(|tag| tag.force) {
+            let valid_vector_names = self.collection_config.read().await.params.vector_names();
+            operation.operation.retain_vector_names(&valid_vector_names);
+            return Ok(());
+        }
+
+        self.check_update_vector_names(&operation.operation).await
     }
 
     /// Ensure every vector name referenced by an `UpdateVectors` operation exists
