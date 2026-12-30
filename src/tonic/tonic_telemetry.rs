@@ -57,6 +57,13 @@ where
             rpc.system = "grpc",
             rpc.method = %method_name,
             rpc.grpc.status_code = tracing::field::Empty,
+            qdrant.hw.cpu = tracing::field::Empty,
+            qdrant.hw.payload_io_read = tracing::field::Empty,
+            qdrant.hw.payload_index_io_read = tracing::field::Empty,
+            qdrant.hw.vector_io_read = tracing::field::Empty,
+            qdrant.hw.remote_io_cached_read = tracing::field::Empty,
+            qdrant.hw.remote_io_non_cached_read = tracing::field::Empty,
+            qdrant.hw.remote_io_rounds = tracing::field::Empty,
         );
         // `set_parent` fails when the span is disabled, when no OpenTelemetry layer is
         // installed, or when the span already started. None of those can be fixed here.

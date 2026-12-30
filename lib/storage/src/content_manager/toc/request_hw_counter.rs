@@ -34,7 +34,20 @@ impl RequestHwCounter {
         AmbientContext::clone(&self.counter)
     }
 
+    /// Puts the hardware counters on the current span, whether or not they are reported to the
+    /// API. The span field names are declared in `src/actix/actix_telemetry.rs` and
+    /// `src/tonic/tonic_telemetry.rs`.
+    #[cfg(feature = "tracing")]
+    fn record_on_current_span(&self) {
+        let span = tracing::Span::current();
+        for (field, value) in hw_span_fields(&self.counter.hw_data()) {
+            span.record(field, value);
+        }
+    }
+
     pub fn to_rest_api(self) -> Option<api::rest::models::HardwareUsage> {
+        #[cfg(feature = "tracing")]
+        self.record_on_current_span();
         if self.report_to_api {
             let data = self.counter.hw_data();
             let m = |metric: HwMetric| Some(data[metric]);
@@ -57,7 +70,75 @@ impl RequestHwCounter {
     }
 
     pub fn to_grpc_api(self) -> Option<api::grpc::qdrant::HardwareUsage> {
+        #[cfg(feature = "tracing")]
+        self.record_on_current_span();
         self.report_to_api
             .then(|| api::grpc::qdrant::HardwareUsage::from(self.counter.hw_data()))
+    }
+}
+
+/// The hardware counters of a request as `(span field, value)` pairs. The names must match the
+/// `qdrant.hw.*` fields declared on the request spans.
+#[cfg(feature = "tracing")]
+fn hw_span_fields(hw: &common::ambient::hw::HardwareData) -> [(&'static str, i64); 7] {
+    use common::ambient::hw::HwMetric;
+    [
+        ("qdrant.hw.cpu", hw[HwMetric::Cpu] as i64),
+        (
+            "qdrant.hw.payload_io_read",
+            hw[HwMetric::PayloadIoRead] as i64,
+        ),
+        (
+            "qdrant.hw.payload_index_io_read",
+            hw[HwMetric::PayloadIndexIoRead] as i64,
+        ),
+        (
+            "qdrant.hw.vector_io_read",
+            hw[HwMetric::VectorIoRead] as i64,
+        ),
+        (
+            "qdrant.hw.remote_io_cached_read",
+            hw[HwMetric::RemoteIoCachedRead] as i64,
+        ),
+        (
+            "qdrant.hw.remote_io_non_cached_read",
+            hw[HwMetric::RemoteIoNonCachedRead] as i64,
+        ),
+        (
+            "qdrant.hw.remote_io_rounds",
+            hw[HwMetric::RemoteIoRounds] as i64,
+        ),
+    ]
+}
+
+#[cfg(all(test, feature = "tracing"))]
+mod tests {
+    use common::ambient::hw::HardwareData;
+
+    use super::*;
+
+    #[test]
+    fn span_fields_carry_each_counter_under_its_name() {
+        let mut hw = HardwareData::default();
+        hw[HwMetric::Cpu] = 1;
+        hw[HwMetric::PayloadIoRead] = 2;
+        hw[HwMetric::PayloadIndexIoRead] = 3;
+        hw[HwMetric::VectorIoRead] = 4;
+        hw[HwMetric::RemoteIoCachedRead] = 5;
+        hw[HwMetric::RemoteIoNonCachedRead] = 6;
+        hw[HwMetric::RemoteIoRounds] = 7;
+
+        assert_eq!(
+            hw_span_fields(&hw),
+            [
+                ("qdrant.hw.cpu", 1),
+                ("qdrant.hw.payload_io_read", 2),
+                ("qdrant.hw.payload_index_io_read", 3),
+                ("qdrant.hw.vector_io_read", 4),
+                ("qdrant.hw.remote_io_cached_read", 5),
+                ("qdrant.hw.remote_io_non_cached_read", 6),
+                ("qdrant.hw.remote_io_rounds", 7),
+            ]
+        );
     }
 }
