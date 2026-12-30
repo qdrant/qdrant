@@ -326,6 +326,31 @@ CLI with `cargo install --locked dial9 --features cli` and run
 S3 key layout and stays empty for a local directory; use the **Raw** tab with an empty prefix, or
 open a segment directly at `viewer.html?trace=trace.0.bin.gz`.
 
+### OpenTelemetry tracing
+
+Build with the `otel` feature, which implies `tracing`:
+
+```bash
+cargo build --features otel
+```
+
+Spans are exported only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The exporter speaks OTLP over
+HTTP/protobuf, so point it at an OTLP HTTP receiver, for example the Datadog Agent or an
+OpenTelemetry Collector, on port 4318:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_SERVICE_NAME=qdrant ./target/debug/qdrant
+```
+
+- `OTEL_SERVICE_NAME` sets the service name. The default is `qdrant`.
+- `QDRANT_OTEL_FILTER` sets the level of exported spans. The default is `info`. Use `debug` to add
+  the per-segment, payload, and HNSW graph spans.
+
+Request spans join the caller's trace through the W3C `traceparent` header. Requests that one node
+sends to a peer carry the same context, so a query fanned out across the cluster shows up as a
+single trace. Request spans also carry the `qdrant.hw.*` counters: CPU, payload and vector I/O, and
+remote I/O.
+
 ### Pyroscope (continuous CPU profiling)
 
 Qdrant has built-in [Pyroscope](https://grafana.com/oss/pyroscope/) integration for continuous CPU profiling. Linux only.
