@@ -54,7 +54,7 @@ paths:
     put:
       tags:
         - Snapshots
-      summary: Recover from a snapshot
+      summary: Recover shard from a snapshot
       description: Recover shard of a local collection data from a snapshot. This will overwrite any data, stored in this shard, for the collection.
       operationId: recover_shard_from_snapshot
       parameters:
@@ -169,7 +169,7 @@ paths:
     get:
       tags:
         - Snapshots
-      summary: Download collection snapshot
+      summary: Download shard snapshot file
       description: Download specified snapshot of a shard from a collection as a file
       operationId: get_shard_snapshot
       parameters:
