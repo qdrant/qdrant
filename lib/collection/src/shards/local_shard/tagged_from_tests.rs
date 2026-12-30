@@ -64,7 +64,6 @@ async fn test_tagged_from_survives_restart() {
         Handle::current(),
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -140,7 +139,6 @@ async fn test_tagged_from_survives_restart() {
         "test".to_string(),
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,

@@ -612,7 +612,6 @@ async fn new_shard_replica_set(collection_dir: &TempDir) -> ShardReplicaSet {
         dummy_abort_shard_transfer(),
         collection_dir.path(),
         shared_config,
-        optimizers_config.clone(),
         Arc::new(SharedStorageConfig::default()),
         payload_index_schema,
         ChannelService::default(),

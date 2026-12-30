@@ -1382,7 +1382,6 @@ mod tests {
             dummy_abort_shard_transfer(),
             collection_dir.path(),
             shared_config,
-            config.optimizer_config.clone(),
             Default::default(),
             payload_index_schema,
             Default::default(),

@@ -93,7 +93,7 @@ mod tests {
         clear_worker_restart_hook, install_worker_restart_hook, update_handler_is_stopped,
     };
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
-    use crate::operations::config_diff::{DiffConfig, OptimizersConfigDiff};
+    use crate::operations::config_diff::OptimizersConfigDiff;
     use crate::operations::shared_storage_config::SharedStorageConfig;
     use crate::shards::local_shard::LocalShard;
     use crate::shards::shard_trait::ShardOperation;
@@ -122,7 +122,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -165,7 +164,6 @@ mod tests {
 
         let optimizers_overwrite: OptimizersConfigDiff =
             serde_json::from_str(r#"{"max_optimization_threads": 1}"#).unwrap();
-        let effective_optimizers_config = config.optimizer_config.update(&optimizers_overwrite);
         let shared_storage_config = SharedStorageConfig {
             optimizers_overwrite: Some(optimizers_overwrite),
             ..SharedStorageConfig::default()
@@ -183,7 +181,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            effective_optimizers_config,
         )
         .await
         .unwrap();
@@ -226,7 +223,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -278,7 +274,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -292,7 +287,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();

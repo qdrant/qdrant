@@ -110,7 +110,6 @@ async fn build_shard() -> (LocalShard, TempDir) {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        optimizer_config,
     )
     .await
     .unwrap();

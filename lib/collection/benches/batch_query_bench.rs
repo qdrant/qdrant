@@ -73,8 +73,6 @@ fn setup() -> (TempDir, LocalShard, Runtime) {
         rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
-    let optimizers_config = collection_config.optimizer_config.clone();
-
     let shared_config = Arc::new(RwLock::new(collection_config));
 
     let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
@@ -93,7 +91,6 @@ fn setup() -> (TempDir, LocalShard, Runtime) {
             handle.clone(),
             AdaptiveSearchHandle::new_fixed(handle.clone()),
             ResourceBudget::default(),
-            optimizers_config,
         ))
         .unwrap();
 

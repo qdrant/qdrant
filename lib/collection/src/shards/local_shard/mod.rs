@@ -402,7 +402,6 @@ impl LocalShard {
         collection_id: CollectionId,
         shard_path: &Path,
         collection_config: Arc<TokioRwLock<CollectionConfigInternal>>,
-        effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         rebuild_payload_index: bool,
@@ -414,6 +413,8 @@ impl LocalShard {
         let total_started = Instant::now();
 
         let collection_config_read = collection_config.read().await;
+        let effective_optimizers_config = shared_storage_config
+            .effective_optimizers_config(&collection_config_read.optimizer_config);
 
         let wal_path = Self::wal_path(shard_path);
         let segments_path = Self::segments_path(shard_path);
@@ -663,7 +664,6 @@ impl LocalShard {
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
-        effective_optimizers_config: OptimizersConfig,
     ) -> CollectionResult<LocalShard> {
         // initialize local shard config file
         let local_shard_config = ShardConfig::new_replica_set();
@@ -677,7 +677,6 @@ impl LocalShard {
             update_runtime,
             search_runtime,
             optimizer_resource_budget,
-            effective_optimizers_config,
         )
         .await?;
         local_shard_config.save(shard_path)?;
@@ -696,9 +695,10 @@ impl LocalShard {
         update_runtime: Handle,
         search_runtime: AdaptiveSearchHandle,
         optimizer_resource_budget: ResourceBudget,
-        effective_optimizers_config: OptimizersConfig,
     ) -> CollectionResult<LocalShard> {
         let config = collection_config.read().await;
+        let effective_optimizers_config =
+            shared_storage_config.effective_optimizers_config(&config.optimizer_config);
 
         let wal_path = Self::wal_path(shard_path);
 

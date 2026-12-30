@@ -292,7 +292,6 @@ async fn test_wal_snapshot_pin_keeps_changes_made_during_copy_replayable() {
         Handle::current(),
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -392,7 +391,6 @@ async fn test_wal_ack_pin_at_zero_does_not_suppress_clock_persistence() {
         Handle::current(),
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -517,7 +515,6 @@ async fn test_flush_pass_respects_wal_ack_pin_taken_while_it_runs() {
         Handle::current(),
         AdaptiveSearchHandle::current_for_tests(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();

@@ -142,9 +142,6 @@ impl Collection {
         for (shard_id, mut peers) in shard_distribution.shards {
             let is_local = peers.remove(&this_peer_id);
 
-            let effective_optimizers_config = shared_storage_config
-                .effective_optimizers_config(&collection_config.optimizer_config);
-
             let shard_key = shard_key_mapping
                 .as_ref()
                 .and_then(|mapping| mapping.shard_key(shard_id));
@@ -159,7 +156,6 @@ impl Collection {
                 abort_shard_transfer.clone(),
                 path,
                 shared_collection_config.clone(),
-                effective_optimizers_config,
                 shared_storage_config.clone(),
                 payload_index_schema.clone(),
                 channel_service.clone(),
@@ -265,9 +261,6 @@ impl Collection {
         let mut shard_holder =
             ShardHolder::new(path, sharding_method).expect("Can not create shard holder");
 
-        let effective_optimizers_config =
-            shared_storage_config.effective_optimizers_config(&collection_config.optimizer_config);
-
         let shared_collection_config = Arc::new(RwLock::new(collection_config.clone()));
 
         let payload_index_schema = Arc::new(
@@ -280,7 +273,6 @@ impl Collection {
                 path,
                 &collection_id,
                 shared_collection_config.clone(),
-                effective_optimizers_config,
                 shared_storage_config.clone(),
                 payload_index_schema.clone(),
                 channel_service.clone(),

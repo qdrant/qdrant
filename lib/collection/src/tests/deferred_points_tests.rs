@@ -66,7 +66,6 @@ async fn build_shard(
         update_runtime.clone(),
         current_runtime,
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap()
