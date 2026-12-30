@@ -107,6 +107,18 @@ impl<S: UniversalRead> QuantizedStorage<S> {
             return Ok(());
         }
 
+        // Ask for the pages of the whole batch before reading it vector by
+        // vector, so a cold batch overlaps its IO instead of faulting one
+        // page at a time. The file skips the hint when it is resident or
+        // this thread hasn't faulted lately.
+        if keys.len() > 1 {
+            let size = self.quantized_vector_size.get() as u64;
+            self.storage.will_need(keys.iter().map(|&key| {
+                let start = size * u64::from(key);
+                start..start + size
+            }));
+        }
+
         let mut vectors_buffer = [const { MaybeUninit::uninit() }; VECTOR_READ_BATCH_SIZE];
         let (near, far) = prefetch_windows(self.quantized_vector_size.get());
 
@@ -362,6 +374,19 @@ impl<S: UniversalRead> quantization::EncodedStorage for QuantizedStorage<S> {
                     UioResult::Ok(())
                 })
                 .map_err(std::io::Error::other);
+        }
+
+        // Request every run up front, so the runs' IO overlaps; within a run
+        // the sequential mapping reads ahead on its own.
+        let mut runs = consecutive_runs(offsets).peekable();
+        if let Some(first) = runs.next()
+            && runs.peek().is_some()
+        {
+            self.storage.will_need(
+                std::iter::once(first)
+                    .chain(runs)
+                    .map(|run| range(&run).into_byte_range::<u8>()),
+            );
         }
 
         // Mmap serves a run from either of two mappings; the sequential one

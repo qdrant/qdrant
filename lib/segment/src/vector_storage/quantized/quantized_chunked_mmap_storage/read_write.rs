@@ -129,15 +129,10 @@ impl<S: UniversalWrite + Send + 'static> quantization::EncodedStorage
         offsets: &[PointOffsetType],
         mut callback: impl FnMut(usize, Cow<'_, [u8]>),
     ) -> std::io::Result<()> {
-        let offsets = offsets
-            .iter()
-            .enumerate()
-            .map(|(index, &offset)| (index, offset, 1));
-
+        // Hints the batch's pages first on mmap, pipelines it on io_uring
         self.data
-            .for_each_vector::<Random, _>(offsets, |index, vector| {
-                callback(index, vector);
-                Ok(())
+            .for_each_in_batch(offsets, |index, vector| {
+                callback(index, Cow::Borrowed(vector));
             })
             .map_err(std::io::Error::other)
     }
