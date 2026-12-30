@@ -61,6 +61,10 @@ client = QdrantClient(url="http://localhost:6333")
 
 Before deploying Qdrant to production, be sure to read our [installation](https://qdrant.tech/documentation/installation/) and [security](https://qdrant.tech/documentation/security/) guides.
 
+To deploy Qdrant on your own server with [Appdonia](https://appdonia.com):
+
+[![Deploy on Appdonia](https://appdonia.com/images/badges/deploy-on-appdonia.svg)](https://appdonia.com/self-host/qdrant)
+
 ### Clients
 
 Qdrant offers the following client libraries to help you integrate it into your application stack:
