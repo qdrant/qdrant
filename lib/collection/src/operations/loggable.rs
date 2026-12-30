@@ -44,6 +44,7 @@ fn truncate_long_arrays(value: &mut Value) {
                 let omitted = items.len() - MAX_LOGGED_ARRAY_LEN;
                 items.truncate(MAX_LOGGED_ARRAY_LEN);
                 items.push(omission_marker(omitted));
+                items.shrink_to_fit();
             }
             for item in items.iter_mut() {
                 truncate_long_arrays(item);
@@ -215,6 +216,33 @@ mod tests {
         let nested = value["nested"]["long"][0].as_array().unwrap();
         assert_eq!(nested.len(), MAX_LOGGED_ARRAY_LEN + 1);
         assert_eq!(nested[MAX_LOGGED_ARRAY_LEN], json!("... (1 more items)"));
+    }
+
+    #[test]
+    fn test_delete_points_log_value_releases_truncated_capacity() {
+        // A large delete by ids: the log entry is retained, so the array must not
+        // keep the capacity of all the original ids after it has been truncated.
+        let ids_count = 100_000;
+        let ids = (0..ids_count as u64)
+            .map(segment::types::PointIdType::from)
+            .collect();
+        let operation = CollectionUpdateOperations::PointOperation(
+            shard::operations::point_ops::PointOperations::DeletePoints { ids },
+        );
+
+        let value = operation.to_log_value();
+
+        let ids = value["delete_points"]["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), MAX_LOGGED_ARRAY_LEN + 1);
+        assert_eq!(
+            ids[MAX_LOGGED_ARRAY_LEN],
+            json!(format!("... ({} more items)", ids_count - MAX_LOGGED_ARRAY_LEN)),
+        );
+        assert!(
+            ids.capacity() < 2 * (MAX_LOGGED_ARRAY_LEN + 1),
+            "truncated array still holds capacity for {} items",
+            ids.capacity(),
+        );
     }
 
     #[test]
