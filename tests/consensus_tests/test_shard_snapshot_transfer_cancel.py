@@ -172,8 +172,8 @@ def test_shard_snapshot_transfer_cancel_during_updates(tmp_path: pathlib.Path):
         peer_api_uris=peer_api_uris
     )
 
-    # Insert some initial number of points
-    upsert_random_points(peer_api_uris[0], 10000)
+    # Batch the insert to avoid flaky healthcheck timeouts under CI load (#9261).
+    upsert_random_points(peer_api_uris[0], 10000, batch_size=1000)
 
     from_peer_id, to_peer_id, shard_id = get_transfer_peers(peer_api_uris)
 
