@@ -64,7 +64,72 @@ pub fn double_sort<T: Ord + Copy, V: Copy>(indices: &mut [T], values: &mut [V]) 
     }
 }
 
-pub fn score_vectors<T: Ord + Eq>(
+/// Dot product of two sparse vectors sorted by indices, `None` if they share no index.
+pub fn score_vectors<T: Ord + Copy>(
+    self_indices: &[T],
+    self_values: &[DimWeight],
+    other_indices: &[T],
+    other_values: &[DimWeight],
+) -> Option<ScoreType> {
+    let (shorter, longer) = if self_indices.len() <= other_indices.len() {
+        (self_indices.len(), other_indices.len())
+    } else {
+        (other_indices.len(), self_indices.len())
+    };
+    // On lists of similar length, which side advances next is a coin flip, a badly predicted
+    // branch on every step. A much longer list mostly advances itself, which predicts well.
+    if longer <= shorter.saturating_mul(BRANCHLESS_MERGE_MAX_RATIO) {
+        score_vectors_branchless(self_indices, self_values, other_indices, other_values)
+    } else {
+        score_vectors_branchy(self_indices, self_values, other_indices, other_values)
+    }
+}
+
+/// Above this ratio of lengths, [`score_vectors`] merges with branches.
+const BRANCHLESS_MERGE_MAX_RATIO: usize = 4;
+
+/// Matching value pairs gathered per pass of [`score_vectors_branchless`].
+const MATCH_BUFFER: usize = 64;
+
+/// The merge without data-dependent branches. The matching pairs are gathered first and summed
+/// afterwards in the same order as [`score_vectors_branchy`], so the score is bit-identical, and
+/// the merge does not wait on the latency of the additions.
+fn score_vectors_branchless<T: Ord + Copy>(
+    self_indices: &[T],
+    self_values: &[DimWeight],
+    other_indices: &[T],
+    other_values: &[DimWeight],
+) -> Option<ScoreType> {
+    debug_assert_eq!(self_indices.len(), self_values.len());
+    debug_assert_eq!(other_indices.len(), other_values.len());
+    let (self_len, other_len) = (self_indices.len(), other_indices.len());
+    let mut pairs = [(0.0, 0.0); MATCH_BUFFER];
+    let mut score = 0.0;
+    let mut overlap = false;
+    let mut i = 0;
+    let mut j = 0;
+    loop {
+        let mut matched = 0;
+        while i < self_len && j < other_len && matched < MATCH_BUFFER {
+            let (a, b) = (self_indices[i], other_indices[j]);
+            // Always written, only kept when the indices match.
+            pairs[matched] = (self_values[i], other_values[j]);
+            matched += usize::from(a == b);
+            i += usize::from(a <= b);
+            j += usize::from(b <= a);
+        }
+        overlap |= matched != 0;
+        for &(a, b) in &pairs[..matched] {
+            score += a * b;
+        }
+        if matched < MATCH_BUFFER {
+            break;
+        }
+    }
+    overlap.then_some(score)
+}
+
+fn score_vectors_branchy<T: Ord>(
     self_indices: &[T],
     self_values: &[DimWeight],
     other_indices: &[T],
@@ -494,5 +559,60 @@ mod tests {
                 "top_dims = {top_dims}, input = {original:?}"
             );
         }
+    }
+
+    /// The hybrid merge returns bit-identical scores to the branchy merge, on both sides of the
+    /// length ratio, across the gather buffer boundary, and with no or full overlap.
+    #[test]
+    fn test_score_vectors_matches_branchy() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut random = |len: usize, dim: u32| {
+            let mut indices: Vec<u32> = (0..len).map(|_| rng.random_range(0..dim)).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let values: Vec<f32> = indices
+                .iter()
+                .map(|_| rng.random_range(-10.0..10.0))
+                .collect();
+            (indices, values)
+        };
+        let check = |a: &(Vec<u32>, Vec<f32>), b: &(Vec<u32>, Vec<f32>)| {
+            for (x, y) in [(a, b), (b, a)] {
+                let expected = score_vectors_branchy(&x.0, &x.1, &y.0, &y.1);
+                for actual in [
+                    score_vectors(&x.0, &x.1, &y.0, &y.1),
+                    score_vectors_branchless(&x.0, &x.1, &y.0, &y.1),
+                ] {
+                    assert_eq!(
+                        actual.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "{x:?} {y:?}"
+                    );
+                }
+            }
+        };
+        let empty = (vec![], vec![]);
+        for len_a in [0, 1, 2, 7, 63, 64, 65, 200] {
+            for len_b in [0, 1, 3, 64, 129, 300, 1000] {
+                for dim in [4, 100, 300, 100_000] {
+                    let a = random(len_a, dim);
+                    let b = random(len_b, dim);
+                    check(&a, &b);
+                    check(&a, &a);
+                    check(&a, &empty);
+                }
+            }
+        }
+        // More than one full buffer of matches.
+        let all: Vec<u32> = (0..300).collect();
+        let ones = vec![1.0; 300];
+        assert_eq!(
+            score_vectors_branchless(&all, &ones, &all, &ones),
+            Some(300.0)
+        );
+        // Disjoint, interleaved.
+        let even: Vec<u32> = (0..100).map(|i| i * 2).collect();
+        let odd: Vec<u32> = (0..100).map(|i| i * 2 + 1).collect();
+        assert_eq!(score_vectors(&even, &ones[..100], &odd, &ones[..100]), None);
     }
 }
