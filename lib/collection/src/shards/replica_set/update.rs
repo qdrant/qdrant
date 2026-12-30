@@ -410,36 +410,53 @@ impl ShardReplicaSet {
 
         let update_concurrency = self.shared_storage_config.update_concurrency;
 
-        // An update by filter may be refused by active replicas, see `max_filter_update_points`.
-        // Other replicas don't check the limit, so they must not get the update before an active
-        // replica accepted it. Otherwise a refused update would stay on a replica that is being
-        // recovered, and the transfer doesn't fix points it has already sent.
-        let checks_limit = |peer_id| match self.peer_state(peer_id) {
-            Some(state) => match FilterUpdateLimitCheck::for_replica_state(state) {
-                FilterUpdateLimitCheck::Enforce => true,
-                FilterUpdateLimitCheck::Skip => false,
-            },
-            None => false,
+        // Replicas may refuse an update they would otherwise be able to apply:
+        // - active replicas refuse an update by filter, see `max_filter_update_points`
+        // - any replica refuses an update that consumes resources, if its node is over the quota
+        //
+        // Replicas that are being recovered must not get such an update before a leading replica
+        // accepted it. Otherwise a refused update would stay on them, and the transfer doesn't fix
+        // points it has already sent.
+        let has_filter_limit = FilterUpdateLimit::new(
+            self.collection_config
+                .read()
+                .await
+                .strict_mode_config
+                .as_ref(),
+            &operation.operation,
+        )
+        .is_some();
+        let is_leading = |peer_id| {
+            self.peer_state(peer_id).is_some_and(|state| {
+                if has_filter_limit {
+                    match FilterUpdateLimitCheck::for_replica_state(state) {
+                        FilterUpdateLimitCheck::Enforce => true,
+                        FilterUpdateLimitCheck::Skip => false,
+                    }
+                } else {
+                    // Same states as in `add_locally_disabled`: if one of these replicas accepts
+                    // the update, the ones that refused it can be deactivated
+                    state.is_active() || state.is_resharding()
+                }
+            })
         };
-        let local_checks_limit = local_is_updatable && checks_limit(this_peer_id);
-        let (checking_remotes, other_remotes): (Vec<_>, Vec<_>) = updatable_remote_shards
+        let local_is_leading = is_leading(this_peer_id);
+        let (leading_remotes, other_remotes): (Vec<_>, Vec<_>) = updatable_remote_shards
             .into_iter()
-            .partition(|remote| checks_limit(remote.peer_id));
+            .partition(|remote| is_leading(remote.peer_id));
 
-        let has_checking_replicas = local_checks_limit || !checking_remotes.is_empty();
+        // We have already checked the quota of this node. If the local replica is leading and
+        // within the quota, there is no need to wait for others.
+        let quota_may_refuse = operation.operation.consumes_quota()
+            && !(local_is_updatable && local_is_leading)
+            && shard::quota::global().config().enabled;
+
+        let has_leading_replicas = !leading_remotes.is_empty()
+            || (local_is_leading && (local_is_updatable || local_quota_failure.is_some()));
         let has_other_replicas =
-            (local_is_updatable && !local_checks_limit) || !other_remotes.is_empty();
-        let hold_other_replicas = has_checking_replicas
-            && has_other_replicas
-            && FilterUpdateLimit::new(
-                self.collection_config
-                    .read()
-                    .await
-                    .strict_mode_config
-                    .as_ref(),
-                &operation.operation,
-            )
-            .is_some();
+            !other_remotes.is_empty() || (!local_is_leading && local_is_updatable);
+        let hold_other_replicas =
+            has_leading_replicas && has_other_replicas && (has_filter_limit || quota_may_refuse);
 
         // Build remote update futures up front; they're identical between all
         // local-dispatch paths and don't borrow from the local read guard.
@@ -454,7 +471,7 @@ impl ShardReplicaSet {
                     .map_err(|err| (peer_id, err))
             }
         };
-        let mut remote_futures: Vec<_> = checking_remotes.into_iter().map(remote_future).collect();
+        let mut remote_futures: Vec<_> = leading_remotes.into_iter().map(remote_future).collect();
         let mut held_remote_futures: Vec<_> =
             other_remotes.into_iter().map(remote_future).collect();
         if !hold_other_replicas {
@@ -466,10 +483,10 @@ impl ShardReplicaSet {
         // completion. Holding the guard across a deferred-points wait would
         // deadlock concurrent shard transfers that need `local.write()`.
         // Proxy variants are transient and keep the inline-await path.
-        let mut all_res: Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>> =
+        let update_results: Vec<Result<(PeerId, UpdateResult), (PeerId, CollectionError)>> =
             match local.deref() {
                 // The local replica has to wait for a remote one, don't hold the guard meanwhile
-                Some(_) if local_is_updatable && hold_other_replicas && !local_checks_limit => {
+                Some(_) if local_is_updatable && hold_other_replicas && !local_is_leading => {
                     drop(local);
 
                     let local_update = async move {
@@ -558,11 +575,19 @@ impl ShardReplicaSet {
                 | Some(Shard::QueueProxy(_))
                 | Some(Shard::Dummy(_)) => {
                     let mut update_futures = Vec::with_capacity(remote_futures.len() + 1);
+                    let mut held_futures = Vec::with_capacity(held_remote_futures.len() + 1);
 
                     if let Some(shard) = local.deref()
-                        && local_is_updatable
+                        && (local_is_updatable || local_quota_failure.is_some())
                     {
                         let local_update = async move {
+                            // Recorded as a failure of this peer, so the replica set treats a node
+                            // over its quota exactly like one that went offline: deactivate it, and
+                            // let the operation stand if enough replicas took the write.
+                            if let Some(err) = local_quota_failure {
+                                return Err((this_peer_id, CollectionError::from(err)));
+                            }
+
                             shard
                                 .get()
                                 .update(operation, local_wait, timeout)
@@ -570,29 +595,23 @@ impl ShardReplicaSet {
                                 .map(|ok| (this_peer_id, ok))
                                 .map_err(|err| (this_peer_id, err))
                         };
-                        update_futures.push(local_update.left_future());
+
+                        // Only a refusal of a leading replica decides about held updates
+                        if hold_other_replicas && !local_is_leading {
+                            held_futures.push(local_update.left_future());
+                        } else {
+                            update_futures.push(local_update.left_future());
+                        }
                     }
                     update_futures.extend(remote_futures.into_iter().map(|f| f.right_future()));
+                    held_futures.extend(held_remote_futures.into_iter().map(|f| f.right_future()));
 
-                    let held_futures = held_remote_futures.into_iter().map(|f| f.right_future());
-
-                    let res = run_update_futures(
-                        update_futures,
-                        held_futures.collect(),
-                        update_concurrency,
-                    )
-                    .await;
+                    let res =
+                        run_update_futures(update_futures, held_futures, update_concurrency).await;
                     drop(local);
                     res
                 }
             };
-
-        // Recorded as a failure of this peer, so the replica set treats a node
-        // over its quota exactly like one that went offline: deactivate it, and
-        // let the operation stand if enough replicas took the write.
-        if let Some(err) = local_quota_failure {
-            all_res.push(Err((this_peer_id, err.into())));
-        }
 
         let write_consistency_factor = self
             .collection_config
@@ -604,7 +623,7 @@ impl ShardReplicaSet {
 
         let minimal_success_count = write_consistency_factor.min(replica_count);
 
-        let (successes, failures): (Vec<_>, Vec<_>) = all_res.into_iter().partition_result();
+        let (successes, failures): (Vec<_>, Vec<_>) = update_results.into_iter().partition_result();
 
         // Advance clock if some replica echoed *newer* tick
 
@@ -646,7 +665,8 @@ impl ShardReplicaSet {
         // 2. successes were not applied to any Active or Resharding replica
         //
         // Notify user with operation error if:
-        // 1. there are not enough successes for the operation to be accepted
+        // 1. there are not enough successes for the operation to be accepted, e.g. because all
+        //    active replicas are over the quota. Replicas in other states did not receive it then.
         // 2. any replica refused an update by filter because it affects too many points. The
         //    replica is healthy, so it is not deactivated. The user has to split the update and
         //    retry, which also applies it to the replica that refused it. If no active replica
@@ -1114,6 +1134,8 @@ impl HeldUpdates {
                 | UpdateStatus::WaitTimeout => Self::Start,
                 UpdateStatus::ClockRejected => Self::Block,
             },
+            // Refused before applying anything
+            Err((_, CollectionError::InsufficientStorage { .. })) => Self::Block,
             Err((_, err)) if err.is_filter_update_limit_exceeded() => Self::Block,
             Err(_) => Self::Undecided,
         }
@@ -1225,6 +1247,11 @@ mod tests {
                 description: String::new(),
             })
         };
+        let over_quota = || {
+            Err(CollectionError::InsufficientStorage {
+                description: String::new(),
+            })
+        };
         let failed = || Err(CollectionError::service_error("failed"));
 
         let cases = [
@@ -1236,6 +1263,9 @@ mod tests {
             (refused(), refused(), false),
             (refused(), failed(), false),
             (failed(), refused(), false),
+            (over_quota(), accepted(), true),
+            (over_quota(), over_quota(), false),
+            (over_quota(), failed(), false),
             (clock_rejected(), clock_rejected(), false),
             (clock_rejected(), failed(), false),
             (clock_rejected(), accepted(), true),
