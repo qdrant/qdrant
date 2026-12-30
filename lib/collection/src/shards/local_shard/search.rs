@@ -102,10 +102,15 @@ impl LocalShard {
         let start = std::time::Instant::now();
         let (query_context, distances, rescoring_strategy) = {
             let collection_config = self.collection_config.read().await;
+            let effective_optimizers_config = self
+                .shared_storage_config
+                .effective_optimizers_config(&collection_config.optimizer_config);
+
             let query_context_opt = SegmentsSearcher::prepare_query_context(
                 self.segments.clone(),
                 &core_request,
                 &collection_config,
+                &effective_optimizers_config,
                 timeout,
                 search_runtime_handle,
                 is_stopped_guard,

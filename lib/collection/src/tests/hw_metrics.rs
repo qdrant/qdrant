@@ -53,7 +53,6 @@ async fn test_hw_metrics_cancellation() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();

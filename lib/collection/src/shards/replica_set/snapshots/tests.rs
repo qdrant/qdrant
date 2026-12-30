@@ -74,7 +74,6 @@ async fn test_snapshot_setup_releases_holder_while_update_queue_is_full(#[case] 
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -179,7 +178,6 @@ async fn test_create_snapshot_triggers_optimizers_after_unproxying() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -253,7 +251,6 @@ async fn test_snapshot_triggers_optimizers_through_replaced_sender() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -598,6 +595,65 @@ async fn test_restored_shard_makes_deferred_points_visible_without_writes() {
     );
 
     target_replica_set.stop_gracefully().await;
+}
+
+/// Recovery replaces the local shard with a new one. The new shard must use the current optimizer
+/// config of the collection, not the one from when the replica set was created.
+#[rstest]
+#[case::partial(RecoveryType::Partial)]
+#[case::full(RecoveryType::Full)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_recovered_shard_uses_current_optimizer_config(#[case] recovery_type: RecoveryType) {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new()
+        .prefix("optimizer-config-source")
+        .tempdir()
+        .unwrap();
+    let source = new_shard_replica_set(&source_dir, TEST_SOURCE_SHARD_ID).await;
+    upsert_point(&source, 1).await;
+
+    let target_dir = Builder::new()
+        .prefix("optimizer-config-target")
+        .tempdir()
+        .unwrap();
+    let optimizers_config = OptimizersConfig {
+        max_optimization_threads: Some(4),
+        ..OptimizersConfig::fixture()
+    };
+    let target =
+        new_shard_replica_set_with_optimizers(&target_dir, TEST_TARGET_SHARD_ID, optimizers_config)
+            .await;
+    assert_eq!(local_max_optimization_threads(&target).await, Some(4));
+
+    target
+        .collection_config
+        .write()
+        .await
+        .optimizer_config
+        .max_optimization_threads = Some(0);
+    target.on_optimizer_config_update().await.unwrap();
+    assert_eq!(local_max_optimization_threads(&target).await, Some(0));
+
+    let manifest = match recovery_type {
+        RecoveryType::Partial => Some(local_manifest(&target).await),
+        RecoveryType::Full => None,
+    };
+    let (_snapshot_dir, snapshot_path) = take_snapshot(&source, manifest).await;
+    recover(&target, &target_dir, &snapshot_path, recovery_type).await;
+    assert_eq!(local_max_optimization_threads(&target).await, Some(0));
+
+    source.stop_gracefully().await;
+    target.stop_gracefully().await;
+}
+
+/// `max_optimization_threads` the workers of the local shard run with.
+async fn local_max_optimization_threads(replica_set: &ShardReplicaSet) -> Option<usize> {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.update_handler.lock().await.max_optimization_threads,
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
 }
 
 /// Every recovery copies the source's generations and adds one of its own, starting at the
@@ -1130,7 +1186,6 @@ async fn new_shard_replica_set_with_optimizers(
         dummy_abort_shard_transfer(),
         collection_dir.path(),
         shared_config,
-        optimizers_config.clone(),
         Arc::new(SharedStorageConfig::default()),
         payload_index_schema,
         ChannelService::default(),

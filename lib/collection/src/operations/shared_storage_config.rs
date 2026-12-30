@@ -7,7 +7,9 @@ use common::load_concurrency::LoadConcurrencyConfig;
 use segment::types::HnswGlobalConfig;
 
 use crate::common::snapshots_manager::SnapshotsConfig;
+use crate::operations::config_diff::{DiffConfig, OptimizersConfigDiff};
 use crate::operations::types::NodeType;
+use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::transfer::ShardTransferMethod;
 
 /// Default timeout for search requests.
@@ -50,6 +52,9 @@ pub struct SharedStorageConfig {
     /// most this many. `0` always keeps the temporary segment. Defaults to
     /// [`DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS`].
     pub temp_segment_absorb_max_points: usize,
+    /// Overrides the optimizer config of every collection on this node,
+    /// see [`Self::effective_optimizers_config`].
+    pub optimizers_overwrite: Option<OptimizersConfigDiff>,
 }
 
 impl Default for SharedStorageConfig {
@@ -71,6 +76,7 @@ impl Default for SharedStorageConfig {
             load_concurrency_config: LoadConcurrencyConfig::default(),
             search_thread_count: common::defaults::search_thread_count(common::cpu::get_num_cpus()),
             temp_segment_absorb_max_points: DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS,
+            optimizers_overwrite: None,
         }
     }
 }
@@ -94,6 +100,7 @@ impl SharedStorageConfig {
         load_concurrency_config: LoadConcurrencyConfig,
         search_thread_count: usize,
         temp_segment_absorb_max_points: Option<usize>,
+        optimizers_overwrite: Option<OptimizersConfigDiff>,
     ) -> Self {
         let update_queue_size = update_queue_size.unwrap_or(match node_type {
             NodeType::Normal => DEFAULT_UPDATE_QUEUE_SIZE,
@@ -117,6 +124,19 @@ impl SharedStorageConfig {
             search_thread_count,
             temp_segment_absorb_max_points: temp_segment_absorb_max_points
                 .unwrap_or(DEFAULT_TEMP_SEGMENT_ABSORB_MAX_POINTS),
+            optimizers_overwrite,
         }
+    }
+
+    /// Optimizer config to use on this node: `optimizer_config` of a collection,
+    /// with `optimizers_overwrite` applied on top.
+    ///
+    /// The collection config can change at any time.
+    /// Don't store the result, call this again when the config is needed.
+    pub fn effective_optimizers_config(
+        &self,
+        optimizer_config: &OptimizersConfig,
+    ) -> OptimizersConfig {
+        optimizer_config.update_opt(self.optimizers_overwrite.as_ref())
     }
 }

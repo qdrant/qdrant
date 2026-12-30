@@ -947,7 +947,6 @@ mod test {
             None,
             None,
             ResourceBudget::default(),
-            None,
         )
         .await
         .expect("Failed to create new fixture collection");

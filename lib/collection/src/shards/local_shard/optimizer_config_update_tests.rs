@@ -82,9 +82,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use common::ambient::{AmbientContext, AmbientFutureExt};
     use common::budget::ResourceBudget;
     use common::save_on_disk::SaveOnDisk;
+    use common::types::{DetailsLevel, TelemetryDetail};
     use futures::future;
+    use segment::data_types::vectors::{NamedQuery, VectorInternal, VectorStructInternal};
+    use segment::types::SearchParams;
+    use shard::query::query_enum::QueryEnum;
+    use shard::search::CoreSearchRequestBatch;
     use tempfile::Builder;
     use tokio::runtime::Handle;
     use tokio::sync::{RwLock, oneshot};
@@ -93,8 +99,15 @@ mod tests {
         clear_worker_restart_hook, install_worker_restart_hook, update_handler_is_stopped,
     };
     use crate::common::adaptive_handle::AdaptiveSearchHandle;
+    use crate::operations::CollectionUpdateOperations;
+    use crate::operations::config_diff::OptimizersConfigDiff;
+    use crate::operations::point_ops::{
+        PointInsertOperationsInternal, PointOperations, PointStructPersisted,
+    };
+    use crate::operations::shared_storage_config::SharedStorageConfig;
+    use crate::operations::types::CoreSearchRequest;
     use crate::shards::local_shard::LocalShard;
-    use crate::shards::shard_trait::ShardOperation;
+    use crate::shards::shard_trait::{ShardOperation, WaitUntil};
     use crate::tests::fixtures::create_collection_config;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -120,7 +133,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -148,6 +160,196 @@ mod tests {
         shard.stop_gracefully().await;
     }
 
+    /// Regression test for <https://github.com/qdrant/qdrant/issues/11600>: the node-local
+    /// `optimizers_overwrite` must survive an optimizer config refresh at runtime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optimizer_config_update_keeps_optimizers_overwrite() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+        let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+        let payload_index_schema =
+            Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+        let mut config = create_collection_config();
+        config.optimizer_config.max_optimization_threads = Some(0);
+
+        let optimizers_overwrite: OptimizersConfigDiff =
+            serde_json::from_str(r#"{"max_optimization_threads": 1}"#).unwrap();
+        let shared_storage_config = SharedStorageConfig {
+            optimizers_overwrite: Some(optimizers_overwrite),
+            ..SharedStorageConfig::default()
+        };
+
+        let update_runtime = Handle::current();
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            collection_dir.path(),
+            Arc::new(RwLock::new(config.clone())),
+            Arc::new(shared_storage_config),
+            payload_index_schema,
+            update_runtime.clone(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            shard.update_handler.lock().await.max_optimization_threads,
+            Some(1),
+        );
+
+        // The overwrite must still be applied after a refresh
+        shard.on_optimizer_config_update().await.unwrap();
+
+        assert_eq!(
+            shard.update_handler.lock().await.max_optimization_threads,
+            Some(1),
+        );
+
+        shard.stop_gracefully().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optimizers_overwrite_sets_segment_number_of_new_shard() {
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+        let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+        let payload_index_schema =
+            Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+        let mut config = create_collection_config();
+        config.optimizer_config.default_segment_number = 1;
+
+        let optimizers_overwrite: OptimizersConfigDiff =
+            serde_json::from_str(r#"{"default_segment_number": 3}"#).unwrap();
+        let shared_storage_config = SharedStorageConfig {
+            optimizers_overwrite: Some(optimizers_overwrite),
+            ..SharedStorageConfig::default()
+        };
+
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            collection_dir.path(),
+            Arc::new(RwLock::new(config)),
+            Arc::new(shared_storage_config),
+            payload_index_schema,
+            Handle::current(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(shard.segments.read().len(), 3);
+
+        shard.stop_gracefully().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optimizers_overwrite_sets_indexing_threshold_of_indexed_only_search() {
+        const NUM_POINTS: u64 = 1_000;
+        const LIMIT: usize = 10;
+
+        let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
+        let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
+        let payload_index_schema_file = payload_index_schema_dir.path().join("payload-schema.json");
+        let payload_index_schema =
+            Arc::new(SaveOnDisk::load_or_init_default(payload_index_schema_file).unwrap());
+
+        // With the thresholds of the collection, `indexed_only` skips unindexed segments over 1 KB.
+        // With the overwrite, the points below neither get indexed nor skipped.
+        let mut config = create_collection_config();
+        config.optimizer_config.indexing_threshold = Some(1);
+        config.hnsw_config.full_scan_threshold = 1;
+
+        let optimizers_overwrite: OptimizersConfigDiff =
+            serde_json::from_str(r#"{"indexing_threshold": 50000}"#).unwrap();
+        let shared_storage_config = SharedStorageConfig {
+            optimizers_overwrite: Some(optimizers_overwrite),
+            ..SharedStorageConfig::default()
+        };
+
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+        let shard = LocalShard::build(
+            0,
+            "test".to_string(),
+            collection_dir.path(),
+            Arc::new(RwLock::new(config)),
+            Arc::new(shared_storage_config),
+            payload_index_schema,
+            Handle::current(),
+            search_runtime.clone(),
+            ResourceBudget::default(),
+        )
+        .await
+        .unwrap();
+
+        let points = (0..NUM_POINTS)
+            .map(|id| PointStructPersisted {
+                id: id.into(),
+                vector: VectorStructInternal::from(vec![1.0, 2.0, 3.0, 4.0]).into(),
+                payload: None,
+            })
+            .collect();
+        let upsert = CollectionUpdateOperations::PointOperation(PointOperations::UpsertPoints(
+            PointInsertOperationsInternal::PointsList(points),
+        ));
+        shard
+            .update(upsert.into(), WaitUntil::Visible, None)
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        let request = CoreSearchRequest {
+            query: QueryEnum::Nearest(NamedQuery {
+                using: None,
+                query: VectorInternal::from(vec![1.0, 2.0, 3.0, 4.0]),
+            }),
+            filter: None,
+            params: Some(SearchParams {
+                indexed_only: true,
+                ..SearchParams::default()
+            }),
+            limit: LIMIT,
+            offset: 0,
+            with_payload: None,
+            with_vector: None,
+            score_threshold: None,
+        };
+        let request = CoreSearchRequestBatch {
+            searches: vec![request],
+        };
+        let results = shard
+            .do_search(Arc::new(request), &search_runtime, Duration::from_secs(60))
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        assert_eq!(results[0].len(), LIMIT);
+
+        let telemetry = shard
+            .get_telemetry_data(
+                TelemetryDetail::new(DetailsLevel::Level4, false),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let excluded_vectors: usize = telemetry
+            .indexed_only_excluded_vectors
+            .unwrap()
+            .into_values()
+            .sum();
+
+        assert_eq!(excluded_vectors, 0);
+
+        shard.stop_gracefully().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn optimizer_config_update_clears_optimizer_errors() {
         let collection_dir = Builder::new().prefix("test_collection").tempdir().unwrap();
@@ -170,7 +372,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -222,7 +423,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();
@@ -236,7 +436,6 @@ mod tests {
             update_runtime.clone(),
             search_runtime.clone(),
             ResourceBudget::default(),
-            config.optimizer_config.clone(),
         )
         .await
         .unwrap();

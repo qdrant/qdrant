@@ -408,7 +408,6 @@ impl ShardReplicaSet {
                 self.collection_id.clone(),
                 &self.shard_path,
                 self.collection_config.clone(),
-                self.optimizers_config.clone(),
                 self.shared_storage_config.clone(),
                 self.payload_index_schema.clone(),
                 recovery_type.is_full(),

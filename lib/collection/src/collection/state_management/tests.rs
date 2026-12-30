@@ -47,7 +47,6 @@ async fn collection_fixture(path: &Path, mut config: CollectionConfigInternal) -
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

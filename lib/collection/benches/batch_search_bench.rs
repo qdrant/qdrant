@@ -90,8 +90,6 @@ fn batch_search_bench(c: &mut Criterion) {
         rescoring_strategy: collection::config::RescoringStrategy::Auto,
     };
 
-    let optimizers_config = collection_config.optimizer_config.clone();
-
     let shared_config = Arc::new(RwLock::new(collection_config));
 
     let payload_index_schema_dir = Builder::new().prefix("qdrant-test").tempdir().unwrap();
@@ -110,7 +108,6 @@ fn batch_search_bench(c: &mut Criterion) {
             handle.clone(),
             search_runtime_handle.clone(),
             ResourceBudget::default(),
-            optimizers_config,
         ))
         .unwrap();
 

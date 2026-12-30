@@ -49,7 +49,6 @@ async fn test_shard_query_rrf_rescoring() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -264,7 +263,6 @@ async fn test_shard_query_vector_rescoring() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -410,7 +408,6 @@ async fn test_shard_query_payload_vector() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -490,7 +487,6 @@ async fn test_repeated_points_all_get_payload_and_vector() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();

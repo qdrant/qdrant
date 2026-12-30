@@ -49,7 +49,6 @@ use crate::config::CollectionConfigInternal;
 use crate::operations::OperationWithClockTag;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult};
-use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::dummy_shard::DummyShard;
 use crate::shards::replica_set::clock_set::ClockSet;
@@ -122,7 +121,6 @@ pub struct ShardReplicaSet {
     channel_service: ChannelService,
     collection_id: CollectionId,
     collection_config: Arc<RwLock<CollectionConfigInternal>>,
-    optimizers_config: OptimizersConfig,
     pub(crate) shared_storage_config: Arc<SharedStorageConfig>,
     payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
     update_runtime: Handle,
@@ -161,7 +159,6 @@ impl ShardReplicaSet {
         abort_shard_transfer: AbortShardTransfer,
         collection_path: &Path,
         collection_config: Arc<RwLock<CollectionConfigInternal>>,
-        effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         channel_service: ChannelService,
@@ -182,7 +179,6 @@ impl ShardReplicaSet {
                 update_runtime.clone(),
                 search_runtime.clone(),
                 optimizer_resource_budget.clone(),
-                effective_optimizers_config.clone(),
             )
             .await?;
             Some(Shard::Local(shard))
@@ -229,7 +225,6 @@ impl ShardReplicaSet {
             channel_service,
             collection_id,
             collection_config,
-            optimizers_config: effective_optimizers_config,
             shared_storage_config,
             payload_index_schema,
             update_runtime,
@@ -256,7 +251,6 @@ impl ShardReplicaSet {
         shard_path: &Path,
         is_dirty_shard: bool,
         collection_config: Arc<RwLock<CollectionConfigInternal>>,
-        effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         channel_service: ChannelService,
@@ -311,7 +305,6 @@ impl ShardReplicaSet {
                     collection_id.clone(),
                     shard_path,
                     collection_config.clone(),
-                    effective_optimizers_config.clone(),
                     shared_storage_config.clone(),
                     payload_index_schema.clone(),
                     true,
@@ -363,7 +356,6 @@ impl ShardReplicaSet {
             channel_service,
             collection_id,
             collection_config,
-            optimizers_config: effective_optimizers_config,
             shared_storage_config,
             payload_index_schema,
             update_runtime,
@@ -773,7 +765,6 @@ impl ShardReplicaSet {
             self.update_runtime.clone(),
             self.search_runtime.clone(),
             self.optimizer_resource_budget.clone(),
-            self.optimizers_config.clone(),
         )
         .await;
 
@@ -1044,7 +1035,6 @@ impl ShardReplicaSet {
                     self.update_runtime.clone(),
                     self.search_runtime.clone(),
                     self.optimizer_resource_budget.clone(),
-                    self.optimizers_config.clone(),
                 )
                 .await?;
 
@@ -1692,7 +1682,6 @@ common::impl_send_sync_checked!(ShardReplicaSet {
     channel_service,
     collection_id,
     collection_config,
-    optimizers_config,
     shared_storage_config,
     payload_index_schema,
     update_runtime,

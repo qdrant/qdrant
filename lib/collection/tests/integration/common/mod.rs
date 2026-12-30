@@ -217,7 +217,6 @@ pub async fn new_local_collection(
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await;
 
@@ -290,7 +289,6 @@ pub async fn custom_sharding_collection_fixture(id: &str, path: &Path) -> Collec
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap()
@@ -316,7 +314,6 @@ pub async fn load_local_collection(
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
 }

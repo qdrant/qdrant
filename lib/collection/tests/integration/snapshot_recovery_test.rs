@@ -94,7 +94,6 @@ async fn create_collection(
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -169,7 +168,6 @@ async fn _test_snapshot_and_recover_collection(node_type: NodeType) {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await;
 
@@ -385,7 +383,6 @@ async fn test_partial_snapshot_recovery_on_peer_with_missing_shards() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

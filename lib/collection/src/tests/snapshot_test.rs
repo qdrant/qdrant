@@ -106,7 +106,6 @@ async fn _test_snapshot_collection(node_type: NodeType) {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -169,7 +168,6 @@ async fn _test_snapshot_collection(node_type: NodeType) {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await;
 

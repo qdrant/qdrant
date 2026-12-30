@@ -97,7 +97,6 @@ async fn custom_sharded_collection(path: &Path) -> Collection {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -202,7 +201,6 @@ async fn restore_snapshot(snapshot_path: &Path, path: &Path) -> Collection {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
 }

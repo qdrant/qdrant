@@ -242,7 +242,6 @@ async fn build_facet_fixture() -> ShardFixture {
         update_runtime,
         search_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();

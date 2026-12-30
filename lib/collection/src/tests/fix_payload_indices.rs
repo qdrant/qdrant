@@ -41,7 +41,6 @@ async fn test_fix_payload_indices() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -92,7 +91,6 @@ async fn test_fix_payload_indices() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,

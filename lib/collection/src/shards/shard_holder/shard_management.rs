@@ -25,7 +25,6 @@ use crate::config::{CollectionConfigInternal, ShardingMethod};
 use crate::hash_ring::HashRingRouter;
 use crate::operations::shared_storage_config::SharedStorageConfig;
 use crate::operations::types::{CollectionError, CollectionResult};
-use crate::optimizers_builder::OptimizersConfig;
 use crate::shards::channel_service::ChannelService;
 use crate::shards::replica_set::replica_set_state::ReplicaState;
 use crate::shards::replica_set::{AbortShardTransfer, ChangePeerFromState, ShardReplicaSet};
@@ -320,7 +319,6 @@ impl ShardHolder {
         collection_path: &Path,
         collection_id: &CollectionId,
         collection_config: Arc<RwLock<CollectionConfigInternal>>,
-        effective_optimizers_config: OptimizersConfig,
         shared_storage_config: Arc<SharedStorageConfig>,
         payload_index_schema: Arc<SaveOnDisk<PayloadIndexSchema>>,
         channel_service: ChannelService,
@@ -358,7 +356,6 @@ impl ShardHolder {
             let initializing_flag = shard_initializing_flag_path(collection_path, shard_id).clone();
             let collection_id = collection_id.clone();
             let collection_config = collection_config.clone();
-            let effective_optimizers_config = effective_optimizers_config.clone();
             let shared_storage_config = shared_storage_config.clone();
             let payload_index_schema = payload_index_schema.clone();
             let channel_service = channel_service.clone();
@@ -389,7 +386,6 @@ impl ShardHolder {
                     &shard_path,
                     is_dirty_shard,
                     collection_config,
-                    effective_optimizers_config,
                     shared_storage_config,
                     payload_index_schema,
                     channel_service,

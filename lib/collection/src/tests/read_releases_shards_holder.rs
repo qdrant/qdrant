@@ -123,7 +123,6 @@ async fn fixture(path: &Path) -> Collection {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

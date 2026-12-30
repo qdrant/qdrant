@@ -46,7 +46,6 @@ async fn load_collection(path: &Path) -> Collection {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
 }

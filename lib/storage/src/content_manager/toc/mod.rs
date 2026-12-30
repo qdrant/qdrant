@@ -269,7 +269,6 @@ impl TableOfContent {
                     Some(search_runtime_handle),
                     Some(update_runtime_handle),
                     optimizer_resource_budget,
-                    storage_config.optimizers_overwrite.clone(),
                 )
                 .await;
                 (collection_name.clone(), collection)

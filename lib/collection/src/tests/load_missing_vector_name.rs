@@ -99,7 +99,6 @@ async fn load_creates_vector_missing_from_segment() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();
@@ -160,7 +159,6 @@ async fn load_creates_vector_missing_from_segment() {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await;
 

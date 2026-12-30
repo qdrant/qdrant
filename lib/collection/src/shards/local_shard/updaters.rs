@@ -111,11 +111,15 @@ impl LocalShard {
         // config if it changed again while we were waiting.
         let config = self.collection_config.read().await;
 
+        let effective_optimizers_config = self
+            .shared_storage_config
+            .effective_optimizers_config(&config.optimizer_config);
+
         let new_optimizers = build_optimizers(
             &self.path,
             self.collection_config.clone(),
             &config.params,
-            &config.optimizer_config,
+            &effective_optimizers_config,
             &config.hnsw_config,
             &self.shared_storage_config.hnsw_global_config,
             &config.quantization_config,
@@ -123,10 +127,10 @@ impl LocalShard {
         );
 
         update_handler.optimizers = new_optimizers.clone();
-        update_handler.flush_interval_sec = config.optimizer_config.flush_interval_sec;
-        update_handler.max_optimization_threads = config.optimizer_config.max_optimization_threads;
-        update_handler.prevent_unoptimized = config
-            .optimizer_config
+        update_handler.flush_interval_sec = effective_optimizers_config.flush_interval_sec;
+        update_handler.max_optimization_threads =
+            effective_optimizers_config.max_optimization_threads;
+        update_handler.prevent_unoptimized = effective_optimizers_config
             .prevent_unoptimized
             .unwrap_or_default();
 

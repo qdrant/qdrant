@@ -95,7 +95,6 @@ async fn fixture() -> Collection {
         None,
         None,
         ResourceBudget::default(),
-        None,
     )
     .await
     .unwrap();

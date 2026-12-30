@@ -79,7 +79,6 @@ async fn test_delete_from_indexed_payload() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -132,7 +131,6 @@ async fn test_delete_from_indexed_payload() {
         collection_name.clone(),
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         true,
@@ -161,7 +159,6 @@ async fn test_delete_from_indexed_payload() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,
@@ -215,7 +212,6 @@ async fn test_partial_flush_recovery() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -268,7 +264,6 @@ async fn test_partial_flush_recovery() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,
@@ -322,7 +317,6 @@ async fn test_truncate_unapplied_wal() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -493,7 +487,6 @@ async fn test_wal_replay_loads_pending_to_queue() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -559,7 +552,6 @@ async fn test_wal_replay_loads_pending_to_queue() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         shared_storage_config,
         payload_index_schema,
         false,
@@ -671,7 +663,6 @@ async fn test_wal_replay_is_synchronous_without_prevent_unoptimized() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -715,7 +706,6 @@ async fn test_wal_replay_is_synchronous_without_prevent_unoptimized() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         shared_storage_config,
         payload_index_schema,
         false,
@@ -791,7 +781,6 @@ async fn test_wal_replay_tolerates_corrupt_tail_entry() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -847,7 +836,6 @@ async fn test_wal_replay_tolerates_corrupt_tail_entry() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         shared_storage_config,
         payload_index_schema,
         false,
@@ -932,7 +920,6 @@ async fn test_wal_replay_truncated_past_applied_seq() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -995,7 +982,6 @@ async fn test_wal_replay_truncated_past_applied_seq() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         shared_storage_config,
         payload_index_schema,
         false,
@@ -1072,7 +1058,6 @@ async fn test_wal_replay_with_smaller_queue_size() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -1141,7 +1126,6 @@ async fn test_wal_replay_with_smaller_queue_size() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(shared_storage_config),
         payload_index_schema,
         false,
@@ -1215,7 +1199,6 @@ async fn test_filter_ops_resolved_to_ids_in_wal() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -1320,7 +1303,6 @@ async fn test_filter_ops_resolved_to_ids_in_wal() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,
@@ -1391,7 +1373,6 @@ async fn test_old_wal_filter_op_replays_with_apply_semantics() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -1436,7 +1417,6 @@ async fn test_old_wal_filter_op_replays_with_apply_semantics() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,
@@ -1522,7 +1502,6 @@ async fn assert_bad_op_skipped_on_wal_replay(
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -1548,7 +1527,6 @@ async fn assert_bad_op_skipped_on_wal_replay(
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         true,
@@ -1799,7 +1777,6 @@ async fn test_proxy_pending_changes_crash_recovery() {
         update_runtime.clone(),
         current_runtime.clone(),
         ResourceBudget::default(),
-        config.optimizer_config.clone(),
     )
     .await
     .unwrap();
@@ -1915,7 +1892,6 @@ async fn test_proxy_pending_changes_crash_recovery() {
         collection_name.clone(),
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema.clone(),
         false,
@@ -1945,7 +1921,6 @@ async fn test_proxy_pending_changes_crash_recovery() {
         collection_name,
         collection_dir.path(),
         Arc::new(RwLock::new(config.clone())),
-        config.optimizer_config.clone(),
         Arc::new(Default::default()),
         payload_index_schema,
         false,

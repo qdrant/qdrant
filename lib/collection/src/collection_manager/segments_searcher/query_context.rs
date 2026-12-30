@@ -17,18 +17,19 @@ use super::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
 use crate::config::CollectionConfigInternal;
 use crate::operations::types::{CollectionError, CollectionResult};
+use crate::optimizers_builder::OptimizersConfig;
 
 impl SegmentsSearcher {
     pub async fn prepare_query_context(
         segments: LockedSegmentHolder,
         batch_request: &CoreSearchRequestBatch,
         collection_config: &CollectionConfigInternal,
+        effective_optimizers_config: &OptimizersConfig,
         timeout: Duration,
         search_runtime_handle: &AdaptiveSearchHandle,
         is_stopped_guard: &StoppingGuard,
     ) -> CollectionResult<Option<QueryContext>> {
-        let indexing_threshold_kb = collection_config
-            .optimizer_config
+        let indexing_threshold_kb = effective_optimizers_config
             .indexing_threshold
             .unwrap_or(DEFAULT_INDEXING_THRESHOLD_KB);
         let full_scan_threshold_kb = collection_config.hnsw_config.full_scan_threshold;
