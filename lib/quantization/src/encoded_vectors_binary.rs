@@ -1,4 +1,5 @@
 use std::alloc::Layout;
+use std::any::TypeId;
 use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -110,10 +111,21 @@ impl<TBitsStoreType: BitsStoreType> EncodedBinVector<TBitsStoreType> {
     }
 
     fn encode_one_bit_vector(vector: &[f32], encoded_vector: &mut [TBitsStoreType]) {
-        for (i, &v) in vector.iter().enumerate() {
-            // flag is true if the value is positive
-            // It's expected that the vector value is in range [-1; 1]
-            Self::set_bit(encoded_vector, i, v > 0.0);
+        if TypeId::of::<TBitsStoreType>() == TypeId::of::<u128>() {
+            encode_simd::encode_one_bit_u128(vector, bytemuck::cast_slice_mut(encoded_vector));
+            return;
+        }
+        if TypeId::of::<TBitsStoreType>() == TypeId::of::<u8>() {
+            encode_simd::encode_one_bit_u8(vector, bytemuck::cast_slice_mut(encoded_vector));
+            return;
+        }
+        let bits_count = u8::BITS as usize * std::mem::size_of::<TBitsStoreType>();
+        for (dst, chunk) in encoded_vector.iter_mut().zip(vector.chunks(bits_count)) {
+            let mut word = TBitsStoreType::default();
+            for (bit, &v) in chunk.iter().enumerate() {
+                word |= TBitsStoreType::from(v > 0.0) << bit;
+            }
+            *dst = word;
         }
     }
 
@@ -838,27 +850,64 @@ impl<TBitsStoreType: BitsStoreType, TStorage: EncodedStorage>
         let encoded_query_size = TBitsStoreType::get_storage_size(query.len().max(1)) * bits_count;
         let mut encoded_query: Vec<TBitsStoreType> = vec![Default::default(); encoded_query_size];
 
-        let max_abs_value = query.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        if query.is_empty() || bits_count == 0 {
+            return EncodedScalarVector {
+                encoded_vector: encoded_query,
+            };
+        }
+
+        let max_abs_value = encode_simd::max_abs_f32(query);
         let (min, max) = (-max_abs_value, max_abs_value);
 
         let ranges = (1usize << bits_count) - 1;
         let delta = (max - min) / ranges as f32;
 
+        // When `delta <= f32::EPSILON` the quantized value is 0; when `delta` is infinite
+        // (overflow or infinite input), `shifted / inf` is ±0.0 or NaN, both producing 0.
+        if !(delta > f32::EPSILON && delta.is_finite()) {
+            return EncodedScalarVector {
+                encoded_vector: encoded_query,
+            };
+        }
+
+        if bits_count <= u8::BITS as usize {
+            if TypeId::of::<TBitsStoreType>() == TypeId::of::<u128>() {
+                encode_simd::encode_scalar_query_u128(
+                    query,
+                    bits_count,
+                    min,
+                    delta,
+                    bytemuck::cast_slice_mut(&mut encoded_query),
+                );
+                return EncodedScalarVector {
+                    encoded_vector: encoded_query,
+                };
+            }
+            if TypeId::of::<TBitsStoreType>() == TypeId::of::<u8>() {
+                encode_simd::encode_scalar_query_u8(
+                    query,
+                    bits_count,
+                    min,
+                    delta,
+                    bytemuck::cast_slice_mut(&mut encoded_query),
+                );
+                return EncodedScalarVector {
+                    encoded_vector: encoded_query,
+                };
+            }
+        }
+
         let storage_bits_count = std::mem::size_of::<TBitsStoreType>() * u8::BITS as usize;
         for (chunk_index, chunk) in query.chunks(storage_bits_count).enumerate() {
-            for (shift, value) in chunk.iter().enumerate() {
+            let dst = &mut encoded_query[bits_count * chunk_index..bits_count * (chunk_index + 1)];
+            for (shift, &value) in chunk.iter().enumerate() {
                 let shifted_value = value - min;
-                let delted_value = if delta > f32::EPSILON {
-                    shifted_value / delta
-                } else {
-                    0.0
-                };
-                let rounded_value = delted_value.round() as usize;
-                let quantized = rounded_value % (ranges + 1);
+                let rounded_value = (shifted_value / delta).round() as usize;
+                let quantized = rounded_value & ranges;
                 let quantized = TBitsStoreType::from_usize(quantized).unwrap_or_default();
-                for b in 0..bits_count {
+                for (b, slot) in dst.iter_mut().enumerate() {
                     let bit_value = ((quantized >> b) & TBitsStoreType::one()) << shift;
-                    encoded_query[bits_count * chunk_index + b] |= bit_value;
+                    *slot |= bit_value;
                 }
             }
         }
@@ -1228,6 +1277,811 @@ unsafe fn impl_xor_popcnt_avx512_uint128(
     let high64 = _mm_extract_epi64(sum128, 1);
 
     (low64 + high64) as u32
+}
+
+/// SIMD and SWAR helpers for 1-bit and transposed scalar query encoding.
+///
+/// Every backend produces bit-for-bit identical output to the scalar reference
+/// (`(value - min) / delta` rounded half-away-from-zero, and `v > 0.0` for 1-bit).
+mod encode_simd {
+    /// Largest `f32` strictly below `0.5` (`0.5 - 2^-25`). For every finite `x` in
+    /// `[0.0, 2^23]`, `(x + ROUND_HALF_AWAY_BIAS).trunc()` matches `x.round()` bit-for-bit,
+    /// avoiding the `0.49999997 + 0.5 == 1.0` overshoot of naive `(x + 0.5).floor()`.
+    pub(super) const ROUND_HALF_AWAY_BIAS: f32 = f32::from_bits(0x3effffff);
+
+    #[inline(always)]
+    pub(super) fn quantize_scalar_u8(value: f32, min: f32, delta: f32) -> u8 {
+        // `value - min >= 0.0` for finite inputs; Rust's saturating float-to-int cast maps
+        // NaN to 0, matching `f32::round() as usize`.
+        ((value - min) / delta + ROUND_HALF_AWAY_BIAS) as u8
+    }
+
+    /// Transposes an 8x8 bit matrix: input byte `shift` holds bits `0..8` of element `shift`,
+    /// output byte `b` holds bit `b` of elements `0..8`.
+    #[inline(always)]
+    pub(super) fn transpose_8x8(rows: [u8; 8]) -> [u8; 8] {
+        let mut w = u64::from_le_bytes(rows);
+        let t = (w ^ (w >> 7)) & 0x00AA_00AA_00AA_00AA;
+        w ^= t ^ (t << 7);
+        let t = (w ^ (w >> 14)) & 0x0000_CCCC_0000_CCCC;
+        w ^= t ^ (t << 14);
+        let t = (w ^ (w >> 28)) & 0x0000_0000_F0F0_F0F0;
+        w ^= t ^ (t << 28);
+        w.to_le_bytes()
+    }
+
+    #[inline]
+    pub(super) fn max_abs_f32(values: &[f32]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected above.
+                unsafe { x86::max_abs_avx2(values) }
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86_64.
+                unsafe { x86::max_abs_sse2(values) }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            values.iter().map(|x| x.abs()).fold(0.0_f32, f32::max)
+        }
+    }
+
+    #[inline]
+    pub(super) fn encode_one_bit_u128(vector: &[f32], out: &mut [u128]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected above.
+                unsafe { x86::encode_one_bit_u128_avx2(vector, out) };
+                return;
+            }
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe { x86::encode_one_bit_u128_sse2(vector, out) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            encode_one_bit_u128_scalar(vector, out);
+        }
+    }
+
+    #[inline]
+    pub(super) fn encode_one_bit_u8(vector: &[f32], out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected above.
+                unsafe { x86::encode_one_bit_u8_avx2(vector, out) };
+                return;
+            }
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe { x86::encode_one_bit_u8_sse2(vector, out) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            encode_one_bit_u8_scalar(vector, out);
+        }
+    }
+
+    #[inline]
+    pub(super) fn encode_scalar_query_u128(
+        query: &[f32],
+        bits_count: usize,
+        min: f32,
+        delta: f32,
+        out: &mut [u128],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                match bits_count {
+                    // SAFETY: AVX2 was detected above.
+                    8 => {
+                        unsafe { x86::encode_scalar_query_u128_avx2::<8>(query, min, delta, out) };
+                        return;
+                    }
+                    4 => {
+                        unsafe { x86::encode_scalar_query_u128_avx2::<4>(query, min, delta, out) };
+                        return;
+                    }
+                    2 => {
+                        unsafe { x86::encode_scalar_query_u128_avx2::<2>(query, min, delta, out) };
+                        return;
+                    }
+                    1 => {
+                        unsafe { x86::encode_scalar_query_u128_avx2::<1>(query, min, delta, out) };
+                        return;
+                    }
+                    _ => {}
+                }
+            } else {
+                match bits_count {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    8 => {
+                        unsafe { x86::encode_scalar_query_u128_sse2::<8>(query, min, delta, out) };
+                        return;
+                    }
+                    4 => {
+                        unsafe { x86::encode_scalar_query_u128_sse2::<4>(query, min, delta, out) };
+                        return;
+                    }
+                    2 => {
+                        unsafe { x86::encode_scalar_query_u128_sse2::<2>(query, min, delta, out) };
+                        return;
+                    }
+                    1 => {
+                        unsafe { x86::encode_scalar_query_u128_sse2::<1>(query, min, delta, out) };
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        encode_scalar_query_u128_swar(query, bits_count, min, delta, out);
+    }
+
+    #[inline]
+    pub(super) fn encode_scalar_query_u8(
+        query: &[f32],
+        bits_count: usize,
+        min: f32,
+        delta: f32,
+        out: &mut [u8],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                match bits_count {
+                    // SAFETY: AVX2 was detected above.
+                    8 => {
+                        unsafe { x86::encode_scalar_query_u8_avx2::<8>(query, min, delta, out) };
+                        return;
+                    }
+                    4 => {
+                        unsafe { x86::encode_scalar_query_u8_avx2::<4>(query, min, delta, out) };
+                        return;
+                    }
+                    2 => {
+                        unsafe { x86::encode_scalar_query_u8_avx2::<2>(query, min, delta, out) };
+                        return;
+                    }
+                    1 => {
+                        unsafe { x86::encode_scalar_query_u8_avx2::<1>(query, min, delta, out) };
+                        return;
+                    }
+                    _ => {}
+                }
+            } else {
+                match bits_count {
+                    // SAFETY: SSE2 is guaranteed on x86_64.
+                    8 => {
+                        unsafe { x86::encode_scalar_query_u8_sse2::<8>(query, min, delta, out) };
+                        return;
+                    }
+                    4 => {
+                        unsafe { x86::encode_scalar_query_u8_sse2::<4>(query, min, delta, out) };
+                        return;
+                    }
+                    2 => {
+                        unsafe { x86::encode_scalar_query_u8_sse2::<2>(query, min, delta, out) };
+                        return;
+                    }
+                    1 => {
+                        unsafe { x86::encode_scalar_query_u8_sse2::<1>(query, min, delta, out) };
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        encode_scalar_query_u8_swar(query, bits_count, min, delta, out);
+    }
+
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    pub(super) fn encode_one_bit_u128_scalar(vector: &[f32], out: &mut [u128]) {
+        for (dst, chunk) in out.iter_mut().zip(vector.chunks(128)) {
+            let mut word = 0u128;
+            for (byte_idx, sub) in chunk.chunks(8).enumerate() {
+                let mut byte = 0u8;
+                for (bit, &v) in sub.iter().enumerate() {
+                    byte |= u8::from(v > 0.0) << bit;
+                }
+                word |= u128::from(byte) << (byte_idx * 8);
+            }
+            *dst = word;
+        }
+    }
+
+    pub(super) fn encode_one_bit_u8_scalar(vector: &[f32], out: &mut [u8]) {
+        for (dst, chunk) in out.iter_mut().zip(vector.chunks(8)) {
+            let mut byte = 0u8;
+            for (bit, &v) in chunk.iter().enumerate() {
+                byte |= u8::from(v > 0.0) << bit;
+            }
+            *dst = byte;
+        }
+    }
+
+    pub(super) fn encode_scalar_query_u128_swar(
+        query: &[f32],
+        bits_count: usize,
+        min: f32,
+        delta: f32,
+        out: &mut [u128],
+    ) {
+        for (chunk_idx, chunk) in query.chunks(128).enumerate() {
+            let mut acc = [0u128; 8];
+            for (byte_idx, sub) in chunk.chunks(8).enumerate() {
+                let mut q = [0u8; 8];
+                for (dst, &val) in q.iter_mut().zip(sub) {
+                    *dst = quantize_scalar_u8(val, min, delta);
+                }
+                let planes = transpose_8x8(q);
+                let shift = byte_idx * 8;
+                for b in 0..bits_count {
+                    acc[b] |= u128::from(planes[b]) << shift;
+                }
+            }
+            out[chunk_idx * bits_count..chunk_idx * bits_count + bits_count]
+                .copy_from_slice(&acc[..bits_count]);
+        }
+    }
+
+    pub(super) fn encode_scalar_query_u8_swar(
+        query: &[f32],
+        bits_count: usize,
+        min: f32,
+        delta: f32,
+        out: &mut [u8],
+    ) {
+        for (chunk_idx, chunk) in query.chunks(8).enumerate() {
+            let mut q = [0u8; 8];
+            for (dst, &val) in q.iter_mut().zip(chunk) {
+                *dst = quantize_scalar_u8(val, min, delta);
+            }
+            let planes = transpose_8x8(q);
+            out[chunk_idx * bits_count..chunk_idx * bits_count + bits_count]
+                .copy_from_slice(&planes[..bits_count]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) mod x86 {
+        use std::arch::x86_64::*;
+
+        use super::{
+            ROUND_HALF_AWAY_BIAS, encode_one_bit_u8_scalar, encode_scalar_query_u8_swar,
+            quantize_scalar_u8, transpose_8x8,
+        };
+
+        /// # Safety
+        /// CPU must support AVX2.
+        #[target_feature(enable = "avx2")]
+        pub(in super::super) unsafe fn max_abs_avx2(values: &[f32]) -> f32 {
+            let sign = _mm256_set1_ps(-0.0);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let (blocks, rest) = values.as_chunks::<16>();
+            for block in blocks {
+                // SAFETY: `block` holds 16 f32s.
+                let v0 = unsafe { _mm256_loadu_ps(block.as_ptr()) };
+                let v1 = unsafe { _mm256_loadu_ps(block.as_ptr().add(8)) };
+                // `acc` as the second operand preserves `acc` when `v` is NaN.
+                acc0 = _mm256_max_ps(_mm256_andnot_ps(sign, v0), acc0);
+                acc1 = _mm256_max_ps(_mm256_andnot_ps(sign, v1), acc1);
+            }
+            let mut acc = _mm256_max_ps(acc0, acc1);
+            let (chunks, tail) = rest.as_chunks::<8>();
+            for chunk in chunks {
+                // SAFETY: `chunk` holds 8 f32s.
+                let v = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
+                acc = _mm256_max_ps(_mm256_andnot_ps(sign, v), acc);
+            }
+            let mut lanes = [0.0_f32; 8];
+            // SAFETY: `lanes` holds 8 f32s.
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+            let mut max = lanes.into_iter().fold(0.0_f32, f32::max);
+            for &x in tail {
+                max = max.max(x.abs());
+            }
+            max
+        }
+
+        /// # Safety
+        /// CPU must support SSE2.
+        #[target_feature(enable = "sse2")]
+        pub(in super::super) unsafe fn max_abs_sse2(values: &[f32]) -> f32 {
+            let sign = _mm_set1_ps(-0.0);
+            let mut acc = _mm_setzero_ps();
+            let (chunks, tail) = values.as_chunks::<4>();
+            for chunk in chunks {
+                // SAFETY: `chunk` holds 4 f32s.
+                let v = unsafe { _mm_loadu_ps(chunk.as_ptr()) };
+                acc = _mm_max_ps(_mm_andnot_ps(sign, v), acc);
+            }
+            let mut lanes = [0.0_f32; 4];
+            // SAFETY: `lanes` holds 4 f32s.
+            unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), acc) };
+            let mut max = lanes.into_iter().fold(0.0_f32, f32::max);
+            for &x in tail {
+                max = max.max(x.abs());
+            }
+            max
+        }
+
+        /// # Safety
+        /// CPU must support AVX2; `ptr .. ptr + 32` must be readable.
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn positive_mask_32_avx2(ptr: *const f32, zero: __m256) -> u32 {
+            // SAFETY: caller guarantees 32 readable f32s at `ptr`.
+            let v0 = unsafe { _mm256_loadu_ps(ptr) };
+            let v1 = unsafe { _mm256_loadu_ps(ptr.add(8)) };
+            let v2 = unsafe { _mm256_loadu_ps(ptr.add(16)) };
+            let v3 = unsafe { _mm256_loadu_ps(ptr.add(24)) };
+            // Ordered non-signaling GT matches `v > 0.0` (false for ±0.0 and NaN).
+            let m0 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v0, zero)) as u32;
+            let m1 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v1, zero)) as u32;
+            let m2 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v2, zero)) as u32;
+            let m3 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(v3, zero)) as u32;
+            m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+        }
+
+        /// # Safety
+        /// CPU must support SSE2; `ptr .. ptr + 16` must be readable.
+        #[target_feature(enable = "sse2")]
+        #[inline]
+        unsafe fn positive_mask_16_sse2(ptr: *const f32, zero: __m128) -> u16 {
+            // SAFETY: caller guarantees 16 readable f32s at `ptr`.
+            let v0 = unsafe { _mm_loadu_ps(ptr) };
+            let v1 = unsafe { _mm_loadu_ps(ptr.add(4)) };
+            let v2 = unsafe { _mm_loadu_ps(ptr.add(8)) };
+            let v3 = unsafe { _mm_loadu_ps(ptr.add(12)) };
+            let m0 = _mm_movemask_ps(_mm_cmpgt_ps(v0, zero)) as u16;
+            let m1 = _mm_movemask_ps(_mm_cmpgt_ps(v1, zero)) as u16;
+            let m2 = _mm_movemask_ps(_mm_cmpgt_ps(v2, zero)) as u16;
+            let m3 = _mm_movemask_ps(_mm_cmpgt_ps(v3, zero)) as u16;
+            m0 | (m1 << 4) | (m2 << 8) | (m3 << 12)
+        }
+
+        /// # Safety
+        /// CPU must support AVX2.
+        #[target_feature(enable = "avx2")]
+        pub(in super::super) unsafe fn encode_one_bit_u128_avx2(vector: &[f32], out: &mut [u128]) {
+            let zero = _mm256_setzero_ps();
+            let (chunks, tail) = vector.as_chunks::<128>();
+            for (dst, chunk) in out.iter_mut().zip(chunks) {
+                let ptr = chunk.as_ptr();
+                // SAFETY: `chunk` holds 128 f32s.
+                let w0 = unsafe { positive_mask_32_avx2(ptr, zero) };
+                let w1 = unsafe { positive_mask_32_avx2(ptr.add(32), zero) };
+                let w2 = unsafe { positive_mask_32_avx2(ptr.add(64), zero) };
+                let w3 = unsafe { positive_mask_32_avx2(ptr.add(96), zero) };
+                *dst = u128::from(w0)
+                    | (u128::from(w1) << 32)
+                    | (u128::from(w2) << 64)
+                    | (u128::from(w3) << 96);
+            }
+            if !tail.is_empty() {
+                let mut word = 0u128;
+                let (groups, rem) = tail.as_chunks::<32>();
+                for (g, group) in groups.iter().enumerate() {
+                    // SAFETY: `group` holds 32 f32s.
+                    let w = unsafe { positive_mask_32_avx2(group.as_ptr(), zero) };
+                    word |= u128::from(w) << (g * 32);
+                }
+                let base_bit = groups.len() * 32;
+                for (i, &v) in rem.iter().enumerate() {
+                    word |= u128::from(v > 0.0) << (base_bit + i);
+                }
+                out[chunks.len()] = word;
+            }
+        }
+
+        /// # Safety
+        /// CPU must support SSE2.
+        #[target_feature(enable = "sse2")]
+        pub(in super::super) unsafe fn encode_one_bit_u128_sse2(vector: &[f32], out: &mut [u128]) {
+            let zero = _mm_setzero_ps();
+            let (chunks, tail) = vector.as_chunks::<128>();
+            for (dst, chunk) in out.iter_mut().zip(chunks) {
+                let ptr = chunk.as_ptr();
+                let mut word = 0u128;
+                for g in 0..8 {
+                    // SAFETY: `chunk` holds 128 f32s.
+                    let w = unsafe { positive_mask_16_sse2(ptr.add(g * 16), zero) };
+                    word |= u128::from(w) << (g * 16);
+                }
+                *dst = word;
+            }
+            if !tail.is_empty() {
+                let mut word = 0u128;
+                let (groups, rem) = tail.as_chunks::<16>();
+                for (g, group) in groups.iter().enumerate() {
+                    // SAFETY: `group` holds 16 f32s.
+                    let w = unsafe { positive_mask_16_sse2(group.as_ptr(), zero) };
+                    word |= u128::from(w) << (g * 16);
+                }
+                let base_bit = groups.len() * 16;
+                for (i, &v) in rem.iter().enumerate() {
+                    word |= u128::from(v > 0.0) << (base_bit + i);
+                }
+                out[chunks.len()] = word;
+            }
+        }
+
+        /// # Safety
+        /// CPU must support AVX2.
+        #[target_feature(enable = "avx2")]
+        pub(in super::super) unsafe fn encode_one_bit_u8_avx2(vector: &[f32], out: &mut [u8]) {
+            let zero = _mm256_setzero_ps();
+            let (groups, rem) = vector.as_chunks::<32>();
+            for (g, group) in groups.iter().enumerate() {
+                // SAFETY: `group` holds 32 f32s.
+                let w = unsafe { positive_mask_32_avx2(group.as_ptr(), zero) };
+                out[g * 4..g * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if !rem.is_empty() {
+                encode_one_bit_u8_scalar(rem, &mut out[groups.len() * 4..]);
+            }
+        }
+
+        /// # Safety
+        /// CPU must support SSE2.
+        #[target_feature(enable = "sse2")]
+        pub(in super::super) unsafe fn encode_one_bit_u8_sse2(vector: &[f32], out: &mut [u8]) {
+            let zero = _mm_setzero_ps();
+            let (groups, rem) = vector.as_chunks::<16>();
+            for (g, group) in groups.iter().enumerate() {
+                // SAFETY: `group` holds 16 f32s.
+                let w = unsafe { positive_mask_16_sse2(group.as_ptr(), zero) };
+                out[g * 2..g * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            }
+            if !rem.is_empty() {
+                encode_one_bit_u8_scalar(rem, &mut out[groups.len() * 2..]);
+            }
+        }
+
+        /// Quantizes 32 floats and transposes them into `BITS` 32-bit bit-planes.
+        ///
+        /// # Safety
+        /// CPU must support AVX2; `ptr .. ptr + 32` must be readable; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn quantize_32_planes_avx2<const BITS: usize>(
+            ptr: *const f32,
+            v_min: __m256,
+            v_delta: __m256,
+            v_bias: __m256,
+            perm: __m256i,
+        ) -> [u32; BITS] {
+            // SAFETY: caller guarantees 32 readable f32s at `ptr`.
+            let q0 = _mm256_cvttps_epi32(_mm256_add_ps(
+                _mm256_div_ps(
+                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            let q1 = _mm256_cvttps_epi32(_mm256_add_ps(
+                _mm256_div_ps(
+                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(8)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            let q2 = _mm256_cvttps_epi32(_mm256_add_ps(
+                _mm256_div_ps(
+                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(16)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            let q3 = _mm256_cvttps_epi32(_mm256_add_ps(
+                _mm256_div_ps(
+                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(ptr.add(24)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            // Pack signed i32 -> u16 -> u8 (NaN became i32::MIN, saturating to 0), then
+            // undo the in-lane interleaving of `vpackus*` to restore linear order 0..32.
+            let p01 = _mm256_packus_epi32(q0, q1);
+            let p23 = _mm256_packus_epi32(q2, q3);
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p01, p23), perm);
+
+            // Values are in `0..(1 << BITS)`, so upper `(8 - BITS)` bits of every byte are 0;
+            // shifting 16-bit lanes left by `(8 - BITS)` never bleeds across bytes.
+            let mut v = match BITS {
+                1 => _mm256_slli_epi16::<7>(bytes),
+                2 => _mm256_slli_epi16::<6>(bytes),
+                4 => _mm256_slli_epi16::<4>(bytes),
+                8 => bytes,
+                _ => unreachable!(),
+            };
+            let mut planes = [0u32; BITS];
+            for b in (0..BITS).rev() {
+                planes[b] = _mm256_movemask_epi8(v) as u32;
+                if b > 0 {
+                    v = _mm256_add_epi8(v, v);
+                }
+            }
+            planes
+        }
+
+        /// Quantizes 16 floats and transposes them into `BITS` 16-bit bit-planes.
+        ///
+        /// # Safety
+        /// CPU must support SSE2; `ptr .. ptr + 16` must be readable; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "sse2")]
+        #[inline]
+        unsafe fn quantize_16_planes_sse2<const BITS: usize>(
+            ptr: *const f32,
+            v_min: __m128,
+            v_delta: __m128,
+            v_bias: __m128,
+        ) -> [u16; BITS] {
+            // SAFETY: caller guarantees 16 readable f32s at `ptr`.
+            let q0 = _mm_cvttps_epi32(_mm_add_ps(
+                _mm_div_ps(_mm_sub_ps(unsafe { _mm_loadu_ps(ptr) }, v_min), v_delta),
+                v_bias,
+            ));
+            let q1 = _mm_cvttps_epi32(_mm_add_ps(
+                _mm_div_ps(
+                    _mm_sub_ps(unsafe { _mm_loadu_ps(ptr.add(4)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            let q2 = _mm_cvttps_epi32(_mm_add_ps(
+                _mm_div_ps(
+                    _mm_sub_ps(unsafe { _mm_loadu_ps(ptr.add(8)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            let q3 = _mm_cvttps_epi32(_mm_add_ps(
+                _mm_div_ps(
+                    _mm_sub_ps(unsafe { _mm_loadu_ps(ptr.add(12)) }, v_min),
+                    v_delta,
+                ),
+                v_bias,
+            ));
+            // Signed i32 -> i16 maps i32::MIN (NaN) to -32768 while preserving 0..=255;
+            // unsigned i16 -> u8 then saturates -32768 to 0.
+            let p01 = _mm_packs_epi32(q0, q1);
+            let p23 = _mm_packs_epi32(q2, q3);
+            let bytes = _mm_packus_epi16(p01, p23);
+
+            let mut v = match BITS {
+                1 => _mm_slli_epi16::<7>(bytes),
+                2 => _mm_slli_epi16::<6>(bytes),
+                4 => _mm_slli_epi16::<4>(bytes),
+                8 => bytes,
+                _ => unreachable!(),
+            };
+            let mut planes = [0u16; BITS];
+            for b in (0..BITS).rev() {
+                planes[b] = _mm_movemask_epi8(v) as u16;
+                if b > 0 {
+                    v = _mm_add_epi8(v, v);
+                }
+            }
+            planes
+        }
+
+        /// # Safety
+        /// CPU must support AVX2; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "avx2")]
+        pub(in super::super) unsafe fn encode_scalar_query_u128_avx2<const BITS: usize>(
+            query: &[f32],
+            min: f32,
+            delta: f32,
+            out: &mut [u128],
+        ) {
+            let v_min = _mm256_set1_ps(min);
+            let v_delta = _mm256_set1_ps(delta);
+            let v_bias = _mm256_set1_ps(ROUND_HALF_AWAY_BIAS);
+            let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+            let (chunks, tail) = query.as_chunks::<128>();
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
+                let ptr = chunk.as_ptr();
+                // SAFETY: `chunk` holds 128 f32s.
+                let p0 =
+                    unsafe { quantize_32_planes_avx2::<BITS>(ptr, v_min, v_delta, v_bias, perm) };
+                let p1 = unsafe {
+                    quantize_32_planes_avx2::<BITS>(ptr.add(32), v_min, v_delta, v_bias, perm)
+                };
+                let p2 = unsafe {
+                    quantize_32_planes_avx2::<BITS>(ptr.add(64), v_min, v_delta, v_bias, perm)
+                };
+                let p3 = unsafe {
+                    quantize_32_planes_avx2::<BITS>(ptr.add(96), v_min, v_delta, v_bias, perm)
+                };
+                let dst = &mut out[chunk_idx * BITS..(chunk_idx + 1) * BITS];
+                for b in 0..BITS {
+                    dst[b] = u128::from(p0[b])
+                        | (u128::from(p1[b]) << 32)
+                        | (u128::from(p2[b]) << 64)
+                        | (u128::from(p3[b]) << 96);
+                }
+            }
+
+            if !tail.is_empty() {
+                let mut acc = [0u128; BITS];
+                let (groups, rem) = tail.as_chunks::<32>();
+                for (g, group) in groups.iter().enumerate() {
+                    // SAFETY: `group` holds 32 f32s.
+                    let planes = unsafe {
+                        quantize_32_planes_avx2::<BITS>(
+                            group.as_ptr(),
+                            v_min,
+                            v_delta,
+                            v_bias,
+                            perm,
+                        )
+                    };
+                    let shift = g * 32;
+                    for b in 0..BITS {
+                        acc[b] |= u128::from(planes[b]) << shift;
+                    }
+                }
+                let base_bit = groups.len() * 32;
+                for (sub_idx, sub) in rem.chunks(8).enumerate() {
+                    let mut q = [0u8; 8];
+                    for (dst, &val) in q.iter_mut().zip(sub) {
+                        *dst = quantize_scalar_u8(val, min, delta);
+                    }
+                    let planes = transpose_8x8(q);
+                    let shift = base_bit + sub_idx * 8;
+                    for b in 0..BITS {
+                        acc[b] |= u128::from(planes[b]) << shift;
+                    }
+                }
+                let base = chunks.len() * BITS;
+                out[base..base + BITS].copy_from_slice(&acc);
+            }
+        }
+
+        /// # Safety
+        /// CPU must support SSE2; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "sse2")]
+        pub(in super::super) unsafe fn encode_scalar_query_u128_sse2<const BITS: usize>(
+            query: &[f32],
+            min: f32,
+            delta: f32,
+            out: &mut [u128],
+        ) {
+            let v_min = _mm_set1_ps(min);
+            let v_delta = _mm_set1_ps(delta);
+            let v_bias = _mm_set1_ps(ROUND_HALF_AWAY_BIAS);
+
+            let (chunks, tail) = query.as_chunks::<128>();
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
+                let ptr = chunk.as_ptr();
+                let mut acc = [0u128; BITS];
+                for g in 0..8 {
+                    // SAFETY: `chunk` holds 128 f32s.
+                    let planes = unsafe {
+                        quantize_16_planes_sse2::<BITS>(ptr.add(g * 16), v_min, v_delta, v_bias)
+                    };
+                    let shift = g * 16;
+                    for b in 0..BITS {
+                        acc[b] |= u128::from(planes[b]) << shift;
+                    }
+                }
+                out[chunk_idx * BITS..(chunk_idx + 1) * BITS].copy_from_slice(&acc);
+            }
+
+            if !tail.is_empty() {
+                let mut acc = [0u128; BITS];
+                let (groups, rem) = tail.as_chunks::<16>();
+                for (g, group) in groups.iter().enumerate() {
+                    // SAFETY: `group` holds 16 f32s.
+                    let planes = unsafe {
+                        quantize_16_planes_sse2::<BITS>(group.as_ptr(), v_min, v_delta, v_bias)
+                    };
+                    let shift = g * 16;
+                    for b in 0..BITS {
+                        acc[b] |= u128::from(planes[b]) << shift;
+                    }
+                }
+                let base_bit = groups.len() * 16;
+                for (sub_idx, sub) in rem.chunks(8).enumerate() {
+                    let mut q = [0u8; 8];
+                    for (dst, &val) in q.iter_mut().zip(sub) {
+                        *dst = quantize_scalar_u8(val, min, delta);
+                    }
+                    let planes = transpose_8x8(q);
+                    let shift = base_bit + sub_idx * 8;
+                    for b in 0..BITS {
+                        acc[b] |= u128::from(planes[b]) << shift;
+                    }
+                }
+                let base = chunks.len() * BITS;
+                out[base..base + BITS].copy_from_slice(&acc);
+            }
+        }
+
+        /// # Safety
+        /// CPU must support AVX2; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "avx2")]
+        pub(in super::super) unsafe fn encode_scalar_query_u8_avx2<const BITS: usize>(
+            query: &[f32],
+            min: f32,
+            delta: f32,
+            out: &mut [u8],
+        ) {
+            let v_min = _mm256_set1_ps(min);
+            let v_delta = _mm256_set1_ps(delta);
+            let v_bias = _mm256_set1_ps(ROUND_HALF_AWAY_BIAS);
+            let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+            let (groups, rem) = query.as_chunks::<32>();
+            for (g, group) in groups.iter().enumerate() {
+                // SAFETY: `group` holds 32 f32s.
+                let planes = unsafe {
+                    quantize_32_planes_avx2::<BITS>(group.as_ptr(), v_min, v_delta, v_bias, perm)
+                };
+                let dst = &mut out[g * 4 * BITS..(g + 1) * 4 * BITS];
+                for (b, &plane) in planes.iter().enumerate() {
+                    let [b0, b1, b2, b3] = plane.to_le_bytes();
+                    dst[b] = b0;
+                    dst[BITS + b] = b1;
+                    dst[2 * BITS + b] = b2;
+                    dst[3 * BITS + b] = b3;
+                }
+            }
+            if !rem.is_empty() {
+                encode_scalar_query_u8_swar(
+                    rem,
+                    BITS,
+                    min,
+                    delta,
+                    &mut out[groups.len() * 4 * BITS..],
+                );
+            }
+        }
+
+        /// # Safety
+        /// CPU must support SSE2; `BITS` must be 1, 2, 4, or 8.
+        #[target_feature(enable = "sse2")]
+        pub(in super::super) unsafe fn encode_scalar_query_u8_sse2<const BITS: usize>(
+            query: &[f32],
+            min: f32,
+            delta: f32,
+            out: &mut [u8],
+        ) {
+            let v_min = _mm_set1_ps(min);
+            let v_delta = _mm_set1_ps(delta);
+            let v_bias = _mm_set1_ps(ROUND_HALF_AWAY_BIAS);
+
+            let (groups, rem) = query.as_chunks::<16>();
+            for (g, group) in groups.iter().enumerate() {
+                // SAFETY: `group` holds 16 f32s.
+                let planes = unsafe {
+                    quantize_16_planes_sse2::<BITS>(group.as_ptr(), v_min, v_delta, v_bias)
+                };
+                let dst = &mut out[g * 2 * BITS..(g + 1) * 2 * BITS];
+                for (b, &plane) in planes.iter().enumerate() {
+                    let [b0, b1] = plane.to_le_bytes();
+                    dst[b] = b0;
+                    dst[BITS + b] = b1;
+                }
+            }
+            if !rem.is_empty() {
+                encode_scalar_query_u8_swar(
+                    rem,
+                    BITS,
+                    min,
+                    delta,
+                    &mut out[groups.len() * 2 * BITS..],
+                );
+            }
+        }
+    }
 }
 
 /// The score of two vectors from the number of their differing bits: the last step of
@@ -1608,6 +2462,377 @@ mod tests {
                 actual, expected,
                 "random mismatch for neon uint64 count={count}",
             );
+        }
+    }
+
+    /// Reference implementation of `_encode_scalar_query_vector` before SIMD/SWAR optimization.
+    fn reference_encode_scalar_query<T: BitsStoreType>(query: &[f32], bits_count: usize) -> Vec<T> {
+        let encoded_query_size = T::get_storage_size(query.len().max(1)) * bits_count;
+        let mut encoded_query: Vec<T> = vec![Default::default(); encoded_query_size];
+
+        let max_abs_value = query.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        let (min, max) = (-max_abs_value, max_abs_value);
+
+        let ranges = (1usize << bits_count) - 1;
+        let delta = (max - min) / ranges as f32;
+
+        let storage_bits_count = std::mem::size_of::<T>() * u8::BITS as usize;
+        for (chunk_index, chunk) in query.chunks(storage_bits_count).enumerate() {
+            for (shift, value) in chunk.iter().enumerate() {
+                let shifted_value = value - min;
+                let delted_value = if delta > f32::EPSILON {
+                    shifted_value / delta
+                } else {
+                    0.0
+                };
+                let rounded_value = delted_value.round() as usize;
+                let quantized = rounded_value % (ranges + 1);
+                let quantized = T::from_usize(quantized).unwrap_or_default();
+                for b in 0..bits_count {
+                    let bit_value = ((quantized >> b) & T::one()) << shift;
+                    encoded_query[bits_count * chunk_index + b] |= bit_value;
+                }
+            }
+        }
+        encoded_query
+    }
+
+    /// Checks all available backends (public dispatch, SWAR, and x86 SSE2/AVX2) against `expected`.
+    fn assert_all_scalar_backends_match_u128(query: &[f32], bits_count: usize, expected: &[u128]) {
+        let actual = EncodedVectorsBin::<u128, crate::encoded_storage::TestEncodedStorage>::_encode_scalar_query_vector(
+            query, bits_count,
+        )
+        .encoded_vector;
+        assert_eq!(
+            actual,
+            expected,
+            "u128 dispatch mismatch (len={}, bits={bits_count})",
+            query.len(),
+        );
+
+        let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        let (min, max) = (-max_abs, max_abs);
+        let ranges = (1usize << bits_count) - 1;
+        let delta = (max - min) / ranges as f32;
+        if query.is_empty() || !(delta > f32::EPSILON && delta.is_finite()) {
+            return;
+        }
+
+        let mut swar = vec![0u128; expected.len()];
+        encode_simd::encode_scalar_query_u128_swar(query, bits_count, min, delta, &mut swar);
+        assert_eq!(
+            swar,
+            expected,
+            "u128 SWAR mismatch (len={}, bits={bits_count})",
+            query.len(),
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        if matches!(bits_count, 1 | 2 | 4 | 8) {
+            let mut sse = vec![0u128; expected.len()];
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe {
+                match bits_count {
+                    1 => encode_simd::x86::encode_scalar_query_u128_sse2::<1>(
+                        query, min, delta, &mut sse,
+                    ),
+                    2 => encode_simd::x86::encode_scalar_query_u128_sse2::<2>(
+                        query, min, delta, &mut sse,
+                    ),
+                    4 => encode_simd::x86::encode_scalar_query_u128_sse2::<4>(
+                        query, min, delta, &mut sse,
+                    ),
+                    8 => encode_simd::x86::encode_scalar_query_u128_sse2::<8>(
+                        query, min, delta, &mut sse,
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                sse,
+                expected,
+                "u128 SSE2 mismatch (len={}, bits={bits_count})",
+                query.len(),
+            );
+            assert_eq!(
+                unsafe { encode_simd::x86::max_abs_sse2(query) }.to_bits(),
+                max_abs.to_bits(),
+            );
+            if is_x86_feature_detected!("avx2") {
+                assert_eq!(
+                    unsafe { encode_simd::x86::max_abs_avx2(query) }.to_bits(),
+                    max_abs.to_bits(),
+                );
+            }
+        }
+    }
+
+    fn assert_all_scalar_backends_match_u8(query: &[f32], bits_count: usize, expected: &[u8]) {
+        let actual = EncodedVectorsBin::<u8, crate::encoded_storage::TestEncodedStorage>::_encode_scalar_query_vector(
+            query, bits_count,
+        )
+        .encoded_vector;
+        assert_eq!(
+            actual,
+            expected,
+            "u8 dispatch mismatch (len={}, bits={bits_count})",
+            query.len(),
+        );
+
+        let max_abs = query.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        let (min, max) = (-max_abs, max_abs);
+        let ranges = (1usize << bits_count) - 1;
+        let delta = (max - min) / ranges as f32;
+        if query.is_empty() || !(delta > f32::EPSILON && delta.is_finite()) {
+            return;
+        }
+
+        let mut swar = vec![0u8; expected.len()];
+        encode_simd::encode_scalar_query_u8_swar(query, bits_count, min, delta, &mut swar);
+        assert_eq!(
+            swar,
+            expected,
+            "u8 SWAR mismatch (len={}, bits={bits_count})",
+            query.len(),
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        if matches!(bits_count, 1 | 2 | 4 | 8) {
+            let mut sse = vec![0u8; expected.len()];
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe {
+                match bits_count {
+                    1 => encode_simd::x86::encode_scalar_query_u8_sse2::<1>(
+                        query, min, delta, &mut sse,
+                    ),
+                    2 => encode_simd::x86::encode_scalar_query_u8_sse2::<2>(
+                        query, min, delta, &mut sse,
+                    ),
+                    4 => encode_simd::x86::encode_scalar_query_u8_sse2::<4>(
+                        query, min, delta, &mut sse,
+                    ),
+                    8 => encode_simd::x86::encode_scalar_query_u8_sse2::<8>(
+                        query, min, delta, &mut sse,
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                sse,
+                expected,
+                "u8 SSE2 mismatch (len={}, bits={bits_count})",
+                query.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_round_half_away_bias_matches_f32_round() {
+        for k in 0u32..=255 {
+            let half = k as f32 + 0.5;
+            let bits = half.to_bits();
+            for offset in -8i32..=8 {
+                let x = f32::from_bits(bits.wrapping_add_signed(offset));
+                if x >= 0.0 {
+                    let expected = x.round() as u8;
+                    let actual = (x + encode_simd::ROUND_HALF_AWAY_BIAS) as u8;
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "rounding mismatch at x={x} (bits=0x{:08x})",
+                        x.to_bits(),
+                    );
+                }
+            }
+        }
+        assert_eq!(encode_simd::quantize_scalar_u8(f32::NAN, -1.0, 0.1), 0);
+        assert_eq!((0.0_f32 + encode_simd::ROUND_HALF_AWAY_BIAS) as u8, 0);
+        assert_eq!((-0.0_f32 + encode_simd::ROUND_HALF_AWAY_BIAS) as u8, 0);
+    }
+
+    #[test]
+    fn test_scalar_query_encode_edge_cases() {
+        let dims = [
+            0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+            384, 768, 1536, 3072,
+        ];
+        for &dim in &dims {
+            let edge_vectors: Vec<Vec<f32>> = vec![
+                vec![0.0; dim],
+                vec![-0.0; dim],
+                vec![1.0; dim],
+                vec![-1.0; dim],
+                vec![f32::MIN_POSITIVE; dim],
+                vec![1e-9; dim],
+                vec![f32::MAX; dim],
+                vec![f32::MAX / 2.0; dim],
+                vec![f32::MAX / 4.0; dim],
+                vec![-f32::MAX / 4.0; dim],
+                (0..dim)
+                    .map(|i| match i % 7 {
+                        0 => -1.0,
+                        1 => 1.0,
+                        2 => 0.0,
+                        3 => -0.0,
+                        4 => f32::NAN,
+                        5 => f32::MIN_POSITIVE,
+                        _ => -f32::MIN_POSITIVE,
+                    })
+                    .collect(),
+                (0..dim)
+                    .map(|i| if i == 0 { f32::INFINITY } else { 0.5 })
+                    .collect(),
+                (0..dim)
+                    .map(|i| if i == 0 { f32::NEG_INFINITY } else { -0.5 })
+                    .collect(),
+                // Explicitly hit exact half-integer and `0.49999997` boundaries for 4-bit/8-bit.
+                (0..dim)
+                    .map(|i| {
+                        let max_v = 15.0_f32;
+                        if i == 0 {
+                            max_v
+                        } else if i % 3 == 0 {
+                            -max_v + 2.0 * encode_simd::ROUND_HALF_AWAY_BIAS
+                        } else if i % 3 == 1 {
+                            -max_v + 1.0
+                        } else {
+                            -max_v + ((i % 30) as f32)
+                        }
+                    })
+                    .collect(),
+            ];
+
+            for query in &edge_vectors {
+                for bits_count in [1, 2, 3, 4, 5, 6, 7, 8] {
+                    let expected_u128 = reference_encode_scalar_query::<u128>(query, bits_count);
+                    assert_all_scalar_backends_match_u128(query, bits_count, &expected_u128);
+                    let expected_u8 = reference_encode_scalar_query::<u8>(query, bits_count);
+                    assert_all_scalar_backends_match_u8(query, bits_count, &expected_u8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_scalar_query_encode_fuzz_matches_reference() {
+        let mut rng = StdRng::seed_from_u64(0xB17E_5C41);
+        let special = [
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::EPSILON,
+            -f32::EPSILON,
+            0.5,
+            -0.5,
+            encode_simd::ROUND_HALF_AWAY_BIAS,
+            -encode_simd::ROUND_HALF_AWAY_BIAS,
+        ];
+        let fixed_dims = [
+            1, 7, 15, 31, 32, 33, 63, 64, 127, 128, 129, 384, 768, 1536, 3072,
+        ];
+
+        // 10,000+ randomized vectors across dims, distributions, bits_count, and u128/u8.
+        let mut checked = 0usize;
+        for trial in 0..2560usize {
+            let dim = if trial < fixed_dims.len() * 16 {
+                fixed_dims[trial % fixed_dims.len()]
+            } else {
+                rng.random_range(1..=400)
+            };
+            let mode = trial % 4;
+            let scale = match mode {
+                0 => 1.0,
+                1 => 1e-4,
+                2 => 1e4,
+                _ => 10.0,
+            };
+            let query: Vec<f32> = (0..dim)
+                .map(|_| {
+                    if mode == 3 && rng.random_range(0..16) == 0 {
+                        special[rng.random_range(0..special.len())]
+                    } else {
+                        rng.random_range(-scale..scale)
+                    }
+                })
+                .collect();
+
+            for bits_count in [1, 2, 4, 8] {
+                let expected_u128 = reference_encode_scalar_query::<u128>(&query, bits_count);
+                assert_all_scalar_backends_match_u128(&query, bits_count, &expected_u128);
+                let expected_u8 = reference_encode_scalar_query::<u8>(&query, bits_count);
+                assert_all_scalar_backends_match_u8(&query, bits_count, &expected_u8);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10_000);
+    }
+
+    #[test]
+    fn test_encode_one_bit_all_backends_match_reference() {
+        let mut rng = StdRng::seed_from_u64(0x1B17_C0DE);
+        let special = [
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+        ];
+        for dim in [
+            0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 384, 768, 1536, 3072,
+        ] {
+            for trial in 0..8 {
+                let vector: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        if trial % 2 == 0 && rng.random_range(0..4) == 0 {
+                            special[rng.random_range(0..special.len())]
+                        } else {
+                            rng.random_range(-1.0..1.0)
+                        }
+                    })
+                    .collect();
+
+                let expected_bits = reference_bits(&vector, &None, Encoding::OneBit);
+
+                let u128_len = u128::get_storage_size(dim.max(1));
+                let mut ref_u128 = vec![0u128; u128_len];
+                for (i, &bit) in expected_bits.iter().enumerate() {
+                    ref_u128[i / 128] |= u128::from(bit) << (i % 128);
+                }
+                let encoded_u128 =
+                    EncodedBinVector::<u128>::encode(&vector, &None, Encoding::OneBit);
+                assert_eq!(encoded_u128.encoded_vector, ref_u128);
+
+                let mut scalar_u128 = vec![0u128; u128_len];
+                encode_simd::encode_one_bit_u128_scalar(&vector, &mut scalar_u128);
+                assert_eq!(scalar_u128, ref_u128);
+
+                let u8_len = u8::get_storage_size(dim.max(1));
+                let mut ref_u8 = vec![0u8; u8_len];
+                for (i, &bit) in expected_bits.iter().enumerate() {
+                    ref_u8[i / 8] |= u8::from(bit) << (i % 8);
+                }
+                let encoded_u8 = EncodedBinVector::<u8>::encode(&vector, &None, Encoding::OneBit);
+                assert_eq!(encoded_u8.encoded_vector, ref_u8);
+
+                let mut scalar_u8 = vec![0u8; u8_len];
+                encode_simd::encode_one_bit_u8_scalar(&vector, &mut scalar_u8);
+                assert_eq!(scalar_u8, ref_u8);
+
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut sse_u128 = vec![0u128; u128_len];
+                    unsafe { encode_simd::x86::encode_one_bit_u128_sse2(&vector, &mut sse_u128) };
+                    assert_eq!(sse_u128, ref_u128);
+
+                    let mut sse_u8 = vec![0u8; u8_len];
+                    unsafe { encode_simd::x86::encode_one_bit_u8_sse2(&vector, &mut sse_u8) };
+                    assert_eq!(sse_u8, ref_u8);
+                }
+            }
         }
     }
 }

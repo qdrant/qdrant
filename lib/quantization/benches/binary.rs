@@ -5,11 +5,12 @@ use std::sync::atomic::AtomicBool;
 
 use common::ambient;
 use common::typelevel::True;
-use criterion::{Criterion, criterion_group, criterion_main};
-use quantization::encoded_storage::TestEncodedStorageBuilder;
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use quantization::encoded_storage::{EncodedStorageBuilder, TestEncodedStorageBuilder};
 use quantization::encoded_vectors::{DistanceType, EncodedVectors, VectorParameters};
 use quantization::encoded_vectors_binary::{
-    self, EncodedQueryBQ, EncodedVectorsBin, Encoding, QueryEncoding,
+    self, BinaryParameters, BitsStoreType, EncodedQueryBQ, EncodedVectorsBin, Encoding,
+    QueryEncoding,
 };
 use rand::{RngExt, SeedableRng};
 
@@ -297,10 +298,64 @@ fn binary_scalar_query_bench_impl(c: &mut Criterion) {
     });
 }
 
+fn bench_query_encode_for<T: BitsStoreType>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    store_label: &str,
+    dims: &[usize],
+) {
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(42);
+    for &dim in dims {
+        let query: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let quantized_vector_size = encoded_vectors_binary::get_quantized_vector_size_from_params::<
+            T,
+        >(dim, Encoding::OneBit);
+        for (enc_label, query_encoding) in [
+            ("1bit", QueryEncoding::SameAsStorage),
+            ("scalar4", QueryEncoding::Scalar4bits),
+            ("scalar8", QueryEncoding::Scalar8bits),
+        ] {
+            let storage = TestEncodedStorageBuilder::new(None, quantized_vector_size)
+                .build()
+                .unwrap();
+            let encoded = EncodedVectorsBin::<T, _>::from_parameters(
+                storage,
+                VectorParameters {
+                    dim,
+                    deprecated_count: None,
+                    distance_type: DistanceType::Dot,
+                    invert: false,
+                },
+                BinaryParameters {
+                    encoding: Encoding::OneBit,
+                    query_encoding,
+                    vector_stats: None,
+                },
+            )
+            .unwrap();
+
+            group.bench_with_input(
+                BenchmarkId::new(format!("{store_label}/{enc_label}"), dim),
+                &query,
+                |b, q| {
+                    b.iter(|| black_box(encoded.encode_query(black_box(q))));
+                },
+            );
+        }
+    }
+}
+
+fn binary_query_encode_bench(c: &mut Criterion) {
+    let mut group = c.benchmark_group("binary_query_encode");
+    let dims = [128, 384, 768, 1536, 3072];
+    bench_query_encode_for::<u128>(&mut group, "u128", &dims);
+    bench_query_encode_for::<u8>(&mut group, "u8", &[128, 1536]);
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(10);
-    targets = binary_bench, binary_scalar_query_bench_impl
+    targets = binary_bench, binary_scalar_query_bench_impl, binary_query_encode_bench
 }
 
 criterion_main!(benches);
