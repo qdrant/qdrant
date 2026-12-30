@@ -391,7 +391,22 @@ impl Collection {
                             .flatten()
                             .map(|w| w.into_inner())
                             .collect::<Vec<_>>();
-                        score_fusion(intermediates, ScoreFusion::dbsf_weighted(weights))
+                        // A prefetch scored by a distance ranks its smaller scores first
+                        let collection_params = self.collection_config.read().await.params.clone();
+                        let source_orders = prefetches
+                            .iter()
+                            .map(|prefetch| {
+                                shard_query::query_result_order(
+                                    prefetch.query.as_ref(),
+                                    &collection_params,
+                                )
+                                .map(|order| order.unwrap_or(Order::LargeBetter))
+                            })
+                            .collect::<CollectionResult<Vec<_>>>()?;
+                        score_fusion(
+                            intermediates,
+                            ScoreFusion::dbsf_weighted(weights).with_source_orders(source_orders),
+                        )
                     }
                 };
                 if let Some(&score_threshold) = score_threshold.as_ref() {
