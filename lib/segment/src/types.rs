@@ -470,13 +470,19 @@ pub struct PointAtOffset {
 impl Eq for ScoredPoint {}
 
 impl Ord for ScoredPoint {
-    /// Compare two scored points by score, unless they have `order_value`, in that case compare by `order_value`.
+    /// Compare two scored points by score, unless they have `order_value`, in that case compare by
+    /// `order_value`. Equal scores (or order values) fall back to point id so result order does not
+    /// depend on HashMap / FuturesUnordered completion order.
     fn cmp(&self, other: &Self) -> Ordering {
         match (&self.order_value, &other.order_value) {
-            (None, None) => OrderedFloat(self.score).cmp(&OrderedFloat(other.score)),
+            (None, None) => OrderedFloat(self.score)
+                .cmp(&OrderedFloat(other.score))
+                .then_with(|| self.id.cmp(&other.id)),
             (Some(_), None) => Ordering::Greater,
             (None, Some(_)) => Ordering::Less,
-            (Some(self_order), Some(other_order)) => self_order.cmp(other_order),
+            (Some(self_order), Some(other_order)) => {
+                self_order.cmp(other_order).then_with(|| self.id.cmp(&other.id))
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 
 use ahash::AHashMap;
 use itertools::Either;
+
 use ordered_float::OrderedFloat;
 
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -50,7 +51,7 @@ fn position_score(position: usize, k: usize, weight: f32) -> f32 {
 ///   If None, all sources are weighted equally (weight = 1.0).
 ///
 /// The output is a single sorted list of ScoredPoint.
-/// Does not break ties.
+/// Score ties are broken by point id (`ScoredPointTies`) so fused ranking is repeatable.
 pub fn rrf_scoring(
     responses: Vec<Vec<ScoredPoint>>,
     k: usize,
@@ -90,9 +91,12 @@ pub fn rrf_scoring(
     }
 
     let mut scores: Vec<_> = points_by_id.into_values().collect();
+    // Fused `score` is the ranking key. Do not use `ScoredPoint`/`ScoredPointTies`
+    // here: those prefer `order_value` from order-by prefetches over the RRF score.
     scores.sort_unstable_by(|a, b| {
-        // sort by score descending
-        OrderedFloat(b.score).cmp(&OrderedFloat(a.score))
+        OrderedFloat(b.score)
+            .cmp(&OrderedFloat(a.score))
+            .then_with(|| b.id.cmp(&a.id))
     });
 
     Ok(scores)
@@ -104,6 +108,10 @@ mod tests {
     use crate::types::ScoredPoint;
 
     fn make_scored_point(id: u64, score: f32) -> ScoredPoint {
+        make_scored_point_with_order(id, score, None)
+    }
+
+    fn make_scored_point_with_order(id: u64, score: f32, order_value: Option<i64>) -> ScoredPoint {
         ScoredPoint {
             id: id.into(),
             version: 0,
@@ -111,10 +119,38 @@ mod tests {
             payload: None,
             vector: None,
             shard_key: None,
-            order_value: None,
+            order_value: order_value.map(Into::into),
             location: None,
             prefetch: None,
         }
+    }
+
+    #[test]
+    fn test_rrf_scoring_breaks_equal_scores_by_point_id() {
+        // Same rank in different sources → identical RRF scores. HashMap iteration order
+        // used to shuffle them, which then changed later fusion when this list is an input.
+        let responses = vec![
+            vec![make_scored_point(10, 0.9)],
+            vec![make_scored_point(2, 0.9)],
+        ];
+        let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
+        assert_eq!(scored_points.len(), 2);
+        assert_eq!(scored_points[0].score, scored_points[1].score);
+        assert_eq!(scored_points[0].id, 10.into());
+        assert_eq!(scored_points[1].id, 2.into());
+    }
+
+    #[test]
+    fn test_rrf_scoring_ignores_prefetch_order_value() {
+        // Order-by prefetches keep `order_value`. Fusion must still rank by RRF score.
+        let responses = vec![vec![
+            make_scored_point_with_order(1, 0.9, Some(1)),
+            make_scored_point_with_order(2, 0.8, Some(2)),
+        ]];
+        let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
+        assert_eq!(scored_points[0].id, 1.into());
+        assert!(scored_points[0].score > scored_points[1].score);
+        assert_eq!(scored_points[1].id, 2.into());
     }
 
     #[test]
@@ -153,11 +189,9 @@ mod tests {
         let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
         assert_eq!(scored_points.len(), 4);
         // assert that the list is sorted
-        assert!(
-            scored_points
-                .array_windows()
-                .all(|[a, b]| a.score >= b.score),
-        );
+        assert!(scored_points
+            .array_windows()
+            .all(|[a, b]| a.score >= b.score),);
 
         assert_eq!(scored_points.len(), 4);
         assert_eq!(scored_points[0].id, 1.into());

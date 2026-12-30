@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use segment::types::ScoredPoint;
+use segment::types::{Order, ScoredPoint};
 use shard::common::stopping_guard::StoppingGuard;
 use shard::query::query_enum::QueryEnum;
 use shard::search::CoreSearchRequestBatch;
@@ -162,30 +162,49 @@ impl LocalShard {
             .zip(distances)
             .map(|((vector_res, req), distance)| {
                 let distance = distance.unwrap();
-                let processed_res = vector_res.into_iter().map(|mut scored_point| {
-                    match req.query {
-                        QueryEnum::Nearest(_) => {
-                            scored_point.score = distance.postprocess_score(scored_point.score);
+                let mut processed_res: Vec<_> = vector_res
+                    .into_iter()
+                    .map(|mut scored_point| {
+                        match req.query {
+                            QueryEnum::Nearest(_) => {
+                                scored_point.score = distance.postprocess_score(scored_point.score);
+                            }
+                            // Don't post-process if we are dealing with custom scoring
+                            QueryEnum::RecommendBestScore(_)
+                            | QueryEnum::RecommendSumScores(_)
+                            | QueryEnum::Discover(_)
+                            | QueryEnum::Context(_)
+                            | QueryEnum::FeedbackNaive(_) => {}
+                        };
+                        scored_point
+                    })
+                    .collect();
+
+                // Segment search ranks by similarity (larger-better), so equal-score ties
+                // come out in descending ID order. Euclidean/Manhattan then rewrite the
+                // scores to distances without reordering. Collection merge for
+                // `SmallBetter` expects ascending ID among equal distances.
+                if matches!(req.query, QueryEnum::Nearest(_)) {
+                    match req.query.score_order(distance) {
+                        Order::LargeBetter => {
+                            processed_res.sort_unstable_by(|a, b| b.cmp(a));
                         }
-                        // Don't post-process if we are dealing with custom scoring
-                        QueryEnum::RecommendBestScore(_)
-                        | QueryEnum::RecommendSumScores(_)
-                        | QueryEnum::Discover(_)
-                        | QueryEnum::Context(_)
-                        | QueryEnum::FeedbackNaive(_) => {}
-                    };
-                    scored_point
-                });
+                        Order::SmallBetter => {
+                            processed_res.sort_unstable_by(|a, b| a.cmp(b));
+                        }
+                    }
+                }
 
                 if let Some(threshold) = req.score_threshold {
                     let order = req.query.score_order(distance);
                     processed_res
+                        .into_iter()
                         .take_while(|scored_point| {
                             order.check_threshold(scored_point.score, threshold)
                         })
                         .collect()
                 } else {
-                    processed_res.collect()
+                    processed_res
                 }
             })
             .collect();
