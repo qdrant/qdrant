@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::Future;
 use itertools::Itertools;
+use segment::types::PointIdType;
+use shard::retrieve::record_internal::RecordInternal;
 
 use super::group_by::{GroupRequest, group_by};
 use crate::collection::Collection;
@@ -113,7 +116,7 @@ where
             let timeout = self
                 .timeout
                 .map(|timeout| timeout.saturating_sub(start.elapsed()));
-            let mut lookups = {
+            let lookups = {
                 let pseudo_ids = groups
                     .iter()
                     .map(|group| group.id.clone())
@@ -132,14 +135,68 @@ where
                 .await?
             };
 
-            // Put the lookups in their respective groups
-            groups.iter_mut().for_each(|group| {
-                group.lookup = lookups
-                    .remove(&PseudoId::from(group.id.clone()))
-                    .map(api::rest::Record::from);
-            });
+            // Parse the group key the same way `lookup_ids` did. UUID case,
+            // hyphens, and `urn:uuid:` then match the stored point id.
+            attach_lookups(&mut groups, lookups);
         }
 
         Ok(groups)
+    }
+}
+
+/// Attach looked-up points to groups, matching each group key by its parsed point id.
+fn attach_lookups(groups: &mut [PointGroup], mut lookups: HashMap<PointIdType, RecordInternal>) {
+    for group in groups {
+        group.lookup = PointIdType::try_from(PseudoId::from(group.id.clone()))
+            .ok()
+            .and_then(|id| lookups.remove(&id))
+            .map(api::rest::Record::from);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use segment::data_types::groups::GroupId;
+    use segment::types::PointIdType;
+    use shard::retrieve::record_internal::RecordInternal;
+
+    use super::attach_lookups;
+    use crate::lookup::types::PseudoId;
+    use crate::operations::types::PointGroup;
+
+    fn lookup_for_key(
+        lookups: &HashMap<PointIdType, RecordInternal>,
+        group_key: &str,
+    ) -> Option<api::rest::Record> {
+        let mut groups = vec![PointGroup {
+            hits: vec![],
+            id: GroupId::from(group_key),
+            lookup: None,
+        }];
+        attach_lookups(&mut groups, lookups.clone());
+        groups.pop().unwrap().lookup
+    }
+
+    #[test]
+    fn uppercase_uuid_group_key_finds_same_point_as_lowercase() {
+        let lowercase = "550e8400-e29b-41d4-a716-446655440000";
+        let uppercase = "550E8400-E29B-41D4-A716-446655440000";
+        let point_id = PointIdType::try_from(PseudoId::from(lowercase)).unwrap();
+
+        // The string form of a stored UUID is lowercase, which is why a raw
+        // group-key lookup misses an uppercase key.
+        assert_ne!(PseudoId::from(uppercase), PseudoId::from(point_id));
+
+        let lookups = HashMap::from([(point_id, RecordInternal::new_empty(point_id))]);
+
+        let from_upper = lookup_for_key(&lookups, uppercase)
+            .expect("uppercase UUID group key should find the point");
+        let from_lower = lookup_for_key(&lookups, lowercase)
+            .expect("lowercase UUID group key should find the point");
+
+        assert_eq!(from_upper.id, from_lower.id);
+        assert_eq!(from_upper.id, point_id);
     }
 }
