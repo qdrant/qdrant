@@ -993,6 +993,78 @@ fn create_field_index_flushes_cow_destinations_before_source() {
     );
 }
 
+/// Creating a payload index on a segment that never held a point skips the pre-build flush, see
+/// <https://github.com/qdrant/qdrant/issues/11617>.
+///
+/// Points written after the index are still pending when we crash. The index config is durable by
+/// then, so replaying the WAL must index these points again, even though the replayed
+/// `CreateFieldIndex` is a no-op.
+#[test]
+fn create_field_index_on_empty_segment_skips_flush_and_survives_crash() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+    let key: PayloadKeyType = "city".parse().unwrap();
+    let schema = PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword);
+    let payload: segment::types::Payload = payload_json! {"city": "Berlin"};
+    let vector = [1.0, 0.0, 0.0, 0.0];
+
+    let seg = empty_segment(dir.path());
+    let segment_path = seg.segment_path.clone();
+    let persisted_before = seg.persistent_version();
+
+    let mut holder = SegmentHolder::default();
+    let segment_id = holder.add_new(seg);
+
+    create_field_index(&holder, 10, &key, Some(&schema)).unwrap();
+
+    {
+        let segment = holder.get(segment_id).unwrap().get();
+        let mut segment = segment.write();
+        assert!(segment.get_indexed_fields().contains_key(&key));
+        assert_eq!(
+            segment.persistent_version(),
+            persisted_before,
+            "an empty segment must not be flushed before building the index",
+        );
+
+        segment
+            .upsert_point(11, 1.into(), only_default_vector(&vector))
+            .unwrap();
+        segment.set_payload(12, 1.into(), &payload, &None).unwrap();
+    }
+
+    // Simulated crash: dropped without any flush after the ops.
+    drop(holder);
+
+    let mut segment = load_segment(
+        &segment_path,
+        Uuid::nil(),
+        None,
+        &AtomicBool::new(false),
+        false,
+    )
+    .expect("segment must load after simulated crash");
+    assert!(segment.get_indexed_fields().contains_key(&key));
+
+    // WAL replay
+    segment.create_field_index(10, &key, Some(&schema)).unwrap();
+    segment
+        .upsert_point(11, 1.into(), only_default_vector(&vector))
+        .unwrap();
+    segment.set_payload(12, 1.into(), &payload, &None).unwrap();
+
+    let hits = segment
+        .read_filtered(
+            None,
+            None,
+            Some(&city_filter("Berlin")),
+            &AtomicBool::new(false),
+            DeferredBehavior::VisibleOnly,
+        )
+        .unwrap();
+    assert_eq!(hits, vec![1.into()]);
+}
+
 /// One update operation is applied to a segment in several separately locked steps, and a flush
 /// pass can land in any of the gaps. `set_payload` walks its points in chunks of
 /// [`PAYLOAD_OP_BATCH_SIZE`], each chunk taking the segment write lock on its own, so a
