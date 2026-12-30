@@ -263,6 +263,20 @@ fn sphere_neighbor(hash: GeoHash, direction: Direction) -> Result<GeoHash, Geoha
 }
 
 pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    // The geohash encoder folds longitude 180 into the cells at -180 and latitude 90
+    // into the cells at -90. Query covers already step inside those edges. Indexed
+    // points have to use the same cells, or a point at the north pole is stored in a
+    // south-pole cell and a radius query centered on it misses the point.
+    let lon = if lon == LON_RANGE.end {
+        lon - COORD_EPS
+    } else {
+        lon
+    };
+    let lat = if lat == LAT_RANGE.end {
+        lat - COORD_EPS
+    } else {
+        lat
+    };
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
 }
@@ -1094,6 +1108,31 @@ mod tests {
             let hashes = circle_hashes(&circle, max_regions).unwrap();
             assert!(hashes.iter().any(|&hash| point_hash.starts_with(hash)));
         }
+    }
+
+    /// A point at latitude 90 is the north pole. Its hash must sit in the cells a small
+    /// radius around that pole searches, not in the south-pole cells the encoder would
+    /// otherwise emit. Regression test for a geo index that returns the point before
+    /// indexing and nothing after.
+    #[test]
+    fn circle_at_north_pole_covers_the_pole() {
+        let point_hash = encode_max_precision(0.0, 90.0).unwrap();
+        let circle = GeoRadius {
+            center: GeoPoint {
+                lon: OrderedFloat(0.0),
+                lat: OrderedFloat(90.0),
+            },
+            radius: OrderedFloat(500.0),
+        };
+        assert!(circle.check_point(&GeoPoint {
+            lon: OrderedFloat(0.0),
+            lat: OrderedFloat(90.0),
+        }));
+        let hashes = circle_hashes(&circle, GeoHash::MAX_LEN).unwrap();
+        assert!(
+            hashes.iter().any(|&hash| point_hash.starts_with(hash)),
+            "pole hash {point_hash} is outside {hashes:?}"
+        );
     }
 
     /// Every point inside a circle must fall into one of the circle's hashes.
