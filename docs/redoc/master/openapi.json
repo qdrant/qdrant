@@ -15487,6 +15487,17 @@
               }
             ]
           },
+          "filter_from": {
+            "description": "Require a match in a filtered collection in addition to the query filter.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FilterFrom"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
           "with_prefetch_scores": {
             "description": "Options for returning the score of each point in every prefetch of the request. Default is false. The scores are returned in the `prefetch` field of each point, in the same shape as the request's `prefetch`.",
             "anyOf": [
@@ -16681,6 +16692,61 @@
           },
           "shard_key": {
             "description": "Specify in which shards to look for the points, if not specified - look in all shards",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShardKeySelector"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          }
+        }
+      },
+      "FilterFrom": {
+        "description": "Restrict a query to points whose payload key matches a value from a filtered collection. Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request. The lookup runs before the query. The two reads do not share a snapshot.",
+        "type": "object",
+        "required": [
+          "collection",
+          "key",
+          "limit"
+        ],
+        "properties": {
+          "collection": {
+            "description": "Name of the collection to read.",
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1
+          },
+          "key": {
+            "description": "Payload key on the points being queried.",
+            "type": "string"
+          },
+          "source_key": {
+            "description": "Payload key to read from the source. Accepts strings, integers and arrays of either. Missing and null values are skipped. If omitted, use source point IDs instead.",
+            "type": "string",
+            "nullable": true
+          },
+          "filter": {
+            "description": "Only use source points matching this filter.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Filter"
+              },
+              {
+                "nullable": true
+              }
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of matching source points. Exceeding the limit fails the request.",
+            "type": "integer",
+            "format": "uint",
+            "maximum": 10000,
+            "minimum": 1
+          },
+          "shard_key": {
+            "description": "Shard keys to read in the source collection. Defaults to all shards.",
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ShardKeySelector"

@@ -3706,6 +3706,28 @@ impl TryFrom<WithLookup> for rest::WithLookup {
     }
 }
 
+impl TryFrom<super::FilterFrom> for rest::FilterFrom {
+    type Error = Status;
+
+    fn try_from(value: super::FilterFrom) -> Result<Self, Self::Error> {
+        Ok(Self {
+            collection: value.collection_name,
+            key: json::json_path_from_proto(&value.key)?,
+            source_key: value
+                .source_key
+                .as_deref()
+                .map(json::json_path_from_proto)
+                .transpose()?,
+            filter: value.filter.map(TryFrom::try_from).transpose()?,
+            limit: value.limit as usize,
+            shard_key: value
+                .shard_key_selector
+                .map(rest::ShardKeySelector::try_from)
+                .transpose()?,
+        })
+    }
+}
+
 impl TryFrom<LookupLocation> for rest::LookupLocation {
     type Error = Status;
     fn try_from(value: LookupLocation) -> Result<Self, Self::Error> {

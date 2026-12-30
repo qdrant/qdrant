@@ -9669,6 +9669,41 @@ pub struct PrefetchQuery {
     #[prost(message, optional, tag = "8")]
     pub lookup_from: ::core::option::Option<LookupLocation>,
 }
+/// Restrict a query to points whose payload key matches a value from a filtered collection.
+/// Across a batch, source limits must sum to at most 10,000 points. The lookup accepts up to
+/// 10,000 non-null values and 1 MiB of key data before deduplication. Exceeding a bound fails the request.
+/// The lookup and the query do not share a snapshot.
+#[allow(clippy::all)]
+#[derive(validator::Validate)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FilterFrom {
+    /// Name of the collection to read.
+    #[prost(string, tag = "1")]
+    #[validate(
+        length(min = 1, max = 255),
+        custom(function = "common::validation::validate_collection_name_legacy")
+    )]
+    pub collection_name: ::prost::alloc::string::String,
+    /// Payload key on the points being queried.
+    #[prost(string, tag = "2")]
+    pub key: ::prost::alloc::string::String,
+    /// Source payload key (strings, integers or arrays of either). Skip missing and null values.
+    /// If omitted, use source point IDs instead.
+    #[prost(string, optional, tag = "3")]
+    pub source_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// Only use source points matching this filter.
+    #[prost(message, optional, tag = "4")]
+    #[validate(nested)]
+    pub filter: ::core::option::Option<Filter>,
+    /// Maximum number of matching source points (1-10000). Exceeding the limit fails the request.
+    #[prost(uint32, tag = "5")]
+    #[validate(range(min = 1, max = 10_000))]
+    pub limit: u32,
+    /// Shard keys to read in the source collection. Defaults to all shards.
+    #[prost(message, optional, tag = "6")]
+    pub shard_key_selector: ::core::option::Option<ShardKeySelector>,
+}
 #[allow(clippy::all)]
 #[derive(validator::Validate)]
 #[derive(serde::Serialize)]
@@ -9737,6 +9772,10 @@ pub struct QueryPoints {
     /// Options for returning the score of each point in every prefetch of the request. Default is false.
     #[prost(message, optional, tag = "16")]
     pub with_prefetch_scores: ::core::option::Option<WithPrefetchScoresSelector>,
+    /// Require a match in a filtered collection in addition to the query filter.
+    #[prost(message, optional, tag = "17")]
+    #[validate(nested)]
+    pub filter_from: ::core::option::Option<FilterFrom>,
 }
 #[allow(clippy::all)]
 #[derive(validator::Validate)]

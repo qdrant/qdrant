@@ -56,6 +56,19 @@ fi
   ]
 }' $QDRANT_HOST qdrant.Points/Upsert
 
+# Resolve the city from the German point, then match it against scalar and array payloads.
+result=$("${docker_grpcurl[@]}" -d '{
+  "collection_name": "test_collection",
+  "filter_from": {
+    "collection_name": "test_collection",
+    "source_key": "city",
+    "key": "city",
+    "filter": {"must": [{"field": {"key": "country", "match": {"keyword": "Germany"}}}]},
+    "limit": 1
+  }
+}' "$QDRANT_HOST" qdrant.Points/Query)
+jq -e '[.result[].id.num] == ["1", "2", "3"]' <<< "$result"
+
 "${docker_grpcurl[@]}" -d '{
   "collection_name": "test_collection",
   "query": {

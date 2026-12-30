@@ -246,6 +246,7 @@ impl From<CollectionQueryGroupsRequest> for GroupRequest {
             with_vector,
             with_payload,
             lookup_from,
+            filter_from: None,
             with_prefetch_scores: WithPrefetchScores::DISABLED,
         };
 

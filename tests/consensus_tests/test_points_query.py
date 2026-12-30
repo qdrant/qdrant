@@ -1,5 +1,6 @@
 import pathlib
 
+from . import fixtures
 from .utils import *
 from .assertions import assert_http_ok
 
@@ -148,6 +149,16 @@ def test_points_query(tmp_path: pathlib.Path):
         })
     assert_http_ok(r_two)
 
+    # Resolve the source on a separate set of shards, then query from every peer.
+    fixtures.create_collection(bootstrap_api_uri, "cities", shard_number=N_SHARDS,
+                               replication_factor=N_REPLICA, sparse_vectors=False)
+    wait_collection_exists_and_active_on_all_peers("cities", peer_api_uris)
+    assert_http_ok(fixtures.upsert_points(bootstrap_api_uri, [
+        {"id": 1, "vector": {}, "payload": {"name": "Berlin", "active": True}},
+        {"id": 2, "vector": {}, "payload": {"name": "London", "active": False}},
+        {"id": 3, "vector": {}, "payload": {"name": "Moscow", "active": True}},
+    ], "cities"))
+
     # a filter to reuse in multiple requests
     filter = {
         "must_not": [
@@ -163,6 +174,23 @@ def test_points_query(tmp_path: pathlib.Path):
     # pairs of requests that should produce the same results
     # each element is ("request path", "extract key", "request body")
     list_of_equivalences = [
+        # A distributed lookup must give the same hits as a literal match-any filter.
+        (
+            ("query", None, {
+                "query": [0.2, 0.1, 0.9, 0.7],
+                "filter": {"must": [{"key": "city", "match": {"any": ["Berlin", "Moscow"]}}]},
+            }),
+            ("query", None, {
+                "query": [0.2, 0.1, 0.9, 0.7],
+                "filter_from": {
+                    "collection": "cities",
+                    "source_key": "name",
+                    "key": "city",
+                    "filter": {"must": [{"key": "active", "match": {"value": True}}]},
+                    "limit": 2,
+                },
+            }),
+        ),
         # nearest search & query with filter
         (
             ("search", None, {
