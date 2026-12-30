@@ -137,6 +137,9 @@ impl Resolve for Vec<Vec<ScoredPoint>> {
     fn resolve(batches: Vec<Self>, condition: ResolveCondition) -> Self {
         // batches: <replica_id, <batch_id, ScoredPoints>>
         // transpose to <batch_id, <replica_id, ScoredPoints>>
+        if batches.is_empty() {
+            return Vec::new();
+        }
 
         let batches = transposed_iter(batches);
 
@@ -150,6 +153,9 @@ impl Resolve for Vec<ShardQueryResponse> {
     fn resolve(batches: Vec<Self>, condition: ResolveCondition) -> Self {
         // batches: <replica_id, <batch_id, ShardQueryResponse>>
         // transpose to <batch_id, <replica_id, ShardQueryResponse>>
+        if batches.is_empty() {
+            return Vec::new();
+        }
 
         let batches = transposed_iter(batches);
 

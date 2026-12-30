@@ -313,6 +313,10 @@ impl Collection {
             )
             .await?;
 
+        if all_shards_results.is_empty() {
+            return Ok(empty_batch_results(requests_batch.len()));
+        }
+
         let results_f = transposed_iter(all_shards_results)
             .zip(requests_batch.iter())
             .map(|(shards_results, request)| async {
@@ -693,6 +697,13 @@ impl Collection {
                 timeout,
             )
             .await?;
+
+        if all_shards_results.is_empty() {
+            return Ok(requests_arc
+                .iter()
+                .map(|request| empty_batch_results(intermediate_query_infos(request).len()))
+                .collect());
+        }
 
         let merged_f = transposed_iter(all_shards_results)
             .zip(requests_arc.iter())
