@@ -90,16 +90,17 @@ fn indexer_can_call_back(settings: &Settings) -> Result<(), &'static str> {
     }
 
     // The indexer reaches the internal port. Without auth there, it could reach Raft too.
-    if settings
+    let api_key_set = settings
         .service
         .api_key
         .as_deref()
-        .is_none_or(str::is_empty)
-        || !settings.service.enforce_internal_auth()
-    {
+        .is_some_and(|key| !key.is_empty())
+        || settings.service.api_key_dir.is_some();
+    if !api_key_set || !settings.service.enforce_internal_auth() {
         return Err(
-            "it requires `service.api_key` and `service.enforce_internal_auth`, so that the \
-             indexer cannot reach other internal services",
+            "it requires `service.api_key` or `service.api_key_dir`, and \
+             `service.enforce_internal_auth`, so that the indexer cannot reach other internal \
+             services",
         );
     }
 
@@ -378,6 +379,9 @@ mod tests {
         // The task token must be the only way in.
         settings.service.api_key = None;
         assert!(indexer_can_call_back(&settings).is_err());
+        settings.service.api_key_dir = Some("/run/secrets/qdrant".into());
+        assert_eq!(indexer_can_call_back(&settings), Ok(()));
+        settings.service.api_key_dir = None;
         settings.service.api_key = Some("secret".to_string());
         settings.service.enforce_internal_auth = Some(false);
         assert!(indexer_can_call_back(&settings).is_err());
