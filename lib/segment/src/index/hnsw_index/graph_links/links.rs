@@ -169,6 +169,12 @@ impl GraphLinks {
         }
     }
 
+    /// Mean number of links of a point, over all levels. Taken from the size of the links, without
+    /// reading them: a bit low for compressed links.
+    pub fn mean_links(&self) -> f32 {
+        self.view().total_links() as f32 / self.num_points().max(1) as f32
+    }
+
     pub fn num_points(&self) -> usize {
         self.view().reindex.len()
     }

@@ -131,6 +131,10 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
 }
 
 impl<S: UniversalRead> QuantizedVectorsRead for ReadOnlyQuantizedVectors<S> {
+    fn is_cold(&self) -> bool {
+        ReadOnlyQuantizedVectors::is_cold(self)
+    }
+
     fn config(&self) -> &QuantizedVectorsConfig {
         self.config()
     }

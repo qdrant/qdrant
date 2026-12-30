@@ -1,6 +1,7 @@
 use common::universal_io::UniversalRead;
 
 use super::HNSWIndexReadView;
+use crate::common::operation_error::OperationResult;
 use crate::data_types::vectors::QueryVector;
 use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
@@ -28,17 +29,18 @@ where
         cardinality: &CardinalityEstimation,
         top: usize,
         params: Option<&SearchParams>,
-    ) -> FilterChecks {
+    ) -> OperationResult<FilterChecks> {
         if top == 0 || query_vectors.is_empty() {
-            return FilterChecks::Lazy { expected_checks: 0 };
+            return Ok(FilterChecks::Lazy { expected_checks: 0 });
         }
 
         let is_hnsw_disabled = self.config.m == 0 && self.config.payload_m.unwrap_or(0) == 0;
         let exact = params.is_some_and(|params| params.exact);
         if exact || is_hnsw_disabled {
-            return FilterChecks::Full;
+            return Ok(FilterChecks::Full);
         }
 
+        let candidates = self.payload_index.materialization_cost(cardinality)?;
         let CardinalityEstimation {
             primary_clauses: _,
             min,
@@ -56,9 +58,11 @@ where
             self.id_tracker.available_point_count(),
         );
 
-        let threshold = self.config.full_scan_threshold;
+        let threshold = self
+            .scan_threshold(query_vectors.iter(), &cardinality, candidates, top, params)
+            .matches;
         if cardinality.max < threshold {
-            return FilterChecks::Full;
+            return Ok(FilterChecks::Full);
         }
 
         let mut checks = self.graph_filter_checks(query_vectors.len(), top, params);
@@ -66,9 +70,9 @@ where
             // Sampling picks the strategy first, one check per sample
             checks = checks.saturating_add(MAX_ESTIMATED_POINTS);
         }
-        FilterChecks::Lazy {
+        Ok(FilterChecks::Lazy {
             expected_checks: checks,
-        }
+        })
     }
 
     /// Expected filter checks of a graph search over `query_vectors` query vectors.

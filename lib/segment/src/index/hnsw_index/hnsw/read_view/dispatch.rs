@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use common::condition_checker::ConditionChecker;
 use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
@@ -11,6 +13,7 @@ use crate::id_tracker::IdTrackerRead;
 use crate::index::PayloadIndexRead;
 use crate::index::field_index::CardinalityEstimation;
 use crate::index::hnsw_index::graph_layers::SearchAlgorithm;
+use crate::index::hnsw_index::hnsw::scan_estimates::SearchStrategy;
 use crate::index::query_estimator::adjust_to_available_vectors;
 use crate::index::query_optimization::filter_checks::FilterChecks;
 use crate::index::query_optimization::point_set::PointSetContext;
@@ -134,36 +137,26 @@ where
                     );
                 }
 
-                if query_cardinality.max < self.config.full_scan_threshold {
+                let scan_threshold = self.scan_threshold(
+                    vectors.iter().copied(),
+                    &query_cardinality,
+                    self.payload_index
+                        .materialization_cost(&query_cardinality)?,
+                    top,
+                    params,
+                );
+
+                let use_graph = if query_cardinality.max < scan_threshold.matches {
                     // if cardinality is small - use plain index
-                    let _timer =
-                        ScopeDurationMeasurer::new(&self.searches_telemetry.small_cardinality);
-                    return self.search_vectors_plain(
-                        vectors,
-                        query_filter,
-                        &query_cardinality,
-                        top,
-                        params,
-                        query_context,
-                    );
-                }
-
-                if query_cardinality.min > self.config.full_scan_threshold {
+                    false
+                } else if query_cardinality.min > scan_threshold.matches {
                     // if cardinality is high enough - use HNSW index
-                    return self.search_vectors_with_graph_filtered(
-                        vectors,
-                        query_filter,
-                        &query_cardinality,
-                        top,
-                        params,
-                        query_context,
-                    );
-                }
-
-                // Fast cardinality estimation is not enough, do sample estimation of cardinality.
-                // The filter context's lifetime is tied to the payload view, which is already
-                // held by this read view.
-                let use_graph = {
+                    true
+                } else {
+                    // Fast cardinality estimation is not enough, do sample estimation of cardinality.
+                    // The filter context's lifetime is tied to the payload view, which is already
+                    // held by this read view.
+                    //
                     // Samples are checked one at a time, so conditions on cold indexes are
                     // read up front: a few sequential reads instead of a random read per sample.
                     let substituted = self.substitute_resolved_has_ids(
@@ -180,34 +173,47 @@ where
                         self.id_tracker
                             .sample_ids(Some(self.vector_storage.deleted_vector_bitslice())),
                         |idx| filter_context.check(idx),
-                        self.config.full_scan_threshold,
+                        scan_threshold.matches,
                         available_vector_count, // Check cardinality among available vectors
                     )?
                 };
 
-                if use_graph {
-                    // if cardinality is high enough - use HNSW index
-                    self.search_vectors_with_graph_filtered(
+                let started = Instant::now();
+                let (result, strategy) = if use_graph {
+                    let result = self.search_vectors_with_graph_filtered(
                         vectors,
                         query_filter,
                         &query_cardinality,
                         top,
                         params,
                         query_context,
-                    )
+                    )?;
+                    (result, SearchStrategy::Graph)
                 } else {
-                    // if cardinality is small - use plain index
                     let _timer =
                         ScopeDurationMeasurer::new(&self.searches_telemetry.small_cardinality);
-                    self.search_vectors_plain(
+                    let result = self.search_vectors_plain(
                         vectors,
                         query_filter,
                         &query_cardinality,
                         top,
                         params,
                         query_context,
-                    )
+                    )?;
+                    (result, SearchStrategy::Scan)
+                };
+
+                // The model estimates a search of one query vector
+                if let Some(costs) = scan_threshold.costs
+                    && vectors.len() == 1
+                {
+                    self.searches_telemetry.scan_estimates.record(
+                        costs,
+                        strategy,
+                        started.elapsed(),
+                    );
                 }
+                Ok(result)
             }
         }
     }
@@ -298,7 +304,7 @@ where
     }
 
     /// ACORN runs when it is enabled and the filter is selective enough.
-    fn filtered_graph_algorithm(
+    pub(super) fn filtered_graph_algorithm(
         &self,
         query_cardinality: &CardinalityEstimation,
         params: Option<&SearchParams>,

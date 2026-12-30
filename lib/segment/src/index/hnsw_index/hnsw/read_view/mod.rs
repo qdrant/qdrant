@@ -1,5 +1,6 @@
 mod dispatch;
 mod filter_checks;
+mod scan_threshold;
 mod search;
 
 use common::universal_io::UniversalRead;
