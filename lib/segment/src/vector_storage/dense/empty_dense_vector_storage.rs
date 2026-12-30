@@ -14,7 +14,7 @@ use crate::data_types::named_vectors::{CowMultiVector, CowVector};
 use crate::data_types::vectors::{
     TypedMultiDenseVector, TypedMultiDenseVectorRef, VectorElementType, VectorRef,
 };
-use crate::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
+use crate::types::{Distance, MultiVectorConfig, VectorDataConfig, VectorStorageDatatype};
 use crate::vector_storage::{
     DenseVectorStorage, DenseVectorStorageRead, MultiVectorStorageRead, VectorStorage,
     VectorStorageEnum, VectorStorageRead, default_for_each_dense_chunk,
@@ -86,6 +86,24 @@ pub fn new_empty_dense_vector_storage(
         multi_vector_config,
         num_points,
     ))
+}
+
+/// Placeholder storage for a named vector created on an immutable segment.
+///
+/// Used both when the vector is created and when its segment is loaded again,
+/// so both paths build the same storage from the persisted config.
+pub fn new_empty_dense_vector_storage_for_config(
+    config: &VectorDataConfig,
+    num_points: usize,
+) -> VectorStorageEnum {
+    new_empty_dense_vector_storage(
+        config.size,
+        config.distance,
+        config.datatype.unwrap_or_default(),
+        config.is_cold(),
+        config.multivector_config,
+        num_points,
+    )
 }
 
 impl DenseVectorStorageRead<VectorElementType> for EmptyDenseVectorStorage {
