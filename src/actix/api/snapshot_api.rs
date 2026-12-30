@@ -16,16 +16,14 @@ use collection::operations::snapshot_ops::{
 use collection::operations::types::CollectionError;
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::shard_holder::shard_not_found_error;
-use fs_err as fs;
-use fs_err::tokio as tokio_fs;
-use futures::{FutureExt as _, StreamExt as _, TryFutureExt as _};
+use futures::{FutureExt as _, TryFutureExt as _};
 use reqwest::Url;
 use schemars::JsonSchema;
-use segment::common::BYTES_IN_MB;
 use serde::{Deserialize, Serialize};
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::{RecoveryType, SnapshotManifest};
 use storage::content_manager::errors::{StorageError, StorageResult};
+use storage::content_manager::snapshots::download::{PartialSnapshot, download_partial_snapshot};
 use storage::content_manager::snapshots::recover::do_recover_from_snapshot;
 use storage::content_manager::snapshots::upload::do_recover_from_uploaded_snapshot;
 use storage::content_manager::snapshots::{
@@ -35,7 +33,6 @@ use storage::content_manager::snapshots::{
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::AccessRequirements;
-use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 use validator::Validate;
 
@@ -770,8 +767,6 @@ async fn recover_partial_snapshot_from(
     };
 
     let future = cancel::future::spawn_cancel_on_drop(async move |cancel| {
-        let download_start_time = tokio::time::Instant::now();
-
         let cancel_safe = async {
             let toc = dispatcher.toc(&auth, &pass);
 
@@ -789,6 +784,9 @@ async fn recover_partial_snapshot_from(
             let create_snapshot_url = format!(
                 "{peer_url}/collections/{encoded_collection_name}/shards/{shard_id}/snapshot/partial/create"
             );
+            let create_snapshot_url = Url::parse(&create_snapshot_url).map_err(|err| {
+                StorageError::bad_input(format!("Invalid peer URL {peer_url}: {err}"))
+            })?;
 
             // Empty snapshot manifest allows us to use partial snapshots even if local shard doesn't exist
             let snapshot_manifest = match collection.get_partial_snapshot_manifest(shard_id).await {
@@ -797,88 +795,48 @@ async fn recover_partial_snapshot_from(
                 Err(err) => return Err(StorageError::from(err))
             };
 
-            let download_dir = toc.optional_temp_or_snapshot_temp_path()?;
-            let (partial_snapshot_file, partial_snapshot_temp_path) = tempfile::Builder::new()
-                .prefix("partial-snapshot")
-                .suffix(".download")
-                .tempfile_in(&download_dir)?
-                .into_parts();
-            let partial_snapshot_file = fs::File::from_parts::<&Path>(
-                partial_snapshot_file,
-                partial_snapshot_temp_path.as_ref(),
-            );
+            // `recover_shard_snapshot_impl` moves the unpacked files into the same temporary path.
+            // It only renames them, so both have to be on the same filesystem.
+            let download_dir = toc.optional_temp_or_storage_temp_path()?;
 
-            let response = http_client
-                .post(create_snapshot_url)
-                .json(&snapshot_manifest)
-                .send()
-                .await?
-                .error_for_status()?;
+            let partial_snapshot = download_partial_snapshot(
+                &http_client,
+                &create_snapshot_url,
+                &snapshot_manifest,
+                &download_dir,
+            )
+            .await?;
 
-            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                let shard_holder = collection.shards_holder();
-                let shard_holder = shard_holder.read().await;
-                let replica_set = shard_holder
-                    .get_shard(shard_id)
-                    .ok_or_else(|| shard_not_found_error(shard_id))?;
-
-                // The replica is up to date so we bump the recovered timestamp
-                // This prevents CM from immediately trying to recover again
-                replica_set.partial_snapshot_meta.snapshot_recovered();
-                return Err(StorageError::EmptyPartialSnapshot { shard_id });
-            }
-
-            let mut partial_snapshot_file =
-                tokio::io::BufWriter::new(tokio_fs::File::from_std(partial_snapshot_file));
-
-            let mut partial_snapshot_stream = response.bytes_stream();
-            let mut total_bytes_downloaded = 0u64;
-
-            while let Some(chunk) = partial_snapshot_stream.next().await {
-                let chunk = chunk?;
-                total_bytes_downloaded += chunk.len() as u64;
-                partial_snapshot_file.write_all(&chunk).await?;
-            }
-
-            partial_snapshot_file.flush().await?;
-
-            StorageResult::Ok((collection, partial_snapshot_temp_path, total_bytes_downloaded))
+            StorageResult::Ok((collection, partial_snapshot))
         };
 
-        let create_partial_snapshot_result =
-            cancel::future::cancel_on_token(cancel.clone(), cancel_safe).await?;
+        let (collection, partial_snapshot) =
+            cancel::future::cancel_on_token(cancel.clone(), cancel_safe).await??;
 
-        let (collection, partial_snapshot_temp_path, bytes_downloaded) =
-            match create_partial_snapshot_result {
-                Ok(output) => output,
-                Err(StorageError::EmptyPartialSnapshot { .. }) => {
-                    recovery_lock.succeed();
-                    return Ok(false);
-                }
-                Err(err) => return Err(err),
-            };
+        let Some(partial_snapshot) = partial_snapshot else {
+            let shard_holder = collection.shards_holder();
+            let shard_holder = shard_holder.read().await;
+            let replica_set = shard_holder
+                .get_shard(shard_id)
+                .ok_or_else(|| shard_not_found_error(shard_id))?;
 
-        let download_duration = download_start_time.elapsed();
-        let total_size_mb = bytes_downloaded as f64 / BYTES_IN_MB as f64;
-        let download_speed_mbps = total_size_mb / download_duration.as_secs_f64();
+            // The replica is up to date so we bump the recovered timestamp
+            // This prevents CM from immediately trying to recover again
+            replica_set.partial_snapshot_meta.snapshot_recovered();
+            recovery_lock.succeed();
+            return Ok(false);
+        };
 
-        log::debug!(
-            "Partial snapshot download completed: path={}, size={:.2} MB, duration={:.2}s, speed={:.2} MB/s, shard_id={}",
-            partial_snapshot_temp_path.display(),
-            total_size_mb,
-            download_duration.as_secs_f64(),
-            download_speed_mbps,
-            shard_id
-        );
-
-        let snapshot_data =
-            SnapshotData::Packed(MaybeTempPath::from(partial_snapshot_temp_path));
+        let PartialSnapshot {
+            snapshot_dir,
+            received_bytes,
+        } = partial_snapshot;
 
         let replica_set = common::snapshots::recover_shard_snapshot_impl(
             dispatcher.toc(&auth, &pass),
             &collection,
             shard_id,
-            snapshot_data,
+            SnapshotData::Unpacked(snapshot_dir),
             SnapshotPriority::NoSync,
             RecoveryType::Partial,
             // Direct API recovery is not tracked as a transfer-side recovery
@@ -889,7 +847,7 @@ async fn recover_partial_snapshot_from(
 
         replica_set
             .partial_snapshot_meta
-            .count_recovery(bytes_downloaded);
+            .count_recovery(received_bytes);
         recovery_lock.succeed();
 
         Ok(true)
