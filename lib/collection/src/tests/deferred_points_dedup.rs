@@ -82,7 +82,7 @@ async fn build_shard() -> (LocalShard, TempDir) {
 
     let config = CollectionConfigInternal {
         params: collection_params,
-        optimizer_config: optimizer_config.clone(),
+        optimizer_config,
         wal_config,
         hnsw_config: Default::default(),
         quantization_config: Default::default(),
