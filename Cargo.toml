@@ -54,6 +54,7 @@ fs-err = { workspace = true, features = ["debug", "debug_tokio", "tokio"] } # fo
 
 [dependencies]
 parking_lot = { workspace = true }
+arc-swap = { workspace = true }
 
 fs-err = { workspace = true }
 thiserror = { workspace = true }
