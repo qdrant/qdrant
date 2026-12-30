@@ -1814,3 +1814,114 @@ fn test_share_filter_redacts_stale_vectors() {
         assert_eq!(search(&shared), expected);
     }
 }
+
+/// An index created while a segment is proxied (being optimized) is only a
+/// pending change until the optimized segment replaces the proxy, but the
+/// proxy already reports it. Facet and `order_by` on that field must answer as
+/// the index will, not fail because the wrapped segment has no index yet.
+#[test]
+fn test_facet_and_order_by_on_index_created_through_proxy() {
+    use segment::data_types::facets::{FacetParams, FacetValue};
+    use segment::data_types::order_by::{Direction, OrderBy, StartFrom};
+
+    let is_stopped = AtomicBool::new(false);
+    let _scope = ambient::test_guard();
+    let color: JsonPath = "color".parse().unwrap();
+    let rank: JsonPath = "rank".parse().unwrap();
+    let ranks = [(1, 5), (2, 3), (3, 4), (4, 1), (5, 2)];
+    let segment = |dir: &std::path::Path| {
+        let mut segment = build_segment_1(dir);
+        for (id, value) in ranks {
+            segment
+                .set_payload(7, id.into(), &payload_json! {"rank": value}, &None)
+                .unwrap();
+        }
+        segment
+    };
+
+    // The reference: the same points with the indexes built.
+    let reference_dir = Builder::new().prefix("reference_dir").tempdir().unwrap();
+    let mut reference = segment(reference_dir.path());
+    reference
+        .create_field_index(8, &color, Some(&PayloadSchemaType::Keyword.into()))
+        .unwrap();
+    reference
+        .create_field_index(9, &rank, Some(&PayloadSchemaType::Integer.into()))
+        .unwrap();
+    reference.delete_point(10, 2.into()).unwrap();
+
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut proxy = wrap_proxy(LockedSegment::new(segment(dir.path())));
+    proxy
+        .create_field_index(8, &color, Some(&PayloadSchemaType::Keyword.into()))
+        .unwrap();
+    proxy
+        .create_field_index(9, &rank, Some(&PayloadSchemaType::Integer.into()))
+        .unwrap();
+    proxy.delete_point(10, 2.into()).unwrap();
+
+    let facet = FacetParams {
+        key: color.clone(),
+        limit: 10,
+        filter: None,
+        exact: false,
+    };
+    let counts = proxy.facet(&facet, &is_stopped).unwrap();
+    assert_eq!(counts, reference.facet(&facet, &is_stopped).unwrap());
+    assert_eq!(counts[&FacetValue::Keyword("red".to_owned())], 3);
+    assert_eq!(counts[&FacetValue::Keyword("blue".to_owned())], 3);
+    let blue = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        color.clone(),
+        "blue".to_string().into(),
+    )));
+    assert_eq!(
+        proxy
+            .unique_values(&color, Some(&blue), &is_stopped)
+            .unwrap(),
+        reference
+            .unique_values(&color, Some(&blue), &is_stopped)
+            .unwrap(),
+    );
+
+    for (direction, start_from) in [
+        (Direction::Asc, None),
+        (Direction::Desc, None),
+        (Direction::Asc, Some(StartFrom::Integer(3))),
+        (Direction::Desc, Some(StartFrom::Float(3.5))),
+    ] {
+        let order_by = OrderBy {
+            key: rank.clone(),
+            direction: Some(direction),
+            start_from,
+        };
+        let read = |segment: &dyn ReadSegmentEntry| {
+            segment
+                .read_ordered_filtered(
+                    Some(3),
+                    None,
+                    &order_by,
+                    &is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )
+                .unwrap()
+        };
+        assert_eq!(read(&proxy), read(&reference), "{order_by:?}");
+    }
+
+    // A pending index that cannot serve the request is refused as before.
+    let by_color = OrderBy {
+        key: color.clone(),
+        direction: None,
+        start_from: None,
+    };
+    assert!(matches!(
+        proxy.read_ordered_filtered(
+            None,
+            None,
+            &by_color,
+            &is_stopped,
+            DeferredBehavior::VisibleOnly
+        ),
+        Err(segment::common::operation_error::OperationError::MissingRangeIndexForOrderBy { .. }),
+    ));
+}

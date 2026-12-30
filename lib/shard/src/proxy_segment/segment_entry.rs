@@ -614,6 +614,10 @@ impl ReadSegmentEntry for ProxySegment {
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<(OrderValue, PointIdType)>> {
+        if let Some(schema) = self.pending_index(&order_by.key) {
+            return self.read_ordered_by_scan(limit, filter, order_by, schema.as_ref(), is_stopped);
+        }
+
         let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
         let read_points = if self.pending_changes.deleted_points().is_empty() {
@@ -686,6 +690,10 @@ impl ReadSegmentEntry for ProxySegment {
         filter: Option<&Filter>,
         is_stopped: &AtomicBool,
     ) -> OperationResult<BTreeSet<FacetValue>> {
+        if let Some(schema) = self.pending_index(key) {
+            return self.unique_values_by_scan(key, filter, schema.as_ref(), is_stopped);
+        }
+
         let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
         let values =
             self.wrapped_segment
@@ -700,6 +708,10 @@ impl ReadSegmentEntry for ProxySegment {
         request: &FacetParams,
         is_stopped: &AtomicBool,
     ) -> OperationResult<HashMap<FacetValue, usize>> {
+        if let Some(schema) = self.pending_index(&request.key) {
+            return self.facet_by_scan(request, schema.as_ref(), is_stopped);
+        }
+
         let filter = request
             .filter
             .as_ref()
