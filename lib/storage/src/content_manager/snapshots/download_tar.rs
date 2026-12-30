@@ -293,20 +293,31 @@ pub async fn unpack_tar_response(
 ) -> Result<UnpackedTar, StorageError> {
     let target_dir = target_dir.to_path_buf();
 
+    let stream = response
+        .bytes_stream()
+        .inspect_ok(move |bytes| {
+            if let Some(recovery_progress) = &recovery_progress {
+                recovery_progress.lock().add_bytes(bytes.len());
+            }
+        })
+        .map_err(std::io::Error::other)
+        .peekable();
+
+    let mut stream = Box::pin(stream);
+
+    // Wait for the first data before starting the blocking task. The server may need minutes to
+    // create a snapshot, and API handlers run on runtimes with only a few blocking threads.
+    // If the server fails, the task gets the error when it reads the stream.
+    let _ = tokio::time::timeout(read_timeout, stream.as_mut().peek())
+        .await
+        .map_err(|_| StorageError::timeout(read_timeout, "waiting for the first snapshot data"))?;
+
     // Use spawn_cancel_on_drop to ensure the blocking task is cancelled when the future is dropped
     cancel::blocking::spawn_cancel_on_drop(move |cancel| {
         // The stream ends if the task is cancelled.
         // Otherwise, a read that waits for data would keep the thread and the connection
         // until the timeout.
-        let stream = response
-            .bytes_stream()
-            .inspect_ok(move |bytes| {
-                if let Some(recovery_progress) = &recovery_progress {
-                    recovery_progress.lock().add_bytes(bytes.len());
-                }
-            })
-            .map_err(std::io::Error::other)
-            .take_until(cancel.clone().cancelled_owned());
+        let stream = stream.take_until(cancel.clone().cancelled_owned());
 
         // Convert the stream into an AsyncRead
         let stream_reader = StreamReader::new(stream);
@@ -507,8 +518,11 @@ mod tests {
     async fn test_unpack_tar_response_reports_read_timeout() {
         let _scope = ambient::async_test_guard();
 
-        // Before the first file, and in the middle of it
-        for sent in [0, 3000] {
+        // Before the first data, and in the middle of a file
+        for (sent, expected) in [
+            (0, "waiting for the first snapshot data"),
+            (3000, "Failed to download tar archive: stream read timeout"),
+        ] {
             let (response, _closed) = stalled_response(sent).await;
             let temp_dir = tempfile::tempdir().unwrap();
 
@@ -518,10 +532,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
 
-            assert!(
-                err.contains("Failed to download tar archive: stream read timeout"),
-                "{err}"
-            );
+            assert!(err.contains(expected), "{err}");
         }
     }
 
