@@ -1,15 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use fs_err::tokio as tokio_fs;
-use fs_extra::dir::CopyOptions;
 
 use crate::operations::types::{CollectionError, CollectionResult};
 
-/// Move directory from one location to another
-///
-/// Handles the case when the source and destination are on different filesystems.
-/// If destination directory exists, the contents of the source directory are moved
-/// into the destination directory, preserving existing files in the destination.
+/// Move directory from one location to another, see [`common::fs::move_dir`]
 ///
 /// # Cancel safety
 ///
@@ -21,51 +16,10 @@ pub async fn move_dir(from: impl Into<PathBuf>, to: impl Into<PathBuf>) -> Colle
     let from = from.into();
     let to = to.into();
 
-    log::trace!("Renaming directory {} to {}", from.display(), to.display());
-
-    let Err(err) = tokio_fs::rename(&from, &to).await else {
-        return Ok(());
-    };
-
-    log::trace!(
-        "Failed to rename directory {} to {}: {err}",
-        from.display(),
-        to.display(),
-    );
-
-    // TODO: Only retry to move directory, if error kind is `CrossesDevices` or `AlreadyExists`?
-    //
-    // match err.kind() {
-    //     io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices => (),
-    //     _ => {
-    //         return Err(CollectionError::service_error(format!(
-    //             "failed to rename directory {} to {}: {err}",
-    //             from.display(),
-    //             to.display(),
-    //         )));
-    //     }
-    // }
-
     tokio::task::spawn_blocking(move || {
-        if !to.exists() {
-            log::trace!("Creating destination directory {}", to.display());
-
-            fs_err::create_dir(&to).map_err(|err| {
-                CollectionError::service_error(format!(
-                    "failed to move directory {} to {}: \
-                    failed to create destination directory: \
-                    {err}",
-                    from.display(),
-                    to.display(),
-                ))
-            })?;
-        }
-
         log::trace!("Moving directory {} to {}", from.display(), to.display());
 
-        let opts = CopyOptions::new().content_only(true).overwrite(true);
-
-        fs_extra::dir::move_dir(&from, &to, &opts).map_err(|err| {
+        common::fs::move_dir(&from, &to).map_err(|err| {
             CollectionError::service_error(format!(
                 "failed to move directory {} to {}: {err}",
                 from.display(),
@@ -73,9 +27,7 @@ pub async fn move_dir(from: impl Into<PathBuf>, to: impl Into<PathBuf>) -> Colle
             ))
         })
     })
-    .await??;
-
-    Ok(())
+    .await?
 }
 
 /// Move file from one location to another.
