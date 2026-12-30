@@ -301,7 +301,8 @@ where
         )
     }
 
-    /// ACORN runs when it is enabled and the filter is selective enough.
+    /// ACORN runs when enabled, by the request or by missing payload links, and the filter is
+    /// selective enough.
     fn filtered_graph_algorithm(
         &self,
         query_cardinality: &CardinalityEstimation,
@@ -319,10 +320,10 @@ where
             query_cardinality.exp as f64 / available_vector_count as f64
         };
 
-        // Without payload links a plain filtered traversal stalls on rare values
-        let payload_links = if feature_flags().serverless_compatible()
-            && self.config.m > 0
+        // Without payload links an HNSW filtered traversal stalls on rare values
+        let payload_links = if self.config.m > 0
             && self.config.payload_m == Some(0)
+            && feature_flags().serverless_compatible()
         {
             PayloadLinks::Missing
         } else {
@@ -348,8 +349,15 @@ pub(super) fn filtered_algorithm(
     payload_links: PayloadLinks,
     selectivity: f64,
 ) -> SearchAlgorithm {
-    let requested = acorn.is_some_and(|acorn| acorn.enable);
-    if !requested && payload_links == PayloadLinks::Built {
+    // A request that sets `acorn` decides for itself.
+    let enabled = match acorn {
+        Some(acorn) => acorn.enable,
+        None => match payload_links {
+            PayloadLinks::Built => false,
+            PayloadLinks::Missing => true,
+        },
+    };
+    if !enabled {
         return SearchAlgorithm::Hnsw;
     }
     let max_selectivity = acorn
