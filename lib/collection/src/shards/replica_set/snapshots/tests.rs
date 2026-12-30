@@ -10,7 +10,7 @@ use common::save_on_disk::SaveOnDisk;
 use common::types::{DeferredBehavior, DetailsLevel, TelemetryDetail};
 use rstest::rstest;
 use segment::types::{Distance, WithPayloadInterface, WithVector};
-use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path};
+use shard::files::{SNAPSHOT_GENERATIONS_FILE, generations_path, segments_path};
 use shard::generations::{Generation, ShardGenerations, ShardHistory, SyncKind};
 use shard::snapshots::snapshot_manifest::max_version;
 use tempfile::{Builder, TempDir};
@@ -844,6 +844,124 @@ async fn test_partial_snapshot_from_diverged_source() {
     w1.stop_gracefully().await;
     w2.stop_gracefully().await;
     reader.stop_gracefully().await;
+}
+
+/// The optimizer of a reader replaces its segments after the reader sent its manifest, so the
+/// reader no longer has the files that the source left out of the partial snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partial_snapshot_rejected_after_optimization() {
+    let _scope = ambient::async_test_guard();
+
+    let source_dir = Builder::new().prefix("missing-source").tempdir().unwrap();
+    // Enough segments for the optimizer to merge, regardless of the number of CPUs
+    let source = new_shard_replica_set_with_optimizers(
+        &source_dir,
+        TEST_SOURCE_SHARD_ID,
+        OptimizersConfig {
+            default_segment_number: 5,
+            ..OptimizersConfig::fixture()
+        },
+    )
+    .await;
+    for id in 0..10 {
+        upsert_vector(&source, id, 1.0).await;
+    }
+
+    // The reader merges all segments into one once its optimizers are triggered
+    let reader_dir = Builder::new().prefix("missing-reader").tempdir().unwrap();
+    let reader = new_shard_replica_set_with_optimizers(
+        &reader_dir,
+        TEST_TARGET_SHARD_ID,
+        OptimizersConfig {
+            default_segment_number: 1,
+            max_optimization_threads: Some(1),
+            ..OptimizersConfig::fixture()
+        },
+    )
+    .await;
+
+    // Partial recovery doesn't trigger the optimizers
+    sync(&reader, &reader_dir, &source).await;
+    let base = local_manifest(&reader).await;
+
+    upsert_vector(&source, 0, 2.0).await;
+    let (_snapshot_dir, snapshot_path) = take_snapshot(&source, Some(base.clone())).await;
+
+    // Optimize, and flush so that the files of the replaced segments are deleted.
+    // One of the segments may be kept as the appendable one.
+    trigger_local_optimizers(&reader).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while base
+        .iter()
+        .filter(|(segment_id, _)| reader_segment_path(&reader_dir, segment_id).exists())
+        .count()
+        > 1
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segments of the reader must be optimized",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reader.force_flush_local_for_test().await;
+    }
+
+    assert_rejected(&reader, &reader_dir, &snapshot_path).await;
+
+    // The next sync sends the current manifest
+    sync(&reader, &reader_dir, &source).await;
+    assert_eq!(points(&reader).await, points(&source).await);
+
+    source.stop_gracefully().await;
+    reader.stop_gracefully().await;
+}
+
+/// Syncs `reader` from `source` with a partial snapshot.
+async fn sync(reader: &ShardReplicaSet, reader_dir: &TempDir, source: &ShardReplicaSet) {
+    let base = local_manifest(reader).await;
+    let (_snapshot_dir, snapshot_path) = take_snapshot(source, Some(base)).await;
+    recover(reader, reader_dir, &snapshot_path, RecoveryType::Partial).await;
+}
+
+/// Recovers `replica_set` from a partial snapshot, which must be rejected and leave the local shard
+/// in place.
+async fn assert_rejected(
+    replica_set: &ShardReplicaSet,
+    collection_dir: &TempDir,
+    snapshot_path: &Path,
+) {
+    ShardReplicaSet::restore_snapshot(snapshot_path, TEST_PEER_ID, false).unwrap();
+    let before = points(replica_set).await;
+
+    let result = replica_set
+        .restore_local_replica_from(
+            snapshot_path,
+            RecoveryType::Partial,
+            collection_dir.path(),
+            cancel::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(CollectionError::BadInput { .. })),
+        "the partial snapshot must be rejected, got {result:?}",
+    );
+
+    assert!(!replica_set.is_locally_disabled(TEST_PEER_ID));
+    assert!(!shard_initializing_flag_path(collection_dir.path(), replica_set.shard_id).exists());
+
+    assert!(!replica_set.is_dummy().await);
+    assert_eq!(points(replica_set).await, before);
+}
+
+async fn trigger_local_optimizers(replica_set: &ShardReplicaSet) {
+    match replica_set.local.read().await.as_ref() {
+        Some(Shard::Local(local)) => local.trigger_optimizers(),
+        Some(other) => panic!("expected a local shard, got {}", other.variant_name()),
+        None => panic!("expected a local shard, got none"),
+    }
+}
+
+fn reader_segment_path(collection_dir: &TempDir, segment_id: &str) -> std::path::PathBuf {
+    segments_path(&collection_dir.path().join(TEST_TARGET_SHARD_ID.to_string())).join(segment_id)
 }
 
 /// Takes a snapshot of the local shard of `replica_set`, partial if `manifest` is given, and

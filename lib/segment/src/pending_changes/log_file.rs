@@ -100,6 +100,14 @@ fn sort_log_files(entries: impl IntoIterator<Item = fs_err::DirEntry>) -> Vec<Pa
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+/// Whether the file name of `path` is that of a pending changes log file.
+pub fn is_pending_changes_log_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|file_name| file_name.to_str())
+        .and_then(parse_log_file_level)
+        .is_some()
+}
+
 /// Parse the proxy level from a pending changes log file name, if it is one.
 pub(super) fn parse_log_file_level(file_name: &str) -> Option<usize> {
     let rest = file_name
