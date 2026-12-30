@@ -2495,3 +2495,209 @@ fn config_reload_upgrades_the_payload_storage() {
     assert!(Arc::ptr_eq(&payload_storage, &read_only.payload_storage));
     assert_query_equivalence(&mutable, &read_only);
 }
+
+/// `values_count` on an immutable segment is served by the value counts of its
+/// null indexes, read-only or not, with the same results as checking the payload.
+#[test]
+fn values_count_served_by_immutable_null_index() {
+    let _scope = ambient::test_guard();
+    use serde_json::json;
+
+    use crate::index::PayloadIndexRead as _;
+
+    // Shapes for every field, with the payload count of each in the comment
+    let shapes = [
+        json!(null),                                                  // 0
+        json!([]),                                                    // 0
+        json!([null]),                                                // 1
+        json!("a"),                                                   // 1
+        json!(1),                                                     // 1
+        json!(true),                                                  // 1
+        json!(["a", "a"]),                                            // 2, 1 distinct
+        json!(["a", "b"]),                                            // 2
+        json!(["a", "a", "b"]),                                       // 3, 2 distinct
+        json!(["a", 1, null]),                                        // 3, mixed
+        json!([1, 1.0]),                                              // 2, 1 distinct integer
+        json!([1, 2, 2, 3]),                                          // 4, 3 distinct
+        json!([true, true]),                                          // 2, 1 distinct
+        json!([["a", "b"], ["c"]]),                                   // 2, nested arrays
+        json!({"lat": 1.0, "lon": 2.0}),                              // 1
+        json!("hello big world"),                                     // 1, 3 tokens
+        json!(["2020-01-01T00:00:00Z", "2020-01-01T01:00:00+01:00"]), // 2, 1 instant
+        json!(["550e8400-e29b-41d4-a716-446655440000"]),              // 1
+    ];
+    // `None` leaves the field out
+    let shape = |i: usize, salt: usize| shapes.get((i * 7 + salt) % (shapes.len() + 1));
+
+    let fields = [
+        ("kw", PayloadSchemaType::Keyword),
+        ("int", PayloadSchemaType::Integer),
+        ("float", PayloadSchemaType::Float),
+        ("flag", PayloadSchemaType::Bool),
+        ("txt", PayloadSchemaType::Text),
+        ("dt", PayloadSchemaType::Datetime),
+        ("uuid", PayloadSchemaType::Uuid),
+        ("obj.kw", PayloadSchemaType::Keyword),
+        ("arr[].kw", PayloadSchemaType::Keyword),
+    ];
+    // Keys without `[]`, which a single count per point serves
+    let served = |key: &str| !key.contains("[]");
+
+    let num_points = 200;
+    let payload_for = |i: usize| -> crate::types::Payload {
+        let mut payload = serde_json::Map::new();
+        for (salt, key) in ["kw", "int", "float", "flag", "txt", "dt", "uuid"]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(value) = shape(i, salt) {
+                payload.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(value) = shape(i, 8) {
+            payload.insert("obj".to_string(), json!({ "kw": value }));
+        }
+        let arr: Vec<_> = [shape(i, 9), shape(i, 10)]
+            .into_iter()
+            .flatten()
+            .map(|value| json!({ "kw": value }))
+            .collect();
+        payload.insert("arr".to_string(), json!(arr));
+        serde_json::from_value(serde_json::Value::Object(payload)).unwrap()
+    };
+
+    let appendable_config = SegmentConfig {
+        vector_data: HashMap::from([(
+            DEFAULT_VECTOR_NAME.to_owned(),
+            VectorDataConfig {
+                size: DIM,
+                distance: Distance::Cosine,
+                storage_type: VectorStorageType::default(),
+                index: Indexes::Plain {},
+                quantization_config: None,
+                multivector_config: None,
+                datatype: None,
+            },
+        )]),
+        sparse_vector_data: Default::default(),
+        payload_storage_type: Default::default(),
+        id_tracker_memory: None,
+    };
+    let build_appendable = |dir: &Path, indexed: bool| {
+        let (mut segment, _) = build_segment(dir, &appendable_config, None, true).unwrap();
+        let mut op_num = 0;
+        for i in 0..num_points {
+            op_num += 1;
+            let vector = vec![1.0; DIM];
+            let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vector.as_slice().into());
+            segment
+                .upsert_point(op_num, (i as u64).into(), vectors)
+                .unwrap();
+            segment
+                .set_full_payload(op_num, (i as u64).into(), &payload_for(i))
+                .unwrap();
+        }
+        if indexed {
+            for (key, schema) in fields {
+                op_num += 1;
+                segment
+                    .create_field_index(
+                        op_num,
+                        &JsonPath::new(key),
+                        Some(&PayloadFieldSchema::FieldType(schema)),
+                    )
+                    .unwrap();
+            }
+        }
+        segment
+    };
+
+    let plain_dir = Builder::new().prefix("vc_plain").tempdir().unwrap();
+    let source_dir = Builder::new().prefix("vc_source").tempdir().unwrap();
+    let segments_dir = Builder::new().prefix("vc_segments").tempdir().unwrap();
+    let temp_dir = Builder::new().prefix("vc_builder").tempdir().unwrap();
+    let plain = build_appendable(plain_dir.path(), false);
+    let source = build_appendable(source_dir.path(), true);
+
+    let mut target_config = appendable_config.clone();
+    target_config
+        .vector_data
+        .get_mut(DEFAULT_VECTOR_NAME)
+        .unwrap()
+        .storage_type = VectorStorageType::Mmap;
+    assert!(!target_config.is_appendable());
+    let mut builder = SegmentBuilder::new(
+        temp_dir.path(),
+        &target_config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
+    builder.update(&[&source], &AtomicBool::new(false)).unwrap();
+    let immutable = builder.build_for_test(segments_dir.path());
+    let read_only = ReadOnlySegment::<MmapFile>::open(
+        &MmapFs,
+        &immutable.data_path(),
+        immutable.uuid,
+        None,
+        None,
+    )
+    .expect("read-only open");
+
+    let bounds = [
+        json!({}),
+        json!({"gte": 1}),
+        json!({"gte": 2}),
+        json!({"gt": 2}),
+        json!({"lte": 0}),
+        json!({"lte": 1}),
+        json!({"lt": 2}),
+        json!({"gte": 2, "lte": 2}),
+        json!({"gt": 0, "lt": 3}),
+        json!({"gte": 3}),
+    ];
+
+    let mut non_trivial = 0;
+    for (key, _) in fields {
+        for bound in &bounds {
+            for negate in [false, true] {
+                let condition = json!({"key": key, "values_count": bound});
+                let filter = if negate {
+                    json!({"must_not": [condition]})
+                } else {
+                    json!({"must": [condition]})
+                };
+                let filter: Filter = serde_json::from_value(filter).unwrap();
+                let case = format!("{key} {bound} negate={negate}");
+
+                let expected = sorted_filtered(&plain, &filter);
+                if !expected.is_empty() && expected.len() < num_points {
+                    non_trivial += 1;
+                }
+                assert_eq!(sorted_filtered(&source, &filter), expected, "{case}");
+                assert_eq!(sorted_filtered(&immutable, &filter), expected, "{case}");
+                assert_eq!(sorted_filtered(&read_only, &filter), expected, "{case}");
+
+                // Served by the index: an exact estimate with a primary clause
+                if !negate && served(key) {
+                    let estimate = immutable
+                        .payload_index
+                        .borrow()
+                        .with_view(|view| view.estimate_cardinality(&filter))
+                        .unwrap();
+                    assert_eq!(estimate.exp, expected.len(), "{case}");
+                    assert!(!estimate.primary_clauses.is_empty(), "{case}");
+                    let estimate = read_only
+                        .payload_index
+                        .borrow()
+                        .with_view(|view| view.estimate_cardinality(&filter))
+                        .unwrap();
+                    assert_eq!(estimate.exp, expected.len(), "{case}");
+                    assert!(!estimate.primary_clauses.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+    // The cases split the points, rather than matching all or none
+    assert!(non_trivial > fields.len() * bounds.len(), "{non_trivial}");
+}

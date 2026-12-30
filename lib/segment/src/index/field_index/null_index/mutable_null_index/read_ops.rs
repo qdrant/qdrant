@@ -1,6 +1,7 @@
 use common::types::PointOffsetType;
 use common::universal_io::MmapFile;
 
+use super::super::ValuesCounts;
 use super::super::read_ops::{self, NullIndexRead};
 use super::MutableNullIndex;
 use crate::common::flags::roaring_flags::RoaringFlags;
@@ -25,6 +26,11 @@ impl NullIndexRead for MutableNullIndex {
 
     fn total_point_count(&self) -> usize {
         self.total_point_count
+    }
+
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>> {
+        // Its payloads change in place
+        Ok(None)
     }
 
     fn telemetry_index_type(&self) -> &'static str {
@@ -77,6 +83,6 @@ impl PayloadFieldIndexRead for MutableNullIndex {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(read_ops::condition_checker(self, condition).map(ConditionCheckerEnum::NullMutable))
+        Ok(read_ops::condition_checker(self, condition)?.map(ConditionCheckerEnum::NullMutable))
     }
 }

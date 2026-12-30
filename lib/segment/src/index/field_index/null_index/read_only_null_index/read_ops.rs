@@ -1,6 +1,7 @@
 use common::types::PointOffsetType;
 use common::universal_io::UniversalRead;
 
+use super::super::ValuesCounts;
 use super::super::read_ops::{self, NullIndexRead};
 use super::ReadOnlyNullIndex;
 use crate::common::flags::read_only_flags::ReadOnlyFlags;
@@ -26,6 +27,10 @@ impl<S: UniversalRead> NullIndexRead for ReadOnlyNullIndex<S> {
 
     fn total_point_count(&self) -> usize {
         self.total_point_count
+    }
+
+    fn values_counts(&self) -> OperationResult<Option<&ValuesCounts>> {
+        self.values_counts.get()
     }
 
     fn telemetry_index_type(&self) -> &'static str {
@@ -74,6 +79,6 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyNullIndex<S> {
         &'a self,
         condition: &FieldCondition,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(read_ops::condition_checker(self, condition).map(S::condition_checker_null))
+        Ok(read_ops::condition_checker(self, condition)?.map(S::condition_checker_null))
     }
 }

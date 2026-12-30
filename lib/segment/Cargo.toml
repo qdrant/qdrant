@@ -155,6 +155,10 @@ name = "read_payloads"
 harness = false
 
 [[bench]]
+name = "values_count_filtering"
+harness = false
+
+[[bench]]
 name = "hnsw_build_graph"
 harness = false
 
