@@ -554,7 +554,9 @@ impl SegmentBuilder {
             // Propagate payload to new segment
             if !other_payload.is_empty() {
                 ambient::unmeasured(reason("Internal operation"), || {
-                    self.payload_storage.set(new_internal_id, &other_payload)
+                    // Not `set`, which merges and would drop stored nulls.
+                    self.payload_storage
+                        .overwrite(new_internal_id, &other_payload)
                 })?;
             }
         }

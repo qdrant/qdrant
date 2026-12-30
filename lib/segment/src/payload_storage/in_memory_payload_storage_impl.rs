@@ -118,7 +118,10 @@ impl PayloadStorage for InMemoryPayloadStorage {
         match self.payload.entry(point_id) {
             Entry::Occupied(mut e) => e.get_mut().merge(payload),
             Entry::Vacant(e) => {
-                e.insert(payload.to_owned());
+                // Merge rather than store as is: a null removes its key.
+                let mut dest_payload = Payload::default();
+                dest_payload.merge(payload);
+                e.insert(dest_payload);
             }
         }
         Ok(())

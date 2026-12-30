@@ -120,11 +120,11 @@ pub(super) fn random_emptiness_key(rng: &mut impl Rng) -> &'static str {
 }
 
 /// A value for the never-indexed `e` field, or `None` to leave it out. The pool holds every shape
-/// `is_empty` and `is_null` tell apart: missing, `[]`, arrays with and without a `null`, scalars
-/// and an empty object. No top-level `null`: writing one removes the key (`merge_map`), so it
-/// would only duplicate the missing case.
+/// `is_empty` and `is_null` tell apart: missing, `[]`, arrays with and without a `null`, scalars,
+/// an empty object and `null`. An upsert or overwrite stores a `null`; merging one removes the
+/// key, whether or not the point has a payload to merge into.
 fn random_emptiness_value(rng: &mut impl Rng) -> Option<Value> {
-    match rng.random_range(0..8) {
+    match rng.random_range(0..9) {
         0 => None,
         1 => Some(json!([])),
         2 => Some(json!([null])),
@@ -133,6 +133,7 @@ fn random_emptiness_value(rng: &mut impl Rng) -> Option<Value> {
         5 => Some(json!(1)),
         6 => Some(json!("x")),
         7 => Some(json!({})),
+        8 => Some(Value::Null),
         _ => unreachable!(),
     }
 }

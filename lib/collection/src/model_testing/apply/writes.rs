@@ -97,6 +97,18 @@ pub(super) async fn apply_delete_by_filter(
     });
 }
 
+/// Model of merging `new` into a point's payload: a `null` removes its key. Spelled out rather
+/// than calling `Payload::merge`, which is what the engine uses.
+fn merge_payload(payload: &mut Payload, new: &Payload) {
+    for (k, v) in &new.0 {
+        if v.is_null() {
+            payload.0.remove(k);
+        } else {
+            payload.0.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 pub(super) async fn apply_set_payload(
     collection: &Collection,
     model: &mut Model,
@@ -112,9 +124,7 @@ pub(super) async fn apply_set_payload(
     apply_update(collection, op, "set payload").await;
     for id in ids {
         if let Some(entry) = model.get_mut(id) {
-            for (k, v) in &payload.0 {
-                entry.payload.0.insert(k.clone(), v.clone());
-            }
+            merge_payload(&mut entry.payload, payload);
         }
     }
 }
@@ -217,9 +227,7 @@ pub(super) async fn apply_set_payload_by_filter(
     apply_update(collection, op, "set payload by filter").await;
     for entry in model.values_mut() {
         if num_matches(&entry.payload, num) {
-            for (k, v) in &payload.0 {
-                entry.payload.0.insert(k.clone(), v.clone());
-            }
+            merge_payload(&mut entry.payload, payload);
         }
     }
 }

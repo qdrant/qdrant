@@ -5,6 +5,7 @@ use common::universal_io::MmapFile;
 use rstest::rstest;
 
 use super::PayloadStorage;
+use super::in_memory_payload_storage::InMemoryPayloadStorage;
 use super::payload_storage_impl::PayloadStorageImpl;
 use crate::payload_json;
 
@@ -120,4 +121,43 @@ fn test_mmap_storage(#[values(false, true)] populate: bool) {
     test_trait_impl(|path| {
         PayloadStorageImpl::<MmapFile>::open_or_create(path.to_path_buf(), populate).unwrap()
     });
+}
+
+/// A null removes its key, whether or not the point has a payload already.
+fn test_set_null_without_payload<S: PayloadStorage>(mut storage: S) {
+    let _scope = ambient::test_guard();
+
+    let payload = payload_json! {
+        "a": "some text",
+        "b": null,
+    };
+    let expected = payload_json! {
+        "a": "some text",
+    };
+
+    // never had a payload
+    storage.set(0, &payload).unwrap();
+    assert_eq!(storage.get(0).unwrap(), expected);
+
+    // cleared payload
+    storage.clear(0).unwrap();
+    storage.set(0, &payload).unwrap();
+    assert_eq!(storage.get(0).unwrap(), expected);
+
+    // existing payload
+    storage.set(0, &payload).unwrap();
+    assert_eq!(storage.get(0).unwrap(), expected);
+}
+
+#[test]
+fn test_mmap_set_null_without_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    test_set_null_without_payload(
+        PayloadStorageImpl::<MmapFile>::open_or_create(dir.path().to_path_buf(), false).unwrap(),
+    );
+}
+
+#[test]
+fn test_in_memory_set_null_without_payload() {
+    test_set_null_without_payload(InMemoryPayloadStorage::default());
 }
