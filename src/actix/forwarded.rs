@@ -2,14 +2,15 @@ use actix_web::HttpRequest;
 use actix_web::dev::ServiceRequest;
 use actix_web::http::header::{FORWARDED, X_FORWARDED_FOR};
 
-/// Extract the raw `X-Forwarded-For` header value from an actix
-/// [`ServiceRequest`].
+/// Extract the raw forwarded-header value from an actix `ServiceRequest`.
 ///
-/// The value is returned **as-is** – it may contain a comma-separated list of
-/// addresses (e.g. `"client, proxy1, proxy2"`).  No parsing or validation is
-/// performed; downstream log analysis tools are expected to handle the format.
+/// Checks the RFC 7239 `Forwarded` header first when it is valid ASCII, then falls
+/// back to the legacy `X-Forwarded-For` header. The value is returned **as-is** -
+/// no parsing or validation is performed; the value can be `for=...` from
+/// `Forwarded` or a comma-separated `X-Forwarded-For` list. Downstream log
+/// analysis tools handle the format.
 ///
-/// Returns `None` when the header is absent or not valid UTF-8.
+/// Returns `None` when neither header has a valid ASCII value.
 pub fn forwarded_for(req: &ServiceRequest) -> Option<String> {
     forwarded_for_headers(req.headers())
 }

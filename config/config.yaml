@@ -652,19 +652,26 @@ tls:
   cert_ttl: 3600
 
 # Audit logging configuration.
-# When enabled, Qdrant writes structured JSON audit log entries for every
-# access-checked API request.
+# When enabled, Qdrant writes structured JSON audit log entries for access-checked
+# API requests and denied authentication attempts. After authentication, requests
+# to /metrics, /telemetry, and /cluster/telemetry are not logged.
 #
 # audit:
 #   enabled: false
 #   dir: ./storage/audit
 #   rotation: daily
 #   max_log_files: 7
-#   # If true, use X-Forwarded-For header to determine client IP in audit logs.
+#   # If true, use the raw Forwarded header (RFC 7239) when present and valid
+#   # ASCII, otherwise X-Forwarded-For, for the audit `remote` field. The
+#   # selected header value is stored as-is.
 #   # Only enable this when running behind a trusted reverse proxy or load balancer.
 #   # WARNING: Enabling this without a trusted proxy allows clients to spoof their IP.
 #   # Default: false
 #   trust_forwarded_headers: false
+#   # Include the REST path or gRPC method as `api` in audit entries when available.
+#   # Denied authentication entries always include `api`.
+#   # Default: true
+#   log_api: true
 #   # Where to write audit log entries:
 #   #   file            - rolling log files in `dir`
 #   #   stdout / stderr - only the given stream, nothing is written to `dir`
