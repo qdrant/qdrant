@@ -6,7 +6,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::data_types::vectors::TypedMultiDenseVectorRef;
 use crate::spaces::metric::Metric;
-use crate::types::{MultiVectorComparator, MultiVectorConfig};
+use crate::types::{Distance, MultiVectorComparator, MultiVectorConfig};
 use crate::vector_storage::VectorOffset;
 
 pub mod custom_query_scorer;
@@ -72,34 +72,45 @@ impl<TQueryScorer: QueryScorer> QueryScorerBytes for QueryScorerBytesImpl<TQuery
     }
 }
 
-/// Colbert MaxSim metric, metric for multi-dense vectors
-/// <https://arxiv.org/pdf/2112.01488.pdf>, figure 1
-/// This metric is also implemented in `QuantizedMultivectorStorage` structure for quantized data.
+/// ColBERT MaxSim for multi-dense vectors (see <https://arxiv.org/pdf/2112.01488.pdf>, figure 1).
+/// Quantized vectors have a separate implementation in `QuantizedMultivectorStorage`.
 ///
-/// Disclaimer: this score is not equivalent to the original Colbert metric for Euclidean space because we do not apply the post-processing step.
-/// In that case the score value will be different but the ranking will be the same.
-/// We do that because of performance reasons and complex sort ordering of the vectors when applying the post-processing step.
+/// For Euclidean distance, sum the nearest distances for each query vector.
+/// Summing their squares instead can change the ranking.
 pub fn score_max_similarity<T: PrimitiveVectorElement, TMetric: Metric<T>>(
     multi_dense_a: TypedMultiDenseVectorRef<'_, T>,
     multi_dense_b: TypedMultiDenseVectorRef<'_, T>,
 ) -> ScoreType {
     debug_assert!(!multi_dense_a.is_empty());
-    // `multi_dense_b` is empty for a point without the vector: it matches
-    // nothing, so it scores -inf.
+
     let mut sum = 0.0;
     for dense_a in multi_dense_a.multi_vectors() {
-        let mut max_sim = ScoreType::NEG_INFINITY;
-        // manual `max_by` for performance
-        for dense_b in multi_dense_b.multi_vectors() {
-            let sim = TMetric::similarity(dense_a, dense_b);
-            if sim > max_sim {
-                max_sim = sim;
-            }
-        }
-        // sum of max similarity
-        sum += max_sim;
+        let max_sim = best_match::<T, TMetric>(dense_a, multi_dense_b);
+        // Euclid returns negative squared distances. Only the best match needs a square root.
+        sum += if TMetric::distance() == Distance::Euclid {
+            -(-max_sim).sqrt()
+        } else {
+            max_sim
+        };
     }
     sum
+}
+
+/// A point without this vector matches nothing and keeps the score of -inf.
+#[inline]
+fn best_match<T: PrimitiveVectorElement, TMetric: Metric<T>>(
+    query: &[T],
+    point: TypedMultiDenseVectorRef<'_, T>,
+) -> ScoreType {
+    let mut max_sim = ScoreType::NEG_INFINITY;
+    // Manual max_by for performance.
+    for vector in point.multi_vectors() {
+        let sim = TMetric::similarity(query, vector);
+        if sim > max_sim {
+            max_sim = sim;
+        }
+    }
+    max_sim
 }
 
 fn score_multi<T: PrimitiveVectorElement, TMetric: Metric<T>>(
@@ -171,6 +182,49 @@ mod tests {
     }
 
     #[test]
+    fn test_euclidean_maxsim_ranking() {
+        let query = TypedMultiDenseVectorRef::new(&[0., 0., 100., 0.], 2);
+        let a = TypedMultiDenseVectorRef::new(&[3., 0., 103., 0.], 2);
+        let b = TypedMultiDenseVectorRef::new(&[0., 0., 105., 0.], 2);
+        let score = |point| score_max_similarity::<f32, EuclidMetric>(query, point);
+
+        // The nearest distances are (3, 3) and (0, 5). Squaring before
+        // summing would prefer A (18 < 25), although B is closer (5 < 6).
+        let (score_a, score_b) = (score(a), score(b));
+        assert!(score_b > score_a, "A = {score_a}, B = {score_b}");
+        assert_eq!(score_a, -6.);
+        assert_eq!(score_b, -5.);
+    }
+
+    #[test]
+    fn test_euclidean_maxsim_large_distances() {
+        let query = TypedMultiDenseVectorRef::new(&[0., 0., 0., 0.], 2);
+        let point = TypedMultiDenseVectorRef::new(&[1.0e19, 0.], 2);
+
+        // Squaring the sum would overflow to -inf, the score for a missing vector.
+        let score = score_max_similarity::<f32, EuclidMetric>(query, point);
+        assert_eq!(score, -2.0e19);
+    }
+
+    #[test]
+    fn test_euclidean_maxsim_single_query_and_missing_vector() {
+        let query = TypedMultiDenseVectorRef::new(&[0., 0.], 2);
+        let point = TypedMultiDenseVectorRef::new(&[1., 1., 2., 2.], 2);
+        // Single-row examples use the same units as multi-row examples in custom queries.
+        assert_eq!(
+            score_max_similarity::<f32, EuclidMetric>(query, point),
+            -2.0_f32.sqrt()
+        );
+        assert_eq!(best_match::<f32, EuclidMetric>(&[0., 0.], point), -2.);
+
+        let missing = TypedMultiDenseVectorRef::new(&[], 2);
+        assert_eq!(
+            score_max_similarity::<f32, EuclidMetric>(point, missing),
+            ScoreType::NEG_INFINITY
+        );
+    }
+
+    #[test]
     fn test_score_multi_euclidean() {
         let a = MultiDenseVectorInternal::try_from(vec![
             vec![1.0, 2.0, 3.0],
@@ -185,7 +239,7 @@ mod tests {
         let b = MultiDenseVectorInternal::try_from(vec![vec![3.0, 3.0, 3.0], vec![4.0, 2.0, 1.0]])
             .unwrap();
         let score = score_max_similarity::<f32, EuclidMetric>((&a).into(), (&b).into());
-        // proper value according to theory should be `5.9777255` but we do not apply post-processing step
-        assert_eq!(score, -19.);
+        let expected = 5.0_f32.sqrt() + 14.0_f32.sqrt();
+        assert!((score + expected).abs() < 1e-6);
     }
 }

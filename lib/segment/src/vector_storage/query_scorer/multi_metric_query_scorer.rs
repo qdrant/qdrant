@@ -5,12 +5,13 @@ use common::generic_consts::Random;
 use common::typelevel::False;
 use common::types::{PointOffsetType, ScoreType};
 
-use super::score_multi;
+use super::{best_match, score_multi};
 use crate::common::operation_error::OperationResult;
 use crate::data_types::named_vectors::CowMultiVector;
 use crate::data_types::primitive::PrimitiveVectorElement;
 use crate::data_types::vectors::{
     DenseVector, MultiDenseVectorInternal, TypedMultiDenseVector, TypedMultiDenseVectorRef,
+    VectorInternal,
 };
 use crate::spaces::metric::Metric;
 use crate::vector_storage::MultiVectorStorageRead;
@@ -25,6 +26,7 @@ pub struct MultiMetricQueryScorer<
     hw: HwScale,
     vector_storage: &'a TVectorStorage,
     query: TypedMultiDenseVector<TElement>,
+    is_dense: bool,
     metric: PhantomData<TMetric>,
 }
 
@@ -35,14 +37,16 @@ impl<
     TVectorStorage: MultiVectorStorageRead<TElement>,
 > MultiMetricQueryScorer<'a, TElement, TMetric, TVectorStorage>
 {
-    pub fn new(query: &MultiDenseVectorInternal, vector_storage: &'a TVectorStorage) -> Self {
+    pub fn new(query: VectorInternal, vector_storage: &'a TVectorStorage) -> OperationResult<Self> {
+        let is_dense = matches!(query, VectorInternal::Dense(_));
+        let query = MultiDenseVectorInternal::try_from(query)?;
         let mut preprocessed = DenseVector::new();
         for slice in query.multi_vectors() {
             preprocessed.extend_from_slice(&TMetric::preprocess(slice.to_vec()));
         }
         let preprocessed = MultiDenseVectorInternal::new(preprocessed, query.dim);
 
-        Self {
+        Ok(Self {
             hw: HwScale {
                 cpu: query.dim * size_of::<TElement>(),
                 vector_io_read: if vector_storage.is_cold() {
@@ -52,9 +56,10 @@ impl<
                 },
             },
             query: TElement::from_float_multivector(CowMultiVector::Owned(preprocessed)).to_owned(),
+            is_dense,
             vector_storage,
             metric: PhantomData,
-        }
+        })
     }
 
     fn score_multi(
@@ -74,6 +79,12 @@ impl<
     }
 
     fn score_ref(&self, v2: TypedMultiDenseVectorRef<TElement>) -> ScoreType {
+        // A flat query against a multivector field uses the ordinary dense score.
+        // Its distance is postprocessed just like a query against a dense field.
+        if self.is_dense {
+            self.hw.cpu(v2.vectors_count());
+            return best_match::<TElement, TMetric>(&self.query.flattened_vectors, v2);
+        }
         self.score_multi(TypedMultiDenseVectorRef::from(&self.query), v2)
     }
 }

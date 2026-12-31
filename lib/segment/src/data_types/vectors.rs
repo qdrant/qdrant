@@ -17,7 +17,7 @@ use super::primitive::PrimitiveVectorElement;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::utils::transpose_map_into_named_vector;
 use crate::data_types::segment_record::NamedVectorsOwned;
-use crate::types::{VectorName, VectorNameBuf};
+use crate::types::{Distance, VectorName, VectorNameBuf};
 use crate::vector_storage::query::{
     ContextQuery, DiscoverQuery, NaiveFeedbackQuery, RecoQuery, TransformInto,
 };
@@ -56,6 +56,11 @@ impl Hash for VectorInternal {
 }
 
 impl VectorInternal {
+    /// Euclidean MaxSim scores are sums of distances, not squared distances.
+    pub fn sums_euclidean_distances(&self, distance: Distance) -> bool {
+        distance == Distance::Euclid && matches!(self, Self::MultiDense(_))
+    }
+
     /// Returns the estimated cost of using this vector in terms of the number of how many similarity comparisons vector will make against one point.
     pub fn similarity_cost(&self) -> usize {
         match self {

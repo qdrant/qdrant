@@ -606,7 +606,7 @@ fn new_multi_scorer_with_metric<
     match query {
         QueryVector::Nearest(vector) => {
             let query_scorer =
-                MultiMetricQueryScorer::<_, TMetric, _>::new(&vector.try_into()?, vector_storage);
+                MultiMetricQueryScorer::<_, TMetric, _>::new(vector, vector_storage)?;
             raw_scorer_from_query_scorer(query_scorer)
         }
         QueryVector::RecommendBestScore(reco_query) => {

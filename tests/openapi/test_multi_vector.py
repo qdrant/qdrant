@@ -1,3 +1,5 @@
+from math import sqrt
+
 import pytest
 
 from .helpers.collection_setup import drop_collection
@@ -13,7 +15,9 @@ def setup(on_disk_vectors, collection_name):
 
 def multivector_collection_setup(
         collection_name='test_collection',
-        on_disk_vectors=False):
+        on_disk_vectors=False,
+        size=4,
+        distance="Dot"):
     drop_collection(collection_name=collection_name)
 
     response = request_with_validation(
@@ -23,8 +27,8 @@ def multivector_collection_setup(
         body={
             "vectors": {
                 "my-multivec": {
-                    "size": 4,
-                    "distance": "Dot",
+                    "size": size,
+                    "distance": distance,
                     "on_disk": on_disk_vectors,
                     "multivector_config": {
                         "comparator": "max_sim"
@@ -370,34 +374,9 @@ def test_search_legacy_api(collection_name):
     assert response.ok
     assert len(response.json()['result']['points']) == 3
 
-# document special case for Euclidean distance
-def test_multi_with_euclidean(collection_name):
-    drop_collection(collection_name=collection_name)
 
-    response = request_with_validation(
-        api='/collections/{collection_name}',
-        method="PUT",
-        path_params={'collection_name': collection_name},
-        body={
-            "vectors": {
-                "my-multivec": {
-                    "size": 3,
-                    "distance": "Euclid",
-                    "multivector_config": {
-                        "comparator": "max_sim"
-                    }
-                }
-            },
-        }
-    )
-    assert response.ok
-
-    response = request_with_validation(
-        api='/collections/{collection_name}',
-        method="GET",
-        path_params={'collection_name': collection_name},
-    )
-    assert response.ok
+def test_multi_with_euclidean(collection_name, on_disk_vectors):
+    multivector_collection_setup(collection_name, on_disk_vectors, size=3, distance="Euclid")
 
     # insert vector
     response = request_with_validation(
@@ -482,4 +461,97 @@ def test_multi_with_euclidean(collection_name):
     assert response.json()['result']['points'][0]['score'] == 0.0
 
     assert response.json()['result']['points'][1]['id'] == 2
-    assert response.json()['result']['points'][1]['score'] == 4.358899 # see `score_max_similarity` for details
+    assert response.json()['result']['points'][1]['score'] == pytest.approx(sqrt(5) + sqrt(14))
+
+
+@pytest.mark.parametrize(
+    "query, first, second, scores, threshold",
+    [
+        # Point 2 wins by distance (0 + 5 < 3 + 3), but loses by squared distance.
+        pytest.param(
+            [[0.0, 0.0], [100.0, 0.0]], [[3.0, 0.0], [103.0, 0.0]], [[0.0, 0.0], [105.0, 0.0]],
+            [5.0, 6.0], 5.5, id="ranking",
+        ),
+        # Both sums fit in f32, but squaring either sum would produce infinity.
+        pytest.param(
+            [[0.0, 0.0], [0.0, 0.0]], [[1.1e19, 0.0]], [[1.0e19, 0.0]],
+            [2.0e19, 2.2e19], 2.1e19, id="large-distances",
+        ),
+        pytest.param(
+            [[0.0, 0.0]], [[6.0, 0.0]], [[3.0, 4.0]],
+            [5.0, 6.0], 5.5, id="single-row",
+        ),
+        pytest.param(
+            [0.0, 0.0], [[6.0, 0.0]], [[3.0, 4.0]],
+            [5.0, 6.0], 5.5, id="dense-query",
+        ),
+    ],
+)
+def test_euclidean_maxsim_ranking(
+        collection_name, on_disk_vectors, query, first, second, scores, threshold):
+    multivector_collection_setup(collection_name, on_disk_vectors, size=2, distance="Euclid")
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 1, "vector": {"my-multivec": first}},
+                {"id": 2, "vector": {"my-multivec": second}},
+            ]
+        },
+    )
+    assert response.ok
+
+    def search(**params):
+        result = request_with_validation(
+            api='/collections/{collection_name}/points/query',
+            method="POST",
+            path_params={'collection_name': collection_name},
+            body={
+                "query": query,
+                "using": "my-multivec",
+                "params": {"exact": True},
+                **params,
+            },
+        )
+        assert result.ok
+        return result.json()["result"]["points"]
+
+    hits = search(limit=2)
+    assert [p["id"] for p in hits] == [2, 1]
+    assert [p["score"] for p in hits] == pytest.approx(scores)
+    assert search(limit=1) == hits[:1]
+    assert search(limit=2, score_threshold=threshold) == hits[:1]
+
+
+def test_euclidean_maxsim_mixed_examples(collection_name, on_disk_vectors):
+    multivector_collection_setup(collection_name, on_disk_vectors, size=2, distance="Euclid")
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={"points": [{"id": 1, "vector": {"my-multivec": [[3.0, 0.0]]}}]},
+    )
+    assert response.ok
+
+    # Combining one-row and two-row examples must add three distances in the same units.
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/query',
+        method="POST",
+        path_params={'collection_name': collection_name},
+        body={
+            "query": {
+                "recommend": {
+                    "positive": [[[0.0, 0.0]], [[0.0, 0.0], [0.0, 0.0]]],
+                    "strategy": "sum_scores",
+                }
+            },
+            "using": "my-multivec",
+            "params": {"exact": True},
+        },
+    )
+    assert response.ok
+    assert response.json()["result"]["points"][0]["score"] == -9.0

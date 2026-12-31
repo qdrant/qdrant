@@ -8,7 +8,6 @@ use segment::types::{
     DEFAULT_FULL_SCAN_THRESHOLD, Distance, Filter, ScoredPoint, validate_search_params,
 };
 use shard::query::query_context::init_query_context_with_stopping_flag;
-use shard::query::query_enum::QueryEnum;
 use shard::search::{CoreSearchRequest, SearchBatchGroup, group_search_batches};
 use shard::search_result_aggregator::BatchResultAggregator;
 use shard::search_shared_filter::share_group_filters;
@@ -209,20 +208,7 @@ fn postprocess_scores(
     search: &CoreSearchRequest,
     distance: Distance,
 ) {
-    match &search.query {
-        // Only plain nearest-neighbour scores are raw segment distances; every other query
-        // already produces a comparable score of its own.
-        QueryEnum::Nearest(_) => {
-            for point in points.iter_mut() {
-                point.score = distance.postprocess_score(point.score);
-            }
-        }
-        QueryEnum::RecommendBestScore(_) => (),
-        QueryEnum::RecommendSumScores(_) => (),
-        QueryEnum::Discover(_) => (),
-        QueryEnum::Context(_) => (),
-        QueryEnum::FeedbackNaive(_) => (),
-    }
+    search.query.postprocess_scores(distance, points);
 
     if let Some(score_threshold) = search.score_threshold {
         let order = search.query.score_order(distance);
