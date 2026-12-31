@@ -46,8 +46,6 @@ impl RequestHwCounter {
     }
 
     pub fn to_rest_api(self) -> Option<api::rest::models::HardwareUsage> {
-        #[cfg(feature = "tracing")]
-        self.record_on_current_span();
         if self.report_to_api {
             let data = self.counter.hw_data();
             let m = |metric: HwMetric| Some(data[metric]);
@@ -70,10 +68,19 @@ impl RequestHwCounter {
     }
 
     pub fn to_grpc_api(self) -> Option<api::grpc::qdrant::HardwareUsage> {
-        #[cfg(feature = "tracing")]
-        self.record_on_current_span();
         self.report_to_api
             .then(|| api::grpc::qdrant::HardwareUsage::from(self.counter.hw_data()))
+    }
+}
+
+/// Records the counters when the request ends. Handlers that fail after doing work never reach
+/// `to_rest_api` or `to_grpc_api`, so recording on drop is what keeps the span's totals on the
+/// error paths. Every clone records on drop; the counters only grow, so the last write is the
+/// largest.
+#[cfg(feature = "tracing")]
+impl Drop for RequestHwCounter {
+    fn drop(&mut self) {
+        self.record_on_current_span();
     }
 }
 

@@ -151,6 +151,9 @@ mod span_tests {
 
     use super::TonicTelemetryLayer;
     use crate::common::telemetry_ops::requests_telemetry::TonicTelemetryCollector;
+    use common::ambient::AmbientContext;
+    use common::ambient::hw::{HardwareData, HwMetric};
+    use storage::content_manager::toc::request_hw_counter::RequestHwCounter;
 
     const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
     const METHOD: &str = "/qdrant.Points/Query";
@@ -187,5 +190,56 @@ mod span_tests {
             .expect("the gRPC request span is exported");
         assert_eq!(span.span_context.trace_id().to_string(), TRACE_ID);
         assert!(span.parent_span_is_remote);
+    }
+
+    #[tokio::test]
+    async fn grpc_request_span_records_hw_counters_on_error() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let collector = Arc::new(parking_lot::Mutex::new(TonicTelemetryCollector {
+            workers: vec![],
+        }));
+        // The handler does work and then fails, so it never turns the counter into a response.
+        let mut service = TonicTelemetryLayer::new(collector).layer(service_fn(
+            |_request: http::Request<()>| async {
+                let hw = AmbientContext::new();
+                hw.accumulate(HardwareData::from_fn(|metric| match metric {
+                    HwMetric::Cpu => 7,
+                    HwMetric::PayloadIoRead
+                    | HwMetric::PayloadIoWrite
+                    | HwMetric::PayloadIndexIoRead
+                    | HwMetric::PayloadIndexIoWrite
+                    | HwMetric::VectorIoRead
+                    | HwMetric::VectorIoWrite
+                    | HwMetric::RemoteIoCachedRead
+                    | HwMetric::RemoteIoNonCachedRead
+                    | HwMetric::RemoteIoRounds => 0,
+                }));
+                let _counter = RequestHwCounter::new(hw, false);
+                Err::<http::Response<()>, _>(std::io::Error::other("query failed"))
+            },
+        ));
+        let request = http::Request::builder().uri(METHOD).body(()).unwrap();
+        assert!(service.call(request).await.is_err());
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let span = spans
+            .iter()
+            .find(|span| span.name == METHOD)
+            .expect("the gRPC request span is exported");
+        let cpu = span
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "qdrant.hw.cpu")
+            .expect("the hardware counters are recorded on the failed request span")
+            .value
+            .clone();
+        assert_eq!(cpu, opentelemetry::Value::I64(7));
     }
 }
