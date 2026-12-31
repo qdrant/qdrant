@@ -8,7 +8,7 @@ use itertools::Either;
 use ordered_float::OrderedFloat;
 
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::types::{ExtendedPointId, ScoredPoint};
+use crate::types::{ExtendedPointId, ScoredPoint, ShardKey};
 
 /// Mitigates the impact of high rankings by outlier systems
 pub const DEFAULT_RRF_K: usize = 2;
@@ -56,8 +56,9 @@ pub fn rrf_scoring(
     k: usize,
     weights: Option<&[f32]>,
 ) -> OperationResult<Vec<ScoredPoint>> {
-    // track scored points by id
-    let mut points_by_id: AHashMap<ExtendedPointId, ScoredPoint> = AHashMap::new();
+    // track scored points by shard key and id
+    let mut points_by_id: AHashMap<(Option<ShardKey>, ExtendedPointId), ScoredPoint> =
+        AHashMap::new();
 
     let weights = if let Some(weights) = weights {
         if weights.len() != responses.len() {
@@ -75,7 +76,8 @@ pub fn rrf_scoring(
     for (response, weight) in responses.into_iter().zip(weights) {
         for (pos, mut point) in response.into_iter().enumerate() {
             let rrf_score = position_score(pos, k, weight);
-            match points_by_id.entry(point.id) {
+            let key = (point.shard_key.clone(), point.id);
+            match points_by_id.entry(key) {
                 Entry::Occupied(mut entry) => {
                     // accumulate score
                     entry.get_mut().score += rrf_score;
@@ -101,20 +103,59 @@ pub fn rrf_scoring(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ScoredPoint;
+    use crate::types::{ScoredPoint, ShardKey};
 
     fn make_scored_point(id: u64, score: f32) -> ScoredPoint {
+        make_scored_point_with_shard(id, score, None)
+    }
+
+    fn make_scored_point_with_shard(
+        id: u64,
+        score: f32,
+        shard_key: Option<ShardKey>,
+    ) -> ScoredPoint {
         ScoredPoint {
             id: id.into(),
             version: 0,
             score,
             payload: None,
             vector: None,
-            shard_key: None,
+            shard_key,
             order_value: None,
             location: None,
             prefetch: None,
         }
+    }
+
+    #[test]
+    fn test_rrf_scoring_keeps_same_id_across_shard_keys() {
+        let shard_x = Some(ShardKey::from("x".to_owned()));
+        let shard_y = Some(ShardKey::from("y".to_owned()));
+        let responses = vec![
+            vec![
+                make_scored_point_with_shard(1, 0.9, shard_x.clone()),
+                make_scored_point_with_shard(2, 0.8, shard_x.clone()),
+            ],
+            vec![
+                make_scored_point_with_shard(1, 0.7, shard_x.clone()),
+                make_scored_point_with_shard(1, 0.6, shard_y.clone()),
+            ],
+        ];
+
+        let scored_points = rrf_scoring(responses, DEFAULT_RRF_K, None).unwrap();
+        assert_eq!(scored_points.len(), 3);
+
+        let point_x = scored_points
+            .iter()
+            .find(|point| point.id == 1.into() && point.shard_key == shard_x)
+            .expect("point 1 from shard x must be kept");
+        assert!((point_x.score - 1.0).abs() < 1e-6);
+
+        let point_y = scored_points
+            .iter()
+            .find(|point| point.id == 1.into() && point.shard_key == shard_y)
+            .expect("point 1 from shard y must be kept");
+        assert!((point_y.score - 1.0 / 3.0).abs() < 1e-6);
     }
 
     #[test]

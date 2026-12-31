@@ -5,7 +5,7 @@ use common::types::ScoreType;
 use itertools::{Itertools, MinMaxResult};
 use ordered_float::OrderedFloat;
 
-use crate::types::{Order, PointIdType, ScoredPoint};
+use crate::types::{Order, PointIdType, ScoredPoint, ShardKey};
 
 pub struct ScoreFusion {
     /// Defines how to combine the scores of the same point in different lists
@@ -78,11 +78,12 @@ pub fn score_fusion(
                 ..p
             })
         })
-        // combine to deduplicate
+        // combine to deduplicate by shard key and id
         .fold(
-            AHashMap::<PointIdType, ScoredPoint>::new(),
+            AHashMap::<(Option<ShardKey>, PointIdType), ScoredPoint>::new(),
             |mut acc, point| {
-                acc.entry(point.id)
+                let key = (point.shard_key.clone(), point.id);
+                acc.entry(key)
                     .and_modify(|entry| match method {
                         Aggregation::Sum => entry.score += point.score,
                     })
@@ -188,6 +189,36 @@ mod tests {
             location: None,
             prefetch: None,
         }
+    }
+
+    #[test]
+    fn score_fusion_keeps_same_id_across_shard_keys() {
+        let shard_x = Some(ShardKey::from("x".to_owned()));
+        let shard_y = Some(ShardKey::from("y".to_owned()));
+
+        let mut point_x = point(1, 1.0);
+        point_x.shard_key = shard_x.clone();
+        let mut other_x = point(2, 0.5);
+        other_x.shard_key = shard_x.clone();
+        let mut point_y = point(1, 0.8);
+        point_y.shard_key = shard_y.clone();
+
+        let results = score_fusion(
+            vec![vec![point_x, other_x], vec![point_y]],
+            ScoreFusion::dbsf_weighted(vec![]),
+        );
+
+        assert_eq!(results.len(), 3);
+        assert!(
+            results
+                .iter()
+                .any(|point| point.id == 1.into() && point.shard_key == shard_x)
+        );
+        assert!(
+            results
+                .iter()
+                .any(|point| point.id == 1.into() && point.shard_key == shard_y)
+        );
     }
 
     fn assert_close(a: f32, b: f32) {

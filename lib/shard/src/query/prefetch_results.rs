@@ -8,7 +8,7 @@
 use std::mem;
 
 use ahash::AHashMap;
-use segment::types::{PointIdType, PrefetchResult, PrefetchResults, ScoredPoint};
+use segment::types::{PointIdType, PrefetchResult, PrefetchResults, ScoredPoint, ShardKey};
 
 use super::ScoringQuery;
 
@@ -42,7 +42,7 @@ impl SourceScore {
 #[derive(Debug, Default)]
 pub struct PrefetchResultsCollector {
     /// One table per source, in the order of the prefetches of the request
-    sources: Vec<AHashMap<PointIdType, PrefetchResult>>,
+    sources: Vec<AHashMap<(Option<ShardKey>, PointIdType), PrefetchResult>>,
 }
 
 impl PrefetchResultsCollector {
@@ -71,7 +71,9 @@ impl PrefetchResultsCollector {
                         prefetch: mem::take(&mut point.prefetch),
                     };
                     // Order-by may return the same point several times, keep the first (best) one
-                    table.entry(point.id).or_insert(result);
+                    table
+                        .entry((point.shard_key.clone(), point.id))
+                        .or_insert(result);
                 }
                 table
             })
@@ -81,17 +83,19 @@ impl PrefetchResultsCollector {
     }
 
     /// Results of a point in every source, `None` where the point is not in that source.
-    pub fn results_for(&self, point_id: PointIdType) -> PrefetchResults {
+    pub fn results_for(&self, point: &ScoredPoint) -> PrefetchResults {
+        let key = (point.shard_key.clone(), point.id);
         self.sources
             .iter()
-            .map(|table| table.get(&point_id).cloned())
+            .map(|table| table.get(&key).cloned())
             .collect()
     }
 
     /// Attach the recorded results to the points produced by rescoring the sources.
     pub fn attach(&self, points: &mut [ScoredPoint]) {
         for point in points {
-            point.prefetch = Some(self.results_for(point.id));
+            let prefetch = self.results_for(point);
+            point.prefetch = Some(prefetch);
         }
     }
 }
@@ -114,6 +118,31 @@ mod tests {
             location: None,
             prefetch,
         }
+    }
+
+    #[test]
+    fn test_collect_keeps_same_id_across_shard_keys() {
+        let mut point_x = point(1, 0.5, None);
+        point_x.shard_key = Some("x".into());
+        let mut point_y = point(1, 0.7, None);
+        point_y.shard_key = Some("y".into());
+
+        let mut sources = vec![vec![point_x.clone()], vec![point_y.clone()]];
+        let collector = PrefetchResultsCollector::collect(
+            &mut sources,
+            &[SourceScore::Scored, SourceScore::Scored],
+        );
+
+        let mut rescored = vec![point_x, point_y];
+        collector.attach(&mut rescored);
+
+        let prefetch_x = rescored[0].prefetch.as_ref().unwrap();
+        assert_eq!(prefetch_x[0].as_ref().unwrap().score, Some(0.5));
+        assert!(prefetch_x[1].is_none());
+
+        let prefetch_y = rescored[1].prefetch.as_ref().unwrap();
+        assert!(prefetch_y[0].is_none());
+        assert_eq!(prefetch_y[1].as_ref().unwrap().score, Some(0.7));
     }
 
     #[test]
