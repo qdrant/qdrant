@@ -68,8 +68,15 @@ pub fn mmr_from_points_with_vector(
         return Ok(candidates);
     }
 
-    // get similarities against query
-    let query_similarities = relevance_similarities(&volatile_storage, mmr.vector)?;
+    // MMR combines raw relevance and diversity scores. On a Euclidean multivector
+    // field, score a flat query as one row so both terms use distances.
+    let query =
+        if distance == Distance::Euclid && matches!(vectors[0], VectorInternal::MultiDense(_)) {
+            VectorInternal::MultiDense(mmr.vector.try_into()?)
+        } else {
+            mmr.vector
+        };
+    let query_similarities = relevance_similarities(&volatile_storage, query)?;
 
     // scorers to compare each candidate against the selected ones
     let scorers = vectors
