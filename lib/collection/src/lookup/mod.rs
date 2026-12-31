@@ -38,7 +38,7 @@ pub async fn lookup_ids<F, Fut>(
     routing_token: Option<RoutingToken>,
     shard_selection: &ShardSelectorInternal,
     timeout: Option<Duration>,
-) -> CollectionResult<HashMap<PseudoId, RecordInternal>>
+) -> CollectionResult<HashMap<PointIdType, RecordInternal>>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<Arc<Collection>>>,
@@ -64,6 +64,8 @@ where
         with_vector: request.with_vectors.unwrap_or_default(),
     };
 
+    // Key by the parsed point id. `PseudoId::from(point.id)` lowercases a UUID,
+    // so a group key the parser accepts in another spelling would miss.
     let result = collection
         .retrieve(
             point_request,
@@ -74,7 +76,7 @@ where
         )
         .await?
         .into_iter()
-        .map(|point| (PseudoId::from(point.id), point))
+        .map(|point| (point.id, point))
         .collect();
 
     Ok(result)
