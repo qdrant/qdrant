@@ -175,6 +175,10 @@ impl<S: UniversalRead> HnswGraph<S> {
         Ok(())
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "hnsw.graph_search", level = "debug", skip_all)
+    )]
     pub fn search(&self, args: GraphSearchArgs<'_>) -> OperationResult<Vec<ScoredPointOffset>> {
         let GraphSearchArgs {
             top,

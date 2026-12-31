@@ -3,6 +3,9 @@ pub mod default;
 pub mod handle;
 pub mod on_disk;
 
+#[cfg(feature = "otel")]
+pub mod otel;
+
 #[cfg(test)]
 mod test;
 
@@ -51,6 +54,8 @@ pub fn setup(mut config: config::LoggerConfig) -> anyhow::Result<LoggerHandle> {
     let default_logger = default::new_logger(&config.default);
     let (default_logger, default_logger_handle) = reload::Layer::new(default_logger);
     let reg = reg.with(default_logger);
+    #[cfg(feature = "otel")]
+    let reg = reg.with(otel::layer()?);
 
     let logger_handle = LoggerHandle::new(config, default_logger_handle, on_disk_logger_handle);
 

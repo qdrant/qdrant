@@ -85,6 +85,11 @@ pub struct PoolInterceptor {
     api_key: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
 }
 
+/// Adds outgoing request metadata, such as trace context. The server binary sets it once at
+/// startup when tracing is enabled, see `src/tracing/otel.rs`.
+pub static OUTGOING_METADATA_HOOK: std::sync::OnceLock<fn(&mut tonic::metadata::MetadataMap)> =
+    std::sync::OnceLock::new();
+
 impl PoolInterceptor {
     fn new(default_timeout: Duration, api_key: Option<String>) -> Self {
         Self {
@@ -111,6 +116,9 @@ impl Interceptor for PoolInterceptor {
             request
                 .metadata_mut()
                 .insert(HTTP_HEADER_API_KEY, api_key.clone());
+        }
+        if let Some(hook) = OUTGOING_METADATA_HOOK.get() {
+            hook(request.metadata_mut());
         }
         Ok(request)
     }
@@ -462,5 +470,22 @@ impl TransportChannelPool {
     /// Default time to wait for a request to complete.
     pub fn request_timeout(&self) -> Duration {
         self.grpc_timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interceptor_adds_metadata_from_the_outgoing_hook() {
+        fn hook(metadata: &mut tonic::metadata::MetadataMap) {
+            metadata.insert("x-outgoing-hook", "1".parse().unwrap());
+        }
+        let _ = OUTGOING_METADATA_HOOK.set(hook);
+
+        let mut interceptor = PoolInterceptor::new(Duration::from_secs(1), None);
+        let request = interceptor.call(Request::new(())).unwrap();
+        assert_eq!(request.metadata().get("x-outgoing-hook").unwrap(), "1");
     }
 }

@@ -42,6 +42,10 @@ struct IntermediateQueryInfo<'a> {
 
 impl Collection {
     /// query is a special case of query_batch with a single batch
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "collection.query", skip_all)
+    )]
     pub async fn query(
         &self,
         request: ShardQueryRequest,
@@ -514,6 +518,10 @@ impl Collection {
     /// still fail the whole batch.
     ///
     /// The returned vector always has the same length and order as `requests_batch`.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "collection.query", skip_all)
+    )]
     pub async fn query_batch_with_error_mode<F, Fut>(
         &self,
         requests_batch: Vec<(CollectionQueryRequest, ShardSelectorInternal)>,

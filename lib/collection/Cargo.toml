@@ -36,6 +36,11 @@ collection = { path = ".", features = ["testing"] }
 common = { path = "../common/common", features = ["testing"] }
 segment = { path = "../segment", default-features = false, features = ["testing"] }
 shard = { path = "../shard", default-features = false, features = ["testing"] }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["registry"] }
 
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]

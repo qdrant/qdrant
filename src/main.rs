@@ -376,6 +376,18 @@ fn spawn_deadlock_checker() {
         .unwrap();
 }
 
+/// Flushes queued OpenTelemetry spans when dropped. Created once tracing is set up, so the flush
+/// runs on every exit path from `main`.
+#[cfg(feature = "otel")]
+struct OtelShutdownGuard;
+
+#[cfg(feature = "otel")]
+impl Drop for OtelShutdownGuard {
+    fn drop(&mut self) {
+        crate::tracing::otel::shutdown();
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     install_default_crypto_provider();
 
@@ -410,6 +422,10 @@ fn main() -> anyhow::Result<()> {
             .logger
             .with_top_level_directive(settings.log_level.clone()),
     )?;
+
+    // Flushes the OpenTelemetry exporter however `main` exits, including error returns and panics.
+    #[cfg(feature = "otel")]
+    let _otel_shutdown = OtelShutdownGuard;
 
     remove_started_file_indicator();
 

@@ -26,6 +26,10 @@ impl SegmentsSearcher {
     ///
     /// If an id is not found in the segments, it won't be included in the output.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "payload.retrieve", level = "debug", skip_all)
+    )]
     pub async fn retrieve(
         segments: LockedSegmentHolder,
         points: &[PointIdType],
