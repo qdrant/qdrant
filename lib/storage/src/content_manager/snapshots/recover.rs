@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use collection::collection::Collection;
 use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
-use collection::config::CollectionConfigInternal;
+use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
+use collection::operations::types::{SparseIndexParams, SparseVectorParams};
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::check_shard_path;
 use collection::shards::replica_set::replica_set_state::{
@@ -14,6 +15,7 @@ use collection::shards::shard::{PeerId, ShardId};
 use common::ambient::AmbientFutureExt;
 use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
+use segment::data_types::modifier::Modifier;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
@@ -262,21 +264,10 @@ pub(super) async fn recover_from_snapshot_data(
 
     let state = collection.state().await;
 
-    // Check config compatibility
-    // Check vectors config
-    if snapshot_config.params.vectors != state.config.params.vectors {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {:?}",
-            state.config.params.vectors, snapshot_config.params.vectors
-        )));
-    }
-    // Check shard number
-    if snapshot_config.params.shard_number != state.config.params.shard_number {
-        return Err(StorageError::bad_input(format!(
-            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {:?}",
-            state.config.params.shard_number, snapshot_config.params.shard_number
-        )));
-    }
+    // Dense vectors, sparse vectors, and shard count must match. A sparse
+    // vector present only in the snapshot used to be accepted, then queries
+    // for that name panicked.
+    ensure_snapshot_compatible(&snapshot_config.params, &state.config.params)?;
 
     let is_manual_recovery_state_supported = toc
         .get_channel_service()
@@ -483,4 +474,228 @@ pub(super) async fn recover_from_snapshot_data(
     tokio_fs::remove_dir_all(&tmp_collection_dir).await?;
 
     Ok(true)
+}
+
+/// Refuse recovery into an existing collection whose vector schema or shard
+/// count does not match the snapshot.
+fn ensure_snapshot_compatible(
+    snapshot: &CollectionParams,
+    existing: &CollectionParams,
+) -> Result<(), StorageError> {
+    if snapshot.vectors != existing.vectors {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {:?}",
+            existing.vectors, snapshot.vectors
+        )));
+    }
+    // An absent sparse-vector map and an empty one describe the same storage.
+    let sparse_vectors_match = match (&snapshot.sparse_vectors, &existing.sparse_vectors) {
+        (Some(a), Some(b)) => {
+            // An absent sparse index and an index with no settings are equivalent.
+            let compatible = |x: &SparseVectorParams, y: &SparseVectorParams| {
+                let mut x = x.clone();
+                let mut y = y.clone();
+                x.index = x
+                    .index
+                    .filter(|index| *index != SparseIndexParams::default());
+                y.index = y
+                    .index
+                    .filter(|index| *index != SparseIndexParams::default());
+                // An absent modifier and an explicit none both disable IDF weighting.
+                x.modifier = x.modifier.filter(|modifier| *modifier != Modifier::None);
+                y.modifier = y.modifier.filter(|modifier| *modifier != Modifier::None);
+                x == y
+            };
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(name, x)| b.get(name).is_some_and(|y| compatible(x, y)))
+        }
+        (Some(a), None) | (None, Some(a)) => a.is_empty(),
+        (None, None) => true,
+    };
+    if !sparse_vectors_match {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection sparse vectors: {:?} Snapshot sparse vectors: {:?}",
+            existing.sparse_vectors, snapshot.sparse_vectors
+        )));
+    }
+    if snapshot.shard_number != existing.shard_number {
+        return Err(StorageError::bad_input(format!(
+            "Snapshot is not compatible with existing collection: Collection shard number: {:?} Snapshot shard number: {:?}",
+            existing.shard_number, snapshot.shard_number
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+
+    use collection::config::CollectionParams;
+    use collection::operations::types::{SparseIndexParams, SparseVectorParams, VectorsConfig};
+    use collection::operations::vector_params_builder::VectorParamsBuilder;
+    use segment::data_types::modifier::Modifier;
+    use segment::types::Distance;
+
+    use super::ensure_snapshot_compatible;
+    use crate::StorageError;
+
+    fn params_with_sparse(sparse_name: Option<&str>) -> CollectionParams {
+        let mut params = CollectionParams::empty();
+        params.vectors = VectorsConfig::Multi(BTreeMap::from([(
+            "d".to_string(),
+            VectorParamsBuilder::new(2, Distance::Dot).build(),
+        )]));
+        if let Some(name) = sparse_name {
+            params.sparse_vectors = Some(BTreeMap::from([(
+                name.to_string(),
+                SparseVectorParams {
+                    index: None,
+                    modifier: None,
+                },
+            )]));
+        }
+        params
+    }
+
+    fn assert_incompatible(snapshot: &CollectionParams, existing: &CollectionParams) {
+        let err = ensure_snapshot_compatible(snapshot, existing).unwrap_err();
+        let StorageError::BadInput { description } = err else {
+            panic!("expected bad input, got {err:?}");
+        };
+        assert!(
+            description.starts_with("Snapshot is not compatible with existing collection"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn sparse_vector_mismatch_is_incompatible() {
+        let existing = params_with_sparse(None);
+        let snapshot = params_with_sparse(Some("s"));
+        assert_incompatible(&snapshot, &existing);
+
+        let existing = params_with_sparse(Some("s"));
+        let snapshot = params_with_sparse(Some("other"));
+        assert_incompatible(&snapshot, &existing);
+    }
+
+    #[test]
+    fn matching_sparse_vectors_are_compatible() {
+        let without = params_with_sparse(None);
+        assert!(ensure_snapshot_compatible(&without, &without).is_ok());
+
+        let with_sparse = params_with_sparse(Some("s"));
+        assert!(ensure_snapshot_compatible(&with_sparse, &with_sparse).is_ok());
+    }
+
+    #[test]
+    fn dense_or_shard_mismatch_stays_incompatible() {
+        let existing = params_with_sparse(None);
+        let mut snapshot = params_with_sparse(None);
+        snapshot.vectors = VectorsConfig::Multi(BTreeMap::from([(
+            "other".to_string(),
+            VectorParamsBuilder::new(2, Distance::Dot).build(),
+        )]));
+        assert_incompatible(&snapshot, &existing);
+
+        let mut snapshot = params_with_sparse(Some("s"));
+        snapshot.shard_number = NonZeroU32::new(3).expect("shard number");
+        let existing = params_with_sparse(Some("s"));
+        assert_incompatible(&snapshot, &existing);
+    }
+    #[test]
+    fn absent_and_empty_sparse_vectors_are_compatible() {
+        let absent = params_with_sparse(None);
+        let mut empty = params_with_sparse(None);
+        empty.sparse_vectors = Some(BTreeMap::new());
+
+        assert!(ensure_snapshot_compatible(&absent, &empty).is_ok());
+        assert!(ensure_snapshot_compatible(&empty, &absent).is_ok());
+
+        let nonempty = params_with_sparse(Some("s"));
+        assert_incompatible(&empty, &nonempty);
+        assert_incompatible(&nonempty, &empty);
+        assert_incompatible(&nonempty, &absent);
+    }
+
+    #[test]
+    fn absent_and_default_sparse_index_are_compatible() {
+        let absent = params_with_sparse(Some("s"));
+        let with_params = |params: SparseVectorParams| {
+            let mut collection = params_with_sparse(Some("s"));
+            collection
+                .sparse_vectors
+                .as_mut()
+                .unwrap()
+                .insert("s".to_string(), params);
+            collection
+        };
+        let default_index = with_params(serde_json::from_str(r#"{"index": {}}"#).unwrap());
+        assert_eq!(
+            default_index.sparse_vectors.as_ref().unwrap()["s"].index,
+            Some(SparseIndexParams::default())
+        );
+
+        assert!(ensure_snapshot_compatible(&absent, &default_index).is_ok());
+        assert!(ensure_snapshot_compatible(&default_index, &absent).is_ok());
+
+        let different = [
+            SparseVectorParams {
+                index: Some(SparseIndexParams {
+                    full_scan_threshold: Some(100),
+                    ..SparseIndexParams::default()
+                }),
+                modifier: None,
+            },
+            SparseVectorParams {
+                index: None,
+                modifier: Some(Modifier::Idf),
+            },
+            SparseVectorParams {
+                index: Some(SparseIndexParams::default()),
+                modifier: Some(Modifier::Idf),
+            },
+        ];
+        for params in different {
+            let other = with_params(params);
+            assert_incompatible(&absent, &other);
+            assert_incompatible(&other, &absent);
+            assert_incompatible(&default_index, &other);
+            assert_incompatible(&other, &default_index);
+        }
+    }
+
+    #[test]
+    fn absent_and_none_sparse_modifiers_are_compatible() {
+        let sparse = |index: Option<SparseIndexParams>, modifier: Option<Modifier>| {
+            let mut params = params_with_sparse(Some("s"));
+            params
+                .sparse_vectors
+                .as_mut()
+                .unwrap()
+                .insert("s".to_string(), SparseVectorParams { index, modifier });
+            params
+        };
+        let default_index: SparseVectorParams =
+            serde_json::from_str(r#"{"index": {}, "modifier": "none"}"#).unwrap();
+        assert_eq!(default_index.modifier, Some(Modifier::None));
+
+        let absent = sparse(None, None);
+        let explicit = [
+            sparse(None, Some(Modifier::None)),
+            sparse(default_index.index, default_index.modifier),
+        ];
+        let idf = sparse(None, Some(Modifier::Idf));
+        for equivalent in &explicit {
+            assert!(ensure_snapshot_compatible(&absent, equivalent).is_ok());
+            assert!(ensure_snapshot_compatible(equivalent, &absent).is_ok());
+            assert_incompatible(equivalent, &idf);
+            assert_incompatible(&idf, equivalent);
+        }
+        assert_incompatible(&absent, &idf);
+        assert_incompatible(&idf, &absent);
+    }
 }

@@ -1,15 +1,32 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use segment::types::ScoredPoint;
+use segment::types::{Distance, ScoredPoint};
 use shard::common::stopping_guard::StoppingGuard;
 use shard::query::query_enum::QueryEnum;
-use shard::search::CoreSearchRequestBatch;
+use shard::search::{CoreSearchRequest, CoreSearchRequestBatch};
 
 use super::LocalShard;
 use crate::collection_manager::segments_searcher::SegmentsSearcher;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
+use crate::config::CollectionParams;
 use crate::operations::types::{CollectionError, CollectionResult};
+
+/// Distances for each search, in request order.
+///
+/// A vector name that is not in the collection config is a client error.
+/// Returning it keeps a query for that name from panicking the request handler
+/// when segment data still has the vector (for example after a sparse snapshot
+/// was recovered into a collection created without it).
+fn search_distances(
+    params: &CollectionParams,
+    searches: &[CoreSearchRequest],
+) -> CollectionResult<Vec<Distance>> {
+    searches
+        .iter()
+        .map(|req| params.get_distance(req.query.get_vector_name()))
+        .collect()
+}
 
 // Chunk requests for parallelism in certain scenarios
 //
@@ -117,16 +134,9 @@ impl LocalShard {
                 return Ok(vec![]);
             };
 
-            // Resolve the per-request distances now, rather than cloning all collection params
-            let distances = core_request
-                .searches
-                .iter()
-                .map(|req| {
-                    collection_config
-                        .params
-                        .get_distance(req.query.get_vector_name())
-                })
-                .collect::<Vec<_>>();
+            // Resolve the per-request distances now, rather than cloning all collection params.
+            // An unknown vector name is returned to the client instead of unwrapped later.
+            let distances = search_distances(&collection_config.params, &core_request.searches)?;
 
             (
                 query_context,
@@ -161,7 +171,6 @@ impl LocalShard {
             .zip(core_request.searches.iter())
             .zip(distances)
             .map(|((vector_res, req), distance)| {
-                let distance = distance.unwrap();
                 let processed_res = vector_res.into_iter().map(|mut scored_point| {
                     match req.query {
                         QueryEnum::Nearest(_) => {
@@ -190,5 +199,75 @@ impl LocalShard {
             })
             .collect();
         Ok(top_results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use segment::data_types::vectors::{NamedQuery, VectorInternal};
+    use segment::types::Distance;
+    use shard::query::query_enum::QueryEnum;
+    use shard::search::CoreSearchRequest;
+
+    use super::search_distances;
+    use crate::config::CollectionParams;
+    use crate::operations::types::{CollectionError, SparseVectorParams, VectorsConfig};
+    use crate::operations::vector_params_builder::VectorParamsBuilder;
+
+    fn dense_only(name: &str) -> CollectionParams {
+        let mut params = CollectionParams::empty();
+        params.vectors = VectorsConfig::Multi(BTreeMap::from([(
+            name.to_string(),
+            VectorParamsBuilder::new(2, Distance::Dot).build(),
+        )]));
+        params
+    }
+
+    fn request_using(name: &str) -> CoreSearchRequest {
+        CoreSearchRequest {
+            query: QueryEnum::Nearest(NamedQuery::new(VectorInternal::Dense(vec![1.0, 0.0]), name)),
+            filter: None,
+            params: None,
+            limit: 10,
+            offset: 0,
+            with_payload: None,
+            with_vector: None,
+            score_threshold: None,
+        }
+    }
+
+    #[test]
+    fn unconfigured_vector_name_is_a_client_error() {
+        let params = dense_only("d");
+        let err = search_distances(&params, &[request_using("s")]).unwrap_err();
+        let CollectionError::BadInput { description } = err else {
+            panic!("expected bad input, got {err:?}");
+        };
+        assert!(
+            description.contains("`s`"),
+            "error should name the missing vector: {description}"
+        );
+        assert!(
+            description.contains('d'),
+            "error should name the configured vector: {description}"
+        );
+    }
+
+    #[test]
+    fn configured_dense_and_sparse_names_resolve() {
+        let mut params = dense_only("d");
+        params.sparse_vectors = Some(BTreeMap::from([(
+            "s".to_string(),
+            SparseVectorParams {
+                index: None,
+                modifier: None,
+            },
+        )]));
+
+        let distances =
+            search_distances(&params, &[request_using("d"), request_using("s")]).unwrap();
+        assert_eq!(distances, vec![Distance::Dot, Distance::Dot]);
     }
 }
