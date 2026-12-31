@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use ahash::{AHashMap, AHashSet};
 use common::bitvec::DeletedBitVec;
 use common::types::PointOffsetType;
 use common::universal_io::{MmapFile, SortedBlockIndex, TypedStorage, UniversalRead};
 use serde::{Deserialize, Serialize};
 
-use crate::index::field_index::geo_hash::GeoHashRaw;
+use crate::index::field_index::geo_hash::{GeoHash, GeoHashRaw};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
 use crate::types::GeoPoint;
 
@@ -75,6 +77,41 @@ pub struct OnDiskGeoIndex<S: UniversalRead = MmapFile> {
     /// Whether the pages were left on disk at open rather than populated.
     pub(super) cold: bool,
     pub(super) legacy_encoding: bool,
+    /// Bounded in-memory overlay for legacy cold indexes that contain points at
+    /// remapped upper boundaries (latitude 90 / longitude 180), avoiding loading
+    /// the entire cold index into RAM.
+    pub(super) legacy_overlay: Option<Box<LegacyBoundaryOverlay>>,
+}
+
+pub(super) struct LegacyBoundaryOverlay {
+    /// Active point IDs with at least one remapped boundary value.
+    pub(super) remapped_points: AHashSet<PointOffsetType>,
+    /// New max-precision hashes -> active point IDs for all values of remapped points.
+    pub(super) added_points: BTreeMap<GeoHash, Vec<PointOffsetType>>,
+    /// Signed deltas (points_delta, values_delta) per prefix hash against on-disk counts.
+    pub(super) counts_delta: AHashMap<GeoHash, (i64, i64)>,
+    /// Per-point new max-precision hashes, used to update counts_delta on remove_point.
+    pub(super) point_new_hashes: AHashMap<PointOffsetType, Vec<GeoHash>>,
+}
+
+impl LegacyBoundaryOverlay {
+    pub(super) fn ram_usage_bytes(&self) -> usize {
+        self.remapped_points.capacity() * size_of::<PointOffsetType>()
+            + self.added_points.len() * (size_of::<GeoHash>() + size_of::<Vec<PointOffsetType>>())
+            + self
+                .added_points
+                .values()
+                .map(|v| v.capacity() * size_of::<PointOffsetType>())
+                .sum::<usize>()
+            + self.counts_delta.capacity() * (size_of::<GeoHash>() + size_of::<(i64, i64)>())
+            + self.point_new_hashes.capacity()
+                * (size_of::<PointOffsetType>() + size_of::<Vec<GeoHash>>())
+            + self
+                .point_new_hashes
+                .values()
+                .map(|v| v.capacity() * size_of::<GeoHash>())
+                .sum::<usize>()
+    }
 }
 
 pub(in super::super) struct Storage<S: UniversalRead = MmapFile> {

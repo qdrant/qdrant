@@ -290,6 +290,12 @@ fn reaches_upper_boundary(value: f64, longitude: bool) -> bool {
     }
 }
 
+/// Encode using the legacy geohash behavior (without clamping upper boundaries).
+pub(crate) fn encode_legacy_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
+    GeoHash::try_from(encoded_string)
+}
+
 /// Whether older geo indexes stored this point in a different cell.
 pub(crate) fn has_remapped_geo_boundary(point: &GeoPoint) -> bool {
     reaches_upper_boundary(point.lon.0, true) || reaches_upper_boundary(point.lat.0, false)

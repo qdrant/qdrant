@@ -1483,6 +1483,7 @@ fn test_reload_legacy_geo_boundaries(#[case] index_type: IndexType) {
     fs_err::write(&stats_path, serde_json::to_vec(&stats).unwrap()).unwrap();
 
     let mut index = reload_index(index_type, &temp_dir, &deleted_with(&[2]));
+    assert_eq!(index.is_cold(), index_type == IndexType::OnDisk);
     let north_hash = encode_max_precision(north.lon.0, north.lat.0).unwrap();
     let east_hash = encode_max_precision(east.lon.0, east.lat.0).unwrap();
     let legacy_north_hash = encode_max_precision(0.0, -90.0).unwrap();
