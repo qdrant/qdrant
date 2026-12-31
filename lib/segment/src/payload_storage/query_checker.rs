@@ -219,6 +219,18 @@ where
         return Ok(field_condition.check_empty());
     }
 
+    // `is_empty` and `is_null` evaluate all resolved values of the field together,
+    // matching `NullIndex` and standalone `IsEmptyCondition` / `IsNullCondition`.
+    // Checking per value with `.any(...)` diverges on multi-value paths like `array[].field`.
+    if field_condition.values_count.is_none() {
+        if let Some(is_empty) = field_condition.is_empty {
+            return Ok(check_is_empty(field_values.iter().copied()) == is_empty);
+        }
+        if let Some(is_null) = field_condition.is_null {
+            return Ok(check_is_null(field_values.iter().copied()) == is_null);
+        }
+    }
+
     // This covers a case, when a field index affects the result of the condition.
     if let Some(field_indexes) = field_indexes {
         for p in field_values {
@@ -334,7 +346,10 @@ mod tests {
     use crate::id_tracker::in_memory_id_tracker::InMemoryIdTracker;
     use crate::id_tracker::{IdTracker, IdTrackerEnum};
     use crate::index::field_index::full_text_index::FullTextIndex;
-    use crate::index::field_index::{FieldIndex, ValueIndexer};
+    use crate::index::field_index::null_index::MutableNullIndex;
+    use crate::index::field_index::{
+        FieldIndex, FieldIndexBuilderTrait, PayloadFieldIndexRead, ValueIndexer,
+    };
     use crate::json_path::JsonPath;
     use crate::payload_json;
     use crate::payload_storage::PayloadStorage;
@@ -815,5 +830,124 @@ mod tests {
             !results[2],
             "Point 2 ('neutral text') must not match text_any('good cheap')"
         );
+    }
+
+    #[test]
+    fn test_field_condition_is_empty_is_null_matches_null_index_on_multivalue_paths() {
+        let payloads: Vec<Payload> = vec![
+            payload_json! { "array": [{ "field": [] }, { "field": 1 }] },
+            payload_json! { "array": [{ "field": 1 }, { "field": null }] },
+            payload_json! { "array": [{ "field": [] }, { "field": null }] },
+            payload_json! { "array": [{ "field": 1 }, { "field": 2 }] },
+            payload_json! { "array": [] },
+            payload_json! {},
+        ];
+
+        let key = JsonPath::new("array[].field");
+        let temp_dir = Builder::new()
+            .prefix("test_null_index_parity")
+            .tempdir()
+            .unwrap();
+        let _scope = ambient::test_guard();
+
+        let mut builder = MutableNullIndex::builder(temp_dir.path(), payloads.len()).unwrap();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let values: Vec<_> = payload.get_value(&key).iter().copied().collect();
+            builder.add_point(idx as PointOffsetType, &values).unwrap();
+        }
+        let null_index = builder.finalize().unwrap();
+        let empty_indexes = IndexesMap::new();
+
+        for (name, condition) in [
+            (
+                "is_empty=true",
+                FieldCondition::new_is_empty(key.clone(), true),
+            ),
+            (
+                "is_empty=false",
+                FieldCondition::new_is_empty(key.clone(), false),
+            ),
+            (
+                "is_null=true",
+                FieldCondition::new_is_null(key.clone(), true),
+            ),
+            (
+                "is_null=false",
+                FieldCondition::new_is_null(key.clone(), false),
+            ),
+        ] {
+            let indexed_matches: AHashSet<PointOffsetType> =
+                null_index.filter(&condition).unwrap().unwrap().collect();
+
+            let unindexed_matches: AHashSet<PointOffsetType> = payloads
+                .iter()
+                .enumerate()
+                .filter(|(_, payload)| {
+                    check_field_condition(&condition, *payload, &empty_indexes).unwrap()
+                })
+                .map(|(idx, _)| idx as PointOffsetType)
+                .collect();
+
+            assert_eq!(
+                unindexed_matches, indexed_matches,
+                "unindexed and NullIndex results diverged for {name}"
+            );
+        }
+
+        // Verify standalone IsEmpty / IsNull also agree with FieldCondition(is_empty/is_null = true)
+        let is_empty_cond = IsEmptyCondition {
+            is_empty: PayloadField { key: key.clone() },
+        };
+        let is_null_cond = IsNullCondition {
+            is_null: PayloadField { key: key.clone() },
+        };
+        let fc_is_empty = FieldCondition::new_is_empty(key.clone(), true);
+        let fc_is_null = FieldCondition::new_is_null(key.clone(), true);
+
+        for payload in &payloads {
+            assert_eq!(
+                check_field_condition(&fc_is_empty, payload, &empty_indexes).unwrap(),
+                check_is_empty_condition(&is_empty_cond, payload),
+            );
+            assert_eq!(
+                check_field_condition(&fc_is_null, payload, &empty_indexes).unwrap(),
+                check_is_null_condition(&is_null_cond, payload),
+            );
+        }
+
+        // Verify NestedCondition still evaluates per array element
+        let nested_empty = Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
+            key: JsonPath::new("array"),
+            filter: Filter::new_must(Condition::Field(FieldCondition::new_is_empty(
+                JsonPath::new("field"),
+                true,
+            ))),
+        })));
+        let nested_not_null = Filter::new_must(Condition::Nested(NestedCondition::new(Nested {
+            key: JsonPath::new("array"),
+            filter: Filter::new_must(Condition::Field(FieldCondition::new_is_null(
+                JsonPath::new("field"),
+                false,
+            ))),
+        })));
+
+        // Point 0 has one empty element and one non-empty element -> NestedCondition matches
+        assert!(check_payload(
+            Box::new(|| (&payloads[0]).into()),
+            None,
+            &HashMap::new(),
+            &nested_empty,
+            0,
+            &empty_indexes,
+        ));
+        // Point 1 has one non-null element and one null element -> NestedCondition matches
+        assert!(check_payload(
+            Box::new(|| (&payloads[1]).into()),
+            None,
+            &HashMap::new(),
+            &nested_not_null,
+            1,
+            &empty_indexes,
+        ));
     }
 }
