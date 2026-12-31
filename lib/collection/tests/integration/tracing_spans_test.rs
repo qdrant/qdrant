@@ -5,12 +5,16 @@
 
 #![cfg(feature = "tracing")]
 
+use api::rest::BatchErrorMode;
 use collection::operations::CollectionUpdateOperations;
 use collection::operations::point_ops::{
     BatchPersisted, BatchVectorStructPersisted, PointInsertOperationsInternal, PointOperations,
     WriteOrdering,
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
+use collection::operations::universal_query::collection_query::{
+    CollectionQueryRequest, Query, VectorInputInternal, VectorQuery,
+};
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
@@ -88,6 +92,47 @@ async fn query_emits_stage_spans_with_parent_links() {
             "missing span {expected}; got {names:?}",
         );
     }
+
+    // The REST and gRPC query paths enter through the batch entry point, which does not call
+    // `query`. It must emit the same collection-stage span.
+    let batch_request = CollectionQueryRequest {
+        prefetch: vec![],
+        query: Some(Query::Vector(VectorQuery::Nearest(
+            VectorInputInternal::Vector(VectorInternal::from(vec![1.0, 1.0, 0.5, 0.25])),
+        ))),
+        using: DEFAULT_VECTOR_NAME.into(),
+        filter: None,
+        score_threshold: None,
+        limit: 3,
+        offset: 0,
+        params: None,
+        with_vector: WithVector::Bool(false),
+        with_payload: WithPayloadInterface::Bool(false),
+        lookup_from: None,
+        with_prefetch_scores: WithPrefetchScores::DISABLED,
+    };
+    collection
+        .query_batch_with_error_mode(
+            vec![(batch_request, ShardSelectorInternal::All)],
+            |_name| async { unreachable!("collection lookup is not used in this test") },
+            None,
+            None,
+            None,
+            BatchErrorMode::FailBatch,
+        )
+        .measured(AmbientContext::new())
+        .await
+        .unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let collection_query_spans = spans
+        .iter()
+        .filter(|span| span.name == "collection.query")
+        .count();
+    assert_eq!(
+        collection_query_spans, 2,
+        "query and query_batch_with_error_mode must each emit one collection.query span",
+    );
 
     // Shards are searched concurrently, so each segment.search belongs to one of several
     // segments.search spans. Check that every segment.search has one of them as its parent.
