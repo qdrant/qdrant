@@ -30,6 +30,7 @@
 
 use common::ambient;
 use shard::resolve::resolve_operation;
+use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 use crate::operations::OperationWithClockTag;
@@ -133,7 +134,13 @@ impl LocalShard {
 
         // 5. Append + dispatch, still inside the fence so no foreign
         // operation can slip into the WAL between resolution and the append.
-        self.append_and_dispatch(OperationWithClockTag::new(resolved, clock_tag), wait)
+        //
+        // Waiting for a slot under the fence is fine: only the update worker
+        // frees slots, and it doesn't take `update_lock`.
+        let slot = Sender::clone(&self.update_sender.load_full())
+            .reserve_owned()
+            .await?;
+        self.append_and_dispatch(OperationWithClockTag::new(resolved, clock_tag), wait, slot)
             .await
     }
 }

@@ -14,7 +14,9 @@ use shard::count::CountRequestInternal;
 use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
 use shard::search::CoreSearchRequestBatch;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::error::{SendError, TrySendError};
+use tokio::sync::mpsc::{OwnedPermit, Sender};
+use tokio::sync::{RwLockReadGuard, oneshot};
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
@@ -82,9 +84,49 @@ impl LocalShard {
 
         self.check_wal_disk_space().await?;
 
-        let _update_lock = self.update_lock.read().await;
+        let (_update_lock, slot) = self.reserve_update_slot().await?;
 
-        self.append_and_dispatch(operation, wait).await
+        self.append_and_dispatch(operation, wait, slot).await
+    }
+
+    /// Take `update_lock` for reading together with a slot in the update queue.
+    ///
+    /// Never waits for one while holding the other:
+    /// - Waiting for a slot with the lock held blocks everything that needs the lock for writing,
+    ///   like updates by filter, for as long as the queue is full.
+    /// - Waiting for the lock with a slot held is a deadlock: the holder of the write lock can need
+    ///   a slot itself, to drain the queue.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe.
+    async fn reserve_update_slot(
+        &self,
+    ) -> CollectionResult<(RwLockReadGuard<'_, ()>, OwnedPermit<UpdateSignal>)> {
+        loop {
+            // Queue up for the lock first, so that a stream of writers can't starve us
+            let update_lock = self.update_lock.read().await;
+            let update_sender = self.update_sender.load_full();
+            match Sender::clone(&update_sender).try_reserve_owned() {
+                Ok(slot) => return Ok((update_lock, slot)),
+                Err(TrySendError::Full(_)) => drop(update_lock),
+                Err(TrySendError::Closed(_)) => return Err(SendError(()).into()),
+            }
+
+            let slot = Sender::clone(&update_sender).reserve_owned().await;
+
+            let Ok(update_lock) = self.update_lock.try_read() else {
+                // Releases the slot
+                continue;
+            };
+
+            // The queue can be replaced while we don't hold the lock, nothing reads the old one
+            if !Arc::ptr_eq(&update_sender, &self.update_sender.load()) {
+                continue;
+            }
+
+            return Ok((update_lock, slot?));
+        }
     }
 
     /// Fail if the disk is too full to safely grow the WAL.
@@ -102,15 +144,17 @@ impl LocalShard {
         Ok(())
     }
 
-    /// Shared tail of update submission: reserve a worker-channel slot, write
-    /// the operation to the WAL, and dispatch it to the update worker.
+    /// Shared tail of update submission: write the operation to the WAL, and
+    /// dispatch it to the update worker through the reserved queue slot.
     ///
     /// The caller must hold `update_lock` (read for regular submits, write
-    /// for the filter-resolving fence) across this call.
+    /// for the filter-resolving fence) across this call, and must have reserved
+    /// the slot in the current queue.
     pub(super) async fn append_and_dispatch(
         &self,
         mut operation: OperationWithClockTag,
         wait: WaitUntil,
+        slot: OwnedPermit<UpdateSignal>,
     ) -> CollectionResult<SubmitOutcome> {
         let (callback_sender, callback_receiver) = if wait.needs_callback() {
             let (tx, rx) = oneshot::channel();
@@ -119,10 +163,8 @@ impl LocalShard {
             (None, None)
         };
 
-        let pending_operations_count = self.update_queue_length();
-
-        let update_sender = self.update_sender.load();
-        let channel_permit = update_sender.reserve().await?;
+        // Don't count the slot reserved for this operation
+        let pending_operations_count = self.update_queue_length().saturating_sub(1);
 
         // Write a staging untagged update without its clock tag. Return the tag anyway, so the
         // update leader counts the update as accepted.
@@ -160,7 +202,7 @@ impl LocalShard {
         let clock_tag = clock_tag.or(untagged_clock_tag);
         let operation_in_ram = keep_operation_in_ram.then(|| Box::new(operation.operation));
 
-        channel_permit.send(UpdateSignal::Operation(OperationData {
+        slot.send(UpdateSignal::Operation(OperationData {
             op_num: operation_id,
             operation: operation_in_ram,
             sender: callback_sender,

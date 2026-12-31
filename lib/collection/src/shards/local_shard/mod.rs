@@ -23,6 +23,8 @@ mod optimizer_config_update_tests;
 mod snapshot_tests;
 #[cfg(test)]
 mod tagged_from_tests;
+#[cfg(test)]
+mod update_slot_tests;
 
 mod drop;
 pub mod indexed_only;
