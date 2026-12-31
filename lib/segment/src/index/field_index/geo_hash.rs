@@ -267,18 +267,49 @@ pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError>
     // into the cells at -90. Query covers already step inside those edges. Indexed
     // points have to use the same cells, or a point at the north pole is stored in a
     // south-pole cell and a radius query centered on it misses the point.
-    let lon = if lon == LON_RANGE.end {
-        lon - COORD_EPS
+    // Values just below the upper bounds can also round to 2.0 in the encoder.
+    let lon = if reaches_upper_boundary(lon, true) {
+        LON_RANGE.end - COORD_EPS
     } else {
         lon
     };
-    let lat = if lat == LAT_RANGE.end {
-        lat - COORD_EPS
+    let lat = if reaches_upper_boundary(lat, false) {
+        LAT_RANGE.end - COORD_EPS
     } else {
         lat
     };
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
+}
+
+fn reaches_upper_boundary(value: f64, longitude: bool) -> bool {
+    if longitude {
+        value <= LON_RANGE.end && value * 0.002777777777777778 + 1.5 == 2.0
+    } else {
+        value <= LAT_RANGE.end && value * 0.005555555555555556 + 1.5 == 2.0
+    }
+}
+
+/// Whether older geo indexes stored this point in a different cell.
+pub(crate) fn has_remapped_geo_boundary(point: &GeoPoint) -> bool {
+    reaches_upper_boundary(point.lon.0, true) || reaches_upper_boundary(point.lat.0, false)
+}
+
+/// Legacy cells at the south pole or the western antimeridian may contain
+/// points that older versions folded from the opposite upper boundary.
+pub(crate) fn may_contain_legacy_boundary(hash: GeoHash) -> bool {
+    let mut south = true;
+    let mut west = true;
+    for bit in 0..hash.len() * 5 {
+        if (hash.0 >> (63 - bit)) & 1 != 0 {
+            if bit % 2 == 0 {
+                west = false;
+            } else {
+                south = false;
+            }
+        }
+    }
+    south || west
 }
 
 pub fn geo_hash_to_box(geo_hash: GeoHash) -> GeoBoundingBox {
@@ -1133,6 +1164,32 @@ mod tests {
             hashes.iter().any(|&hash| point_hash.starts_with(hash)),
             "pole hash {point_hash} is outside {hashes:?}"
         );
+    }
+
+    #[test]
+    fn coordinates_just_below_upper_bounds_use_inner_cells() {
+        for steps in 0..4 {
+            let mut lat: f64 = 90.0;
+            let mut lon: f64 = 180.0;
+            for _ in 0..steps {
+                lat = lat.next_down();
+                lon = lon.next_down();
+            }
+            let point_hash = encode_max_precision(0.0, lat).unwrap();
+            assert_eq!(point_hash, encode_max_precision(0.0, 90.0).unwrap());
+            let circle = GeoRadius {
+                center: GeoPoint {
+                    lon: OrderedFloat(0.0),
+                    lat: OrderedFloat(90.0),
+                },
+                radius: OrderedFloat(500.0),
+            };
+            let hashes = circle_hashes(&circle, GeoHash::MAX_LEN).unwrap();
+            assert!(hashes.iter().any(|&hash| point_hash.starts_with(hash)));
+
+            let hash = encode_max_precision(lon, 0.0).unwrap();
+            assert_eq!(hash, encode_max_precision(180.0, 0.0).unwrap());
+        }
     }
 
     /// Every point inside a circle must fall into one of the circle's hashes.

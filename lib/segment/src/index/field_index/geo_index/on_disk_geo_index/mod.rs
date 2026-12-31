@@ -74,6 +74,7 @@ pub struct OnDiskGeoIndex<S: UniversalRead = MmapFile> {
     pub(super) compact_deleted_mask: bool,
     /// Whether the pages were left on disk at open rather than populated.
     pub(super) cold: bool,
+    pub(super) legacy_encoding: bool,
 }
 
 pub(in super::super) struct Storage<S: UniversalRead = MmapFile> {
@@ -130,4 +131,7 @@ impl<S: UniversalRead> Storage<S> {
 pub(super) struct StoredGeoIndexStat {
     pub(super) points_values_count: usize,
     pub(super) max_values_per_point: usize,
+    /// Older indexes folded the upper geographic boundaries into the opposite cells.
+    #[serde(default)]
+    pub(super) inner_upper_boundaries: bool,
 }

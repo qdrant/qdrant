@@ -6,11 +6,14 @@ use common::generic_consts::Random;
 use common::types::PointOffsetType;
 use common::universal_io::{ReadRange, UioResult, UniversalRead};
 
+use super::super::mutable_geo_index::InMemoryGeoIndex;
 use super::super::on_disk_geo_index::OnDiskGeoIndex;
 use super::{Counts, DELETED_SENTINEL, ImmutableGeoIndex};
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
-use crate::index::field_index::geo_hash::{GeoHash, encode_max_precision};
+use crate::index::field_index::geo_hash::{
+    GeoHash, encode_max_precision, has_remapped_geo_boundary,
+};
 use crate::index::field_index::immutable_point_to_values::ImmutablePointToValues;
 use crate::index::payload_config::{ImmutableLayout, StorageType};
 use crate::types::GeoPoint;
@@ -98,6 +101,55 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
             cached_ram_usage_bytes: 0,
         };
 
+        // Rebuild affected legacy indexes in memory with the current encoding.
+        // This also makes boundary points searchable again, without rewriting storage.
+        let needs_migration = index.storage.legacy_encoding
+            && (deleted_points
+                .iter()
+                .any(|(_, values)| values.iter().any(has_remapped_geo_boundary))
+                || (0..index.point_to_values_len()).any(|idx| {
+                    index
+                        .point_to_values
+                        .check_values_any(idx as PointOffsetType, has_remapped_geo_boundary)
+                }));
+        if needs_migration {
+            let mut rebuilt = InMemoryGeoIndex::new();
+            for idx in 0..index.point_to_values_len() {
+                if let Some(values) = index.get_values(idx as PointOffsetType) {
+                    rebuilt
+                        .add_many_geo_points(idx as PointOffsetType, values.copied().collect())?;
+                }
+            }
+            index.points_map_hashes.clear();
+            index.points_map_offsets.clear();
+            index.points_map_ids.clear();
+            for (hash, ids) in rebuilt.points_map {
+                index.points_map_hashes.push(hash);
+                index
+                    .points_map_offsets
+                    .push(index.points_map_ids.len() as u32);
+                let mut ids: Vec<_> = ids.into_iter().collect();
+                ids.sort_unstable();
+                index.points_map_ids.extend(ids);
+            }
+            index
+                .points_map_offsets
+                .push(index.points_map_ids.len() as u32);
+            index.counts_per_hash = rebuilt
+                .points_per_hash
+                .into_iter()
+                .map(|(hash, points)| Counts {
+                    hash,
+                    points: points as u32,
+                    values: rebuilt.values_per_hash.get(&hash).copied().unwrap_or(0) as u32,
+                })
+                .collect();
+            index.points_count = rebuilt.points_count;
+            index.points_values_count = rebuilt.points_values_count;
+            index.cached_ram_usage_bytes = index.compute_ram_usage_bytes();
+            return Ok(index);
+        }
+
         // Update point and value counts based on deleted points
         for (_idx, removed_geo_points) in deleted_points {
             index.points_values_count = index
@@ -116,6 +168,10 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
 
         index.cached_ram_usage_bytes = index.compute_ram_usage_bytes();
         Ok(index)
+    }
+
+    fn point_to_values_len(&self) -> usize {
+        self.storage.storage.point_to_values.len()
     }
 
     pub fn files(&self) -> Vec<PathBuf> {

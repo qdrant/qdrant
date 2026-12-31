@@ -85,7 +85,7 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
             return Ok(None);
         };
 
-        let index = if memory.is_heap() {
+        let index = if memory.is_heap() || on_disk_index.needs_geo_migration()? {
             Self::Immutable(ImmutableGeoIndex::load_from_on_disk(on_disk_index)?)
         } else {
             Self::OnDisk(on_disk_index)

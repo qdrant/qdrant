@@ -1434,3 +1434,79 @@ fn test_on_disk_index_reports_unreadable_values() {
     fail_reads.store(false, Ordering::Relaxed);
     assert_eq!(index.values_count(0).unwrap(), 1);
 }
+
+#[rstest]
+#[case(IndexType::OnDisk)]
+#[case(IndexType::Immutable)]
+fn test_reload_legacy_geo_boundaries(#[case] index_type: IndexType) {
+    let _scope = ambient::test_guard();
+    let temp_dir = Builder::new().prefix("legacy_geo").tempdir().unwrap();
+    let north = GeoPoint::new_unchecked(0.0, 90.0);
+    let east = GeoPoint::new_unchecked(180.0, 0.0);
+    let legacy = [
+        GeoPoint::new_unchecked(0.0, -90.0),
+        GeoPoint::new_unchecked(-180.0, 0.0),
+        GeoPoint::new_unchecked(0.0, -90.0),
+        BERLIN,
+    ];
+    let actual = [north, east, north, BERLIN];
+
+    let mut legacy_index = super::InMemoryGeoIndex::new();
+    for (idx, point) in legacy.iter().enumerate() {
+        legacy_index
+            .add_many_geo_points(idx as PointOffsetType, vec![*point])
+            .unwrap();
+        legacy_index.point_to_values[idx] = vec![actual[idx]];
+    }
+    let memory = if index_type == IndexType::OnDisk {
+        Memory::Cold
+    } else {
+        Memory::Pinned
+    };
+    let built = OnDiskGeoIndex::<MmapFile>::build(
+        &common::universal_io::MmapFs,
+        legacy_index,
+        temp_dir.path(),
+        memory,
+        &empty_deleted(),
+    )
+    .unwrap();
+    drop(built);
+
+    let stats_path = temp_dir.path().join(super::on_disk_geo_index::STATS_PATH);
+    let mut stats: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(&stats_path).unwrap()).unwrap();
+    stats
+        .as_object_mut()
+        .unwrap()
+        .remove("inner_upper_boundaries");
+    fs_err::write(&stats_path, serde_json::to_vec(&stats).unwrap()).unwrap();
+
+    let mut index = reload_index(index_type, &temp_dir, &deleted_with(&[2]));
+    let north_hash = encode_max_precision(north.lon.0, north.lat.0).unwrap();
+    let east_hash = encode_max_precision(east.lon.0, east.lat.0).unwrap();
+    let legacy_north_hash = encode_max_precision(0.0, -90.0).unwrap();
+
+    assert_eq!(index.points_count(), 3);
+    assert_eq!(index.points_of_hash(north_hash).unwrap(), 1);
+    assert_eq!(index.points_of_hash(east_hash).unwrap(), 1);
+    assert_eq!(index.points_of_hash(legacy_north_hash).unwrap(), 0);
+    let condition = condition_for_geo_radius(
+        "test",
+        GeoRadius {
+            center: north,
+            radius: OrderedFloat(500.0),
+        },
+    );
+    assert_eq!(filtered_points(&index, &condition), vec![0]);
+
+    index.remove_point(0).unwrap();
+    index.remove_point(1).unwrap();
+    assert_eq!(index.points_count(), 1);
+    assert_eq!(index.points_of_hash(north_hash).unwrap(), 0);
+    assert_eq!(index.points_of_hash(east_hash).unwrap(), 0);
+    assert_eq!(
+        filtered_points(&index, &condition),
+        Vec::<PointOffsetType>::new()
+    );
+}

@@ -138,6 +138,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &StoredGeoIndexStat {
                 points_values_count: dynamic_index.points_values_count,
                 max_values_per_point: dynamic_index.max_values_per_point,
+                inner_upper_boundaries: true,
             },
         )?;
 
@@ -285,6 +286,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             max_values_per_point: stats.max_values_per_point,
             compact_deleted_mask,
             cold: memory.is_cold(),
+            legacy_encoding: !stats.inner_upper_boundaries,
         }))
     }
 
@@ -440,6 +442,36 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         }
         let _ = fs::remove_dir(path);
         Ok(())
+    }
+
+    /// Legacy cold indexes containing remapped boundary points are loaded into RAM.
+    pub(in crate::index::field_index::geo_index) fn needs_geo_migration(&self) -> OperationResult<bool> {
+        if !self.legacy_encoding {
+            return Ok(false);
+        }
+        // Avoid reading every point when no cell could contain a legacy boundary point.
+        {
+            let counts = self.storage.counts_per_hash.read_whole()?;
+            let candidate = counts.iter().any(|count| {
+                let hash = count.hash.normalize();
+                hash.len() == 3
+                    && crate::index::field_index::geo_hash::may_contain_legacy_boundary(hash)
+            });
+            if !candidate {
+                return Ok(false);
+            }
+        }
+        let mut found = false;
+        self.storage
+            .point_to_values
+            .for_all_points_values(|_, mut values| {
+                if !found {
+                    found = values.any(|point| {
+                        crate::index::field_index::geo_hash::has_remapped_geo_boundary(&point)
+                    });
+                }
+            })?;
+        Ok(found)
     }
 
     pub fn files(&self) -> Vec<PathBuf> {
@@ -657,6 +689,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             max_values_per_point: _,
             compact_deleted_mask,
             cold: _,
+            legacy_encoding: _,
         } = self;
         let Storage {
             counts_per_hash,

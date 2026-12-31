@@ -55,7 +55,7 @@ impl GeoIndex {
             return Ok(None);
         };
 
-        let index = if memory.is_heap() {
+        let index = if memory.is_heap() || on_disk_index.needs_geo_migration()? {
             GeoIndex::Immutable(ImmutableGeoIndex::load_from_on_disk(on_disk_index)?)
         } else {
             GeoIndex::OnDisk(on_disk_index)
