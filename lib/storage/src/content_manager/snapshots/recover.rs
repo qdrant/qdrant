@@ -5,6 +5,7 @@ use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
 use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
+use collection::operations::types::{SparseIndexParams, SparseVectorParams};
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::check_shard_path;
 use collection::shards::replica_set::replica_set_state::{
@@ -488,7 +489,23 @@ fn ensure_snapshot_compatible(
     }
     // An absent sparse-vector map and an empty one describe the same storage.
     let sparse_vectors_match = match (&snapshot.sparse_vectors, &existing.sparse_vectors) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => {
+            // An absent sparse index and an index with no settings are equivalent.
+            let compatible = |x: &SparseVectorParams, y: &SparseVectorParams| {
+                let mut x = x.clone();
+                let mut y = y.clone();
+                x.index = x
+                    .index
+                    .filter(|index| *index != SparseIndexParams::default());
+                y.index = y
+                    .index
+                    .filter(|index| *index != SparseIndexParams::default());
+                x == y
+            };
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(name, x)| b.get(name).is_some_and(|y| compatible(x, y)))
+        }
         (Some(a), None) | (None, Some(a)) => a.is_empty(),
         (None, None) => true,
     };
@@ -513,8 +530,9 @@ mod tests {
     use std::num::NonZeroU32;
 
     use collection::config::CollectionParams;
-    use collection::operations::types::{SparseVectorParams, VectorsConfig};
+    use collection::operations::types::{SparseIndexParams, SparseVectorParams, VectorsConfig};
     use collection::operations::vector_params_builder::VectorParamsBuilder;
+    use segment::data_types::modifier::Modifier;
     use segment::types::Distance;
 
     use super::ensure_snapshot_compatible;
@@ -597,5 +615,52 @@ mod tests {
         assert_incompatible(&empty, &nonempty);
         assert_incompatible(&nonempty, &empty);
         assert_incompatible(&nonempty, &absent);
+    }
+
+    #[test]
+    fn absent_and_default_sparse_index_are_compatible() {
+        let absent = params_with_sparse(Some("s"));
+        let with_params = |params: SparseVectorParams| {
+            let mut collection = params_with_sparse(Some("s"));
+            collection
+                .sparse_vectors
+                .as_mut()
+                .unwrap()
+                .insert("s".to_string(), params);
+            collection
+        };
+        let default_index = with_params(serde_json::from_str(r#"{"index": {}}"#).unwrap());
+        assert_eq!(
+            default_index.sparse_vectors.as_ref().unwrap()["s"].index,
+            Some(SparseIndexParams::default())
+        );
+
+        assert!(ensure_snapshot_compatible(&absent, &default_index).is_ok());
+        assert!(ensure_snapshot_compatible(&default_index, &absent).is_ok());
+
+        let different = [
+            SparseVectorParams {
+                index: Some(SparseIndexParams {
+                    full_scan_threshold: Some(100),
+                    ..SparseIndexParams::default()
+                }),
+                modifier: None,
+            },
+            SparseVectorParams {
+                index: None,
+                modifier: Some(Modifier::Idf),
+            },
+            SparseVectorParams {
+                index: Some(SparseIndexParams::default()),
+                modifier: Some(Modifier::Idf),
+            },
+        ];
+        for params in different {
+            let other = with_params(params);
+            assert_incompatible(&absent, &other);
+            assert_incompatible(&other, &absent);
+            assert_incompatible(&default_index, &other);
+            assert_incompatible(&other, &default_index);
+        }
     }
 }
