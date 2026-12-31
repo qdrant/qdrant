@@ -89,17 +89,17 @@ async fn query_emits_stage_spans_with_parent_links() {
         );
     }
 
-    let segments = spans
+    // Shards are searched concurrently, so each segment.search belongs to one of several
+    // segments.search spans. Check that every segment.search has one of them as its parent.
+    let segments_ids: Vec<_> = spans
         .iter()
-        .find(|span| span.name == "segments.search")
-        .unwrap();
-    let segment = spans
-        .iter()
-        .find(|span| span.name == "segment.search")
-        .unwrap();
-    assert_eq!(
-        segment.parent_span_id,
-        segments.span_context.span_id(),
-        "segment.search must be a child of segments.search across the spawn_blocking hop",
-    );
+        .filter(|span| span.name == "segments.search")
+        .map(|span| span.span_context.span_id())
+        .collect();
+    for segment in spans.iter().filter(|span| span.name == "segment.search") {
+        assert!(
+            segments_ids.contains(&segment.parent_span_id),
+            "segment.search must be a child of segments.search across the spawn_blocking hop",
+        );
+    }
 }
