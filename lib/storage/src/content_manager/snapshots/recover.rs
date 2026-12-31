@@ -486,7 +486,13 @@ fn ensure_snapshot_compatible(
             existing.vectors, snapshot.vectors
         )));
     }
-    if snapshot.sparse_vectors != existing.sparse_vectors {
+    // An absent sparse-vector map and an empty one describe the same storage.
+    let sparse_vectors_match = match (&snapshot.sparse_vectors, &existing.sparse_vectors) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) | (None, Some(a)) => a.is_empty(),
+        (None, None) => true,
+    };
+    if !sparse_vectors_match {
         return Err(StorageError::bad_input(format!(
             "Snapshot is not compatible with existing collection: Collection sparse vectors: {:?} Snapshot sparse vectors: {:?}",
             existing.sparse_vectors, snapshot.sparse_vectors
@@ -577,5 +583,19 @@ mod tests {
         snapshot.shard_number = NonZeroU32::new(3).expect("shard number");
         let existing = params_with_sparse(Some("s"));
         assert_incompatible(&snapshot, &existing);
+    }
+    #[test]
+    fn absent_and_empty_sparse_vectors_are_compatible() {
+        let absent = params_with_sparse(None);
+        let mut empty = params_with_sparse(None);
+        empty.sparse_vectors = Some(BTreeMap::new());
+
+        assert!(ensure_snapshot_compatible(&absent, &empty).is_ok());
+        assert!(ensure_snapshot_compatible(&empty, &absent).is_ok());
+
+        let nonempty = params_with_sparse(Some("s"));
+        assert_incompatible(&empty, &nonempty);
+        assert_incompatible(&nonempty, &empty);
+        assert_incompatible(&nonempty, &absent);
     }
 }
