@@ -45,6 +45,9 @@ where
 
         let request_key = format!("{} {}", request.method(), match_pattern);
 
+        // The span exists only with the `tracing` feature. Without it, the request logs keep
+        // their format, since the fmt layers print the spans around each event.
+        #[cfg(feature = "tracing")]
         let span = tracing::info_span!(
             "http.request",
             otel.name = %request_key,
@@ -60,6 +63,8 @@ where
             qdrant.hw.remote_io_non_cached_read = tracing::field::Empty,
             qdrant.hw.remote_io_rounds = tracing::field::Empty,
         );
+        #[cfg(not(feature = "tracing"))]
+        let span = tracing::Span::none();
         // `set_parent` fails when the span is disabled, when no OpenTelemetry layer is
         // installed, or when the span already started. None of those can be fixed here.
         #[cfg(feature = "otel")]
