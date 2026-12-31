@@ -2,11 +2,11 @@ static X_FORWARDED_FOR: http::HeaderName = http::HeaderName::from_static("x-forw
 
 /// Extract the raw forwarded-for header value from a tonic/http request.
 ///
-/// Checks the standard RFC 7239 `Forwarded` header first, then falls back to
-/// the legacy `X-Forwarded-For` header.  The value is returned **as-is** – no
-/// parsing or validation is performed.
+/// Checks the standard RFC 7239 `Forwarded` header first when it is valid ASCII,
+/// then falls back to the legacy `X-Forwarded-For` header. The value is returned
+/// **as-is** - no parsing or validation is performed.
 ///
-/// Returns `None` when neither header is present or the value is not valid UTF-8.
+/// Returns `None` when neither header has a valid ASCII value.
 pub fn forwarded_for<Body>(req: &http::Request<Body>) -> Option<String> {
     let headers = req.headers();
 

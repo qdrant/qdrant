@@ -36,7 +36,7 @@ pub fn extract_tracing_id(get_header: impl Fn(&str) -> Option<String>) -> Option
 /// Global audit logger singleton.
 static AUDIT_LOGGER: OnceLock<AuditLogger> = OnceLock::new();
 
-/// Whether the audit logger trusts forwarded headers (`X-Forwarded-For`).
+/// Whether the audit logger trusts RFC 7239 `Forwarded` / `X-Forwarded-For` headers.
 /// Stored separately so it can be queried before/without an active logger.
 static TRUST_FORWARDED_HEADERS: OnceLock<bool> = OnceLock::new();
 
@@ -66,15 +66,17 @@ pub struct AuditConfig {
     #[serde(default = "default_max_log_files")]
     pub max_log_files: usize,
 
-    /// If true, use `X-Forwarded-For` header to determine the client address
-    /// recorded in audit log entries.  Only enable this when running behind a
-    /// trusted reverse proxy or load balancer.
+    /// If true, use the raw RFC 7239 `Forwarded` header when present and valid
+    /// ASCII, otherwise `X-Forwarded-For`, for the audit `remote` field. The
+    /// selected header value is stored as-is. Only enable this when running
+    /// behind a trusted reverse proxy or load balancer.
     /// Default: false
     #[serde(default)]
     pub trust_forwarded_headers: bool,
 
-    /// If true, log the API method path (REST path or gRPC method) in addition
-    /// to the internal operation name.  Default: true.
+    /// If true, log the API method path (REST path or gRPC method) when
+    /// available, in addition to the internal operation name. Denied
+    /// authentication entries always include the API path. Default: true.
     #[serde(default = "default_log_api")]
     pub log_api: bool,
 
@@ -159,8 +161,8 @@ pub struct AuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// The API method path (REST path or gRPC method name).
-    /// Populated when the `log_api` audit config option is enabled,
-    /// or for denied authentication requests.
+    /// Populated when the `log_api` audit config option is enabled and an API
+    /// path is available, or for denied authentication requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
     /// How the request was authenticated.
@@ -168,7 +170,9 @@ pub struct AuditEvent {
     /// The `subject` field from the JWT (if any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
-    /// Remote IP address of the client.
+    /// When `trust_forwarded_headers` is enabled, the raw selected
+    /// forwarded-header value if present (for example `for=...` or a
+    /// comma-separated list); otherwise the TCP peer IP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     /// Collection name, if the check was collection‑scoped.
@@ -362,8 +366,8 @@ pub fn is_audit_enabled() -> bool {
     AUDIT_LOGGER.get().is_some()
 }
 
-/// Returns `true` if the audit logger is configured to trust forwarded
-/// headers (`X-Forwarded-For`) for determining the client address.
+/// Returns `true` if the audit logger is configured to trust RFC 7239
+/// `Forwarded` / `X-Forwarded-For` headers for the audit `remote` field.
 pub fn audit_trust_forwarded_headers() -> bool {
     TRUST_FORWARDED_HEADERS.get().copied().unwrap_or(false)
 }

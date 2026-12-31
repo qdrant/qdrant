@@ -45,9 +45,11 @@ async fn check<Body>(
 where
     Body: Send + 'static,
 {
-    // When the audit logger trusts forwarded headers, prefer the raw
-    // `X-Forwarded-For` value so audit entries record the real client address
-    // rather than the proxy address.  Fall back to the TCP peer address.
+    // When the audit logger trusts forwarded headers, read the raw forwarded
+    // header value (RFC 7239 `Forwarded` first, otherwise `X-Forwarded-For`)
+    // so audit entries store the forwarded value rather than the proxy address.
+    // The value is stored as-is and may not be a single client IP.
+    // Fall back to the TCP peer address.
     let remote = if audit_trust_forwarded_headers() {
         forwarded::forwarded_for(&req)
     } else {
