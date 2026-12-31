@@ -15,6 +15,7 @@ use collection::shards::shard::{PeerId, ShardId};
 use common::ambient::AmbientFutureExt;
 use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
+use segment::data_types::modifier::Modifier;
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
@@ -500,6 +501,9 @@ fn ensure_snapshot_compatible(
                 y.index = y
                     .index
                     .filter(|index| *index != SparseIndexParams::default());
+                // An absent modifier and an explicit none both disable IDF weighting.
+                x.modifier = x.modifier.filter(|modifier| *modifier != Modifier::None);
+                y.modifier = y.modifier.filter(|modifier| *modifier != Modifier::None);
                 x == y
             };
             a.len() == b.len()
@@ -662,5 +666,36 @@ mod tests {
             assert_incompatible(&default_index, &other);
             assert_incompatible(&other, &default_index);
         }
+    }
+
+    #[test]
+    fn absent_and_none_sparse_modifiers_are_compatible() {
+        let sparse = |index: Option<SparseIndexParams>, modifier: Option<Modifier>| {
+            let mut params = params_with_sparse(Some("s"));
+            params
+                .sparse_vectors
+                .as_mut()
+                .unwrap()
+                .insert("s".to_string(), SparseVectorParams { index, modifier });
+            params
+        };
+        let default_index: SparseVectorParams =
+            serde_json::from_str(r#"{"index": {}, "modifier": "none"}"#).unwrap();
+        assert_eq!(default_index.modifier, Some(Modifier::None));
+
+        let absent = sparse(None, None);
+        let explicit = [
+            sparse(None, Some(Modifier::None)),
+            sparse(default_index.index, default_index.modifier),
+        ];
+        let idf = sparse(None, Some(Modifier::Idf));
+        for equivalent in &explicit {
+            assert!(ensure_snapshot_compatible(&absent, equivalent).is_ok());
+            assert!(ensure_snapshot_compatible(equivalent, &absent).is_ok());
+            assert_incompatible(equivalent, &idf);
+            assert_incompatible(&idf, equivalent);
+        }
+        assert_incompatible(&absent, &idf);
+        assert_incompatible(&idf, &absent);
     }
 }
