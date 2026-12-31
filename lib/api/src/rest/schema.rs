@@ -1733,26 +1733,40 @@ impl<'de> serde::Deserialize<'de> for PointInsertOperations {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = JsonValue::deserialize(deserializer)?;
-        match value {
-            JsonValue::Object(map) if map.contains_key("batch") => {
-                PointsBatch::deserialize(JsonValue::Object(map))
-                    .map(PointInsertOperations::PointsBatch)
-                    .map_err(serde::de::Error::custom)
-            }
-            JsonValue::Object(map) if map.contains_key("points") => {
-                PointsList::deserialize(JsonValue::Object(map))
-                    .map(PointInsertOperations::PointsList)
-                    .map_err(serde::de::Error::custom)
-            }
-            JsonValue::Object(_) => Err(serde::de::Error::custom(
-                "Invalid PointInsertOperations format",
-            )),
-            JsonValue::Null
-            | JsonValue::Bool(_)
-            | JsonValue::Number(_)
-            | JsonValue::String(_)
-            | JsonValue::Array(_) => Err(serde::de::Error::custom(
+        /// The fields of both variants. Reading them directly is much cheaper than collecting the
+        /// whole request into a `JsonValue` first, which allocates a node for every vector element.
+        #[derive(Deserialize)]
+        #[serde(expecting = "an object with `batch` or `points`")]
+        struct Operation {
+            batch: Option<Batch>,
+            points: Option<Vec<PointStruct>>,
+            shard_key: Option<ShardKeySelector>,
+            update_filter: Option<Filter>,
+            update_mode: Option<UpdateMode>,
+        }
+
+        let Operation {
+            batch,
+            points,
+            shard_key,
+            update_filter,
+            update_mode,
+        } = Operation::deserialize(deserializer)?;
+
+        match (batch, points) {
+            (Some(batch), _) => Ok(PointInsertOperations::PointsBatch(PointsBatch {
+                batch,
+                shard_key,
+                update_filter,
+                update_mode,
+            })),
+            (None, Some(points)) => Ok(PointInsertOperations::PointsList(PointsList {
+                points,
+                shard_key,
+                update_filter,
+                update_mode,
+            })),
+            (None, None) => Err(serde::de::Error::custom(
                 "Invalid PointInsertOperations format",
             )),
         }
@@ -1907,5 +1921,35 @@ mod tests {
         };
         assert_eq!(vector.indices, vec![1, 3]);
         assert_eq!(vector.values, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_upsert_accepts_batch_or_points() {
+        let points = r#""points":[{"id":7,"vector":[1,0.5]}]"#;
+        let batch = r#""batch":{"ids":[8],"vectors":[[1,0.5]]}"#;
+
+        let list: PointInsertOperations =
+            serde_json::from_str(&format!(r#"{{{points},"update_mode":"insert_only"}}"#)).unwrap();
+        let PointInsertOperations::PointsList(list) = list else {
+            panic!("expected a list, got {list:?}");
+        };
+        assert_eq!(list.points[0].vector, VectorStruct::Single(vec![1.0, 0.5]));
+        assert_eq!(list.update_mode, Some(UpdateMode::InsertOnly));
+
+        // `batch` wins in any order
+        for json in [
+            format!("{{{points},{batch}}}"),
+            format!("{{{batch},{points}}}"),
+        ] {
+            let operation: PointInsertOperations = serde_json::from_str(&json).unwrap();
+            assert_matches!(operation, PointInsertOperations::PointsBatch(_), "{json}");
+        }
+
+        for json in ["{}", "[]", r#"{"points":null}"#] {
+            assert!(
+                serde_json::from_str::<PointInsertOperations>(json).is_err(),
+                "{json}"
+            );
+        }
     }
 }
