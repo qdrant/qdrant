@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use segment::types::ScoredPoint;
 use shard::common::stopping_guard::StoppingGuard;
-use shard::query::query_enum::QueryEnum;
 use shard::search::CoreSearchRequestBatch;
 
 use super::LocalShard;
@@ -160,32 +159,20 @@ impl LocalShard {
             .into_iter()
             .zip(core_request.searches.iter())
             .zip(distances)
-            .map(|((vector_res, req), distance)| {
+            .map(|((mut vector_res, req), distance)| {
                 let distance = distance.unwrap();
-                let processed_res = vector_res.into_iter().map(|mut scored_point| {
-                    match req.query {
-                        QueryEnum::Nearest(_) => {
-                            scored_point.score = distance.postprocess_score(scored_point.score);
-                        }
-                        // Don't post-process if we are dealing with custom scoring
-                        QueryEnum::RecommendBestScore(_)
-                        | QueryEnum::RecommendSumScores(_)
-                        | QueryEnum::Discover(_)
-                        | QueryEnum::Context(_)
-                        | QueryEnum::FeedbackNaive(_) => {}
-                    };
-                    scored_point
-                });
+                req.query.postprocess_scores(distance, &mut vector_res);
 
                 if let Some(threshold) = req.score_threshold {
                     let order = req.query.score_order(distance);
-                    processed_res
+                    vector_res
+                        .into_iter()
                         .take_while(|scored_point| {
                             order.check_threshold(scored_point.score, threshold)
                         })
                         .collect()
                 } else {
-                    processed_res.collect()
+                    vector_res
                 }
             })
             .collect();

@@ -12,7 +12,7 @@ use crate::data_types::vectors::MultiDenseVectorInternal;
 use crate::spaces::metric::Metric;
 use crate::types::QuantizationConfig;
 use crate::vector_storage::quantized::quantized_multivector_storage::{
-    MultivectorOffset, MultivectorOffsetsStorage, QuantizedMultivectorStorage,
+    MaxSimMetric, MultivectorOffset, MultivectorOffsetsStorage, QuantizedMultivectorStorage,
 };
 use crate::vector_storage::query_scorer::QueryScorer;
 
@@ -22,6 +22,7 @@ where
     OffsetStorage: MultivectorOffsetsStorage,
 {
     hw: HwScale,
+    metric: MaxSimMetric,
     query: Vec<QuantizedStorage::EncodedQuery>,
     quantized_multivector_storage: &'a QuantizedMultivectorStorage<QuantizedStorage, OffsetStorage>,
 }
@@ -34,6 +35,7 @@ where
 {
     pub fn new_multi<TElement, TMetric>(
         raw_query: &MultiDenseVectorInternal,
+        is_dense: bool,
         quantized_multivector_storage: &'a QuantizedMultivectorStorage<
             QuantizedStorage,
             OffsetStorage,
@@ -59,6 +61,11 @@ where
         let query = quantized_multivector_storage.encode_query(&query);
 
         Self {
+            metric: if is_dense {
+                MaxSimMetric::Raw
+            } else {
+                quantized_multivector_storage.metric()
+            },
             hw: HwScale {
                 cpu: 1,
                 vector_io_read: usize::from(quantized_multivector_storage.is_cold()),
@@ -80,6 +87,7 @@ where
         };
 
         Ok(Self {
+            metric: quantized_multivector_storage.metric(),
             hw: HwScale {
                 cpu: 1,
                 vector_io_read: usize::from(quantized_multivector_storage.is_cold()),
@@ -106,11 +114,13 @@ where
         self.hw
             .vector_io_read(size_of::<MultivectorOffset>() * ids.len());
 
-        self.quantized_multivector_storage.score_points_batch(
-            ids,
-            |score_fn| score_fn(&self.query),
-            scores,
-        )?;
+        self.quantized_multivector_storage
+            .score_points_batch_with_metric(
+                ids,
+                |score_fn| score_fn(&self.query),
+                scores,
+                self.metric,
+            )?;
         Ok(())
     }
 

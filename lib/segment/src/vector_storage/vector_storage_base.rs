@@ -639,7 +639,13 @@ pub trait TurboMultiScoring: MultiTQVectorStorageRead {
 
     /// Score a precomputed multi-query directly against a point's concatenated
     /// encoded records, without a separate storage fetch.
-    fn score_records_max_similarity(&self, query: &[EncodedQueryTQ], records: &[u8]) -> ScoreType;
+    /// A flat nearest query keeps the raw best match for dense postprocessing.
+    fn score_records_max_similarity(
+        &self,
+        query: &[EncodedQueryTQ],
+        records: &[u8],
+        is_dense: bool,
+    ) -> ScoreType;
 
     /// Two-pass batched read for records (offsets, then vectors), invoking
     /// `callback` once per requested point. Lets the query scorers batch the

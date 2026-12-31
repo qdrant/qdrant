@@ -323,6 +323,37 @@ fn test_mmr_sparse_vectors() {
 }
 
 #[test]
+fn test_euclidean_mmr_flat_and_single_row_queries_agree() {
+    let points: Vec<_> = [1u64, 2, 4]
+        .into_iter()
+        .map(|id| create_scored_point_with_multi_vector(id.into(), vec![vec![id as f32]], None))
+        .collect();
+    let config = MultiVectorConfig {
+        comparator: MultiVectorComparator::MaxSim,
+    };
+    for vector in [
+        VectorInternal::Dense(vec![0.0]),
+        MultiDenseVectorInternal::new(vec![0.0], 1).into(),
+    ] {
+        let mmr = MmrInternal {
+            vector,
+            using: VectorNameBuf::default(),
+            lambda: OrderedFloat(0.45),
+            candidates_limit: 3,
+        };
+        let result = ambient::test(|| {
+            mmr_from_points_with_vector(points.clone(), mmr, Distance::Euclid, Some(config), 2)
+        })
+        .unwrap();
+        // With relevance and diversity both in distance units, the second pick is 4.
+        assert_eq!(
+            result.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1.into(), 4.into()]
+        );
+    }
+}
+
+#[test]
 fn test_mmr_multi_vector() {
     // Test multi-vectors with all supported distance metrics
     let multi_vector_config = MultiVectorConfig {

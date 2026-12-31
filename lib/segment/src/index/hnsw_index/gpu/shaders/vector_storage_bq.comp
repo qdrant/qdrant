@@ -9,8 +9,13 @@
 
 float bq_postprocess_score(uint result) {
     float xor_product = float(subgroupAdd(result));
+#if defined(MULTIVECTORS) && defined(EUCLID_DISTANCE)
+    // Each differing sign bit contributes (1 - (-1))^2 to the squared distance.
+    return -4.0 * xor_product;
+#else
     float zeros_count = float((DIM / ELEMENTS_PER_SUBGROUP) * BITS_IN_UINT) - xor_product;
     return zeros_count - xor_product - BQ_SKIP_COUNT;
+#endif
 }
 
 #define VECTOR_STORAGE_POSTPROCESS_SCORE(RESULT) \

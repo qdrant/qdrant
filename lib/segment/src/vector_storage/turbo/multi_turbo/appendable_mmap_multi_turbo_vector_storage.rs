@@ -41,6 +41,7 @@ use crate::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
 use crate::vector_storage::chunked_vectors::ChunkedVectors;
 use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::MultivectorMmapOffset;
 use crate::vector_storage::quantized::quantized_chunked_mmap_storage::QuantizedChunkedStorage;
+use crate::vector_storage::query_scorer::quantized_euclidean_max_sim;
 use crate::vector_storage::{
     MultiTQVectorStorage, MultiTQVectorStorageRead, TurboMultiScoring, VectorOffsetType,
     VectorStorage, VectorStorageRead,
@@ -464,6 +465,7 @@ impl AppendableMmapMultiTurboVectorStorage {
         &self,
         query: &[EncodedQueryTQ],
         records: &[u8],
+        is_dense: bool,
     ) -> ScoreType {
         let mut max_sim: SmallVec<[_; 8]> = smallvec![ScoreType::NEG_INFINITY; query.len()];
 
@@ -475,7 +477,11 @@ impl AppendableMmapMultiTurboVectorStorage {
                 }
             }
         }
-        max_sim.into_iter().sum()
+        if !is_dense && self.distance == Distance::Euclid {
+            max_sim.into_iter().map(quantized_euclidean_max_sim).sum()
+        } else {
+            max_sim.into_iter().sum()
+        }
     }
 
     /// Symmetric MaxSim score between two stored points. Reads both points'
@@ -517,7 +523,11 @@ impl AppendableMmapMultiTurboVectorStorage {
                     max_sim = sim;
                 }
             }
-            sum += max_sim;
+            sum += if self.distance == Distance::Euclid {
+                quantized_euclidean_max_sim(max_sim)
+            } else {
+                max_sim
+            };
         }
         sum
     }
@@ -651,8 +661,15 @@ impl TurboMultiScoring for AppendableMmapMultiTurboVectorStorage {
         AppendableMmapMultiTurboVectorStorage::score_internal_max_similarity(self, point_a, point_b)
     }
 
-    fn score_records_max_similarity(&self, query: &[EncodedQueryTQ], records: &[u8]) -> ScoreType {
-        AppendableMmapMultiTurboVectorStorage::score_records_max_similarity(self, query, records)
+    fn score_records_max_similarity(
+        &self,
+        query: &[EncodedQueryTQ],
+        records: &[u8],
+        is_dense: bool,
+    ) -> ScoreType {
+        AppendableMmapMultiTurboVectorStorage::score_records_max_similarity(
+            self, query, records, is_dense,
+        )
     }
 
     fn for_each_record_range<P: AccessPattern, U: Copy + UserData>(
@@ -1895,7 +1912,7 @@ mod tests {
                     insert_all(&mut storage, &inputs);
 
                     for (q, query) in inputs.iter().enumerate() {
-                        let scorer = TurboMultiQueryScorer::new(query, &storage);
+                        let scorer = TurboMultiQueryScorer::new(query, &storage, false);
 
                         let ids: Vec<PointOffsetType> = (0..COUNT as PointOffsetType).collect();
                         let mut scores: Vec<ScoreType> = vec![0.0; COUNT];
@@ -2005,7 +2022,7 @@ mod tests {
             .for_each_record_range::<Random, _>(
                 (0..points).map(|key| (key as usize, key)),
                 |i, _, records| {
-                    let score = storage.score_records_max_similarity(&query, records);
+                    let score = storage.score_records_max_similarity(&query, records, false);
                     batched[i] = Some((records.len(), score));
                 },
             )

@@ -1,5 +1,5 @@
 use segment::data_types::vectors::*;
-use segment::types::{Distance, Order, VectorName};
+use segment::types::{Distance, Order, ScoredPoint, VectorName};
 use segment::vector_storage::query::*;
 use serde::Serialize;
 use sparse::common::sparse_vector::SparseVector;
@@ -36,6 +36,23 @@ impl QueryEnum {
             | QueryEnum::Discover(_)
             | QueryEnum::Context(_)
             | QueryEnum::FeedbackNaive(_) => false,
+        }
+    }
+
+    /// Convert nearest-neighbour scores to public distances before applying thresholds.
+    /// Custom queries already produce their own scores.
+    pub fn postprocess_scores(&self, distance: Distance, points: &mut [ScoredPoint]) {
+        let Self::Nearest(named) = self else {
+            return;
+        };
+
+        let sum_distances = named.query.sums_euclidean_distances(distance);
+        for point in points {
+            point.score = if sum_distances {
+                point.score.abs()
+            } else {
+                distance.postprocess_score(point.score)
+            };
         }
     }
 

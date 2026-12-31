@@ -37,8 +37,13 @@ float similarity(uint point_id) {
             }
         }
 
-        // sum of max similarity
+#ifdef EUCLID_DISTANCE
+        // Sum distances, taking one square root per winning row. SQ roundoff
+        // can make a negative squared distance slightly positive.
+        sum -= sqrt(max(0.0, -max_sim));
+#else
         sum += max_sim;
+#endif
     }
     return sum;
 }

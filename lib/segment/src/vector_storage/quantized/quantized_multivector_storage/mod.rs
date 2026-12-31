@@ -8,13 +8,19 @@ use common::ambient::hw::HwMetric;
 use common::mmap::Flusher;
 use common::typelevel::False;
 use common::types::{PointOffsetType, ScoreType};
-use quantization::{EncodedVectors, EncodedVectorsWrite};
+use quantization::encoded_vectors_binary::{BitsStoreType, EncodedVectorsBin};
+use quantization::encoded_vectors_tq::EncodedVectorsTQ;
+use quantization::{
+    DistanceType, EncodedStorage, EncodedVectors, EncodedVectorsPQ, EncodedVectorsU8,
+    EncodedVectorsWrite,
+};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::common::operation_error::OperationResult;
 use crate::data_types::vectors::{TypedMultiDenseVectorRef, VectorElementType};
 use crate::types::{MultiVectorComparator, MultiVectorConfig};
+use crate::vector_storage::query_scorer::quantized_euclidean_max_sim;
 
 mod live_reload;
 mod offsets;
@@ -75,6 +81,67 @@ pub trait MultivectorOffsetsStorageWrite: MultivectorOffsetsStorage {
     fn flusher(&self) -> Flusher;
 }
 
+/// Transform only the winning score of each query row, before adding the rows.
+/// Compute the transform once when the storage is created or reopened.
+#[derive(Clone, Copy)]
+pub(super) enum MaxSimMetric {
+    Raw,
+    Euclid,
+    BinaryEuclid { dim: f32 },
+}
+
+impl MaxSimMetric {
+    fn from_distance(distance: DistanceType) -> Self {
+        if distance == DistanceType::L2 {
+            Self::Euclid
+        } else {
+            Self::Raw
+        }
+    }
+
+    #[inline]
+    fn contribution(self, score: ScoreType) -> ScoreType {
+        match self {
+            Self::Raw => score,
+            Self::Euclid => quantized_euclidean_max_sim(score),
+            // Binary L2 returns dim - 2h for h differing bits. In the +/-1
+            // representation the squared distance is 4h.
+            Self::BinaryEuclid { dim } => -(2.0 * (dim - score)).max(0.0).sqrt(),
+        }
+    }
+}
+
+impl<S: EncodedStorage> From<&EncodedVectorsU8<S>> for MaxSimMetric {
+    fn from(storage: &EncodedVectorsU8<S>) -> Self {
+        Self::from_distance(storage.distance_type())
+    }
+}
+
+impl<S: EncodedStorage> From<&EncodedVectorsPQ<S>> for MaxSimMetric {
+    fn from(storage: &EncodedVectorsPQ<S>) -> Self {
+        Self::from_distance(storage.get_metadata().vector_parameters.distance_type)
+    }
+}
+
+impl<S: EncodedStorage> From<&EncodedVectorsTQ<S>> for MaxSimMetric {
+    fn from(storage: &EncodedVectorsTQ<S>) -> Self {
+        Self::from_distance(storage.get_metadata().vector_parameters.distance_type)
+    }
+}
+
+impl<B: BitsStoreType, S: EncodedStorage> From<&EncodedVectorsBin<B, S>> for MaxSimMetric {
+    fn from(storage: &EncodedVectorsBin<B, S>) -> Self {
+        let params = storage.get_vector_parameters();
+        if params.distance_type == DistanceType::L2 {
+            Self::BinaryEuclid {
+                dim: params.dim as f32,
+            }
+        } else {
+            Self::Raw
+        }
+    }
+}
+
 pub struct QuantizedMultivectorStorage<QuantizedStorage, TMultivectorOffsetsStorage>
 where
     QuantizedStorage: EncodedVectors,
@@ -84,6 +151,7 @@ where
     offsets: TMultivectorOffsetsStorage,
     dim: usize,
     multi_vector_config: MultiVectorConfig,
+    metric: MaxSimMetric,
 }
 
 pub type DynScore<'a, Query> = dyn Fn(&Vec<Query>) -> ScoreType + 'a;
@@ -110,13 +178,17 @@ where
         &mut self.offsets
     }
 
-    pub fn new(
+    pub(super) fn new(
         dim: usize,
         quantized_storage: QuantizedStorage,
         offsets: TMultivectorOffsetsStorage,
         multi_vector_config: MultiVectorConfig,
-    ) -> Self {
+    ) -> Self
+    where
+        for<'a> MaxSimMetric: From<&'a QuantizedStorage>,
+    {
         Self {
+            metric: MaxSimMetric::from(&quantized_storage),
             quantized_storage,
             offsets,
             dim,
@@ -134,16 +206,34 @@ where
     where
         F: Fn(&DynScore<QuantizedStorage::EncodedQuery>) -> ScoreType,
     {
+        self.score_points_batch_with_metric(point_ids, scorer, scores, self.metric)
+    }
+
+    pub(super) fn metric(&self) -> MaxSimMetric {
+        self.metric
+    }
+
+    #[inline]
+    pub(super) fn score_points_batch_with_metric<F>(
+        &self,
+        point_ids: &[PointOffsetType],
+        scorer: F,
+        scores: &mut [ScoreType],
+        metric: MaxSimMetric,
+    ) -> OperationResult<()>
+    where
+        F: Fn(&DynScore<QuantizedStorage::EncodedQuery>) -> ScoreType,
+    {
         debug_assert_eq!(point_ids.len(), scores.len());
 
         if QuantizedStorage::is_in_ram_or_mmap() {
             // This function is optimized of in-ram access
             // it doesn't do extra mem copies and assume reference access
-            self.score_points_batch_in_mem_like(point_ids, scorer, scores)
+            self.score_points_batch_in_mem_like(point_ids, scorer, scores, metric)
         } else {
             // Optimized for remote access from external storage,
             // does memory copy, but minimizes assessed to external storage
-            self.score_points_batch_uring_like(point_ids, scorer, scores)
+            self.score_points_batch_uring_like(point_ids, scorer, scores, metric)
         }
     }
 
@@ -153,6 +243,7 @@ where
         point_ids: &[PointOffsetType],
         scorer: F,
         scores: &mut [ScoreType],
+        metric: MaxSimMetric,
     ) -> OperationResult<()>
     where
         F: Fn(&DynScore<QuantizedStorage::EncodedQuery>) -> ScoreType,
@@ -166,7 +257,7 @@ where
         let failed = Cell::new(None);
         for (index, &point_id) in point_ids.iter().enumerate() {
             scores[index] = scorer(&|query| {
-                self.score_point_max_similarity(query, point_id)
+                self.score_point_max_similarity(query, point_id, metric)
                     .unwrap_or_else(|err| {
                         failed.set(Some(err));
                         ScoreType::NEG_INFINITY
@@ -185,6 +276,7 @@ where
         point_ids: &[PointOffsetType],
         scorer: F,
         scores: &mut [ScoreType],
+        metric: MaxSimMetric,
     ) -> OperationResult<()>
     where
         F: Fn(&DynScore<QuantizedStorage::EncodedQuery>) -> ScoreType,
@@ -194,7 +286,8 @@ where
         }
 
         self.for_each_in_multi_batch(point_ids, |index, multi_vector| {
-            scores[index] = scorer(&|query| self.score_vector_max_similarity(query, multi_vector));
+            scores[index] =
+                scorer(&|query| self.score_vector_max_similarity(query, multi_vector, metric));
         })
     }
 
@@ -303,6 +396,7 @@ where
         &self,
         query: &[QuantizedStorage::EncodedQuery],
         multi_vector: &[Cow<'_, [u8]>],
+        metric: MaxSimMetric,
     ) -> ScoreType {
         let mut sum = 0.0;
 
@@ -318,8 +412,7 @@ where
                 }
             }
 
-            // sum of max similarity
-            sum += max_sim;
+            sum += metric.contribution(max_sim);
         }
 
         sum
@@ -331,6 +424,7 @@ where
         &self,
         query: &[QuantizedStorage::EncodedQuery],
         point_id: PointOffsetType,
+        metric: MaxSimMetric,
     ) -> OperationResult<ScoreType> {
         let mut offset = MultivectorOffset::default();
         self.offsets
@@ -351,7 +445,10 @@ where
                 }
             })?;
 
-        Ok(max_sim.into_iter().sum())
+        Ok(max_sim
+            .into_iter()
+            .map(|score| metric.contribution(score))
+            .sum())
     }
 
     /// Custom `score_max_similarity` implementation for quantized vectors
@@ -374,8 +471,7 @@ where
                     max_sim = sim;
                 }
             }
-            // sum of max similarity
-            sum += max_sim;
+            sum += self.metric.contribution(max_sim);
         }
         sum
     }
@@ -488,6 +584,7 @@ where
             offsets,
             dim: _,
             multi_vector_config: _,
+            metric: _,
         } = self;
 
         quantized_storage.heap_size_bytes() + offsets.heap_size_bytes()

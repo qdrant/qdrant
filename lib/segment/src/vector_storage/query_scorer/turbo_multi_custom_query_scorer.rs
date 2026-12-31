@@ -71,7 +71,8 @@ where
                 scores[idx] = self.query.score_by(|query| {
                     self.hw.cpu(records.len() * query.len());
 
-                    self.storage.score_records_max_similarity(query, records)
+                    self.storage
+                        .score_records_max_similarity(query, records, false)
                 });
             })
     }

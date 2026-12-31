@@ -54,6 +54,37 @@ impl TestStorageType {
     }
 }
 
+#[test]
+fn test_euclid_multivector_ranking() {
+    let _scope = ambient::test_guard();
+    let mut storage =
+        new_volatile_multi_dense_vector_storage(2, Distance::Euclid, Default::default());
+    // Target 0 has two rows. Summing squared distances would prefer point 1 (18 < 25),
+    // but the sum of the nearest distances prefers point 2 (5 < 6).
+    let points = [
+        vec![0.0, 0.0, 100.0, 0.0],
+        vec![3.0, 0.0, 103.0, 0.0],
+        vec![0.0, 0.0, 105.0, 0.0],
+    ];
+    for (id, rows) in points.into_iter().enumerate() {
+        let vector = MultiDenseVectorInternal::new(rows, 2);
+        storage
+            .insert_vector(id as PointOffsetType, VectorRef::from(&vector))
+            .unwrap();
+    }
+
+    let instance = gpu::GPU_TEST_INSTANCE.clone();
+    let device =
+        gpu::Device::new_with_params(instance.clone(), &instance.physical_devices()[0], 0, false)
+            .unwrap();
+    let gpu_storage =
+        GpuVectorStorage::new(device.clone(), &storage, None, false, &DEFAULT_STOPPED).unwrap();
+    let scores = run_gpu_scoring(device, &gpu_storage, gpu_storage.num_vectors());
+    assert!(scores[2] > scores[1], "GPU scores: {scores:?}");
+    assert!((scores[1] + 6.0).abs() < 1e-5);
+    assert!((scores[2] + 5.0).abs() < 1e-5);
+}
+
 #[rstest]
 #[case::cosine_f32(
     Distance::Cosine,
@@ -96,6 +127,12 @@ impl TestStorageType {
     TestStorageType::Dense(TestElementType::Uint8),
     273,
     2057
+)]
+#[case::euclid_multi_f32(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    67,
+    512
 )]
 #[case::cosine_multi_f32(
     Distance::Cosine,
@@ -196,6 +233,27 @@ fn test_gpu_vector_storage_sq(
     2057,
     BinaryQuantizationEncoding::OneBit
 )]
+#[case::euclid_multi_f32_one_bit(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    67,
+    512,
+    BinaryQuantizationEncoding::OneBit
+)]
+#[case::euclid_multi_f32_one_and_half_bits(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    67,
+    512,
+    BinaryQuantizationEncoding::OneAndHalfBits
+)]
+#[case::euclid_multi_f32_two_bits(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    67,
+    512,
+    BinaryQuantizationEncoding::TwoBits
+)]
 #[case::cosine_multi_f32(
     Distance::Cosine,
     TestStorageType::Multi(TestElementType::Float32),
@@ -291,6 +349,12 @@ fn test_gpu_vector_storage_bq(
     17,
     2057
 )]
+#[case::euclid_multi_f32(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    17,
+    512
+)]
 #[case::cosine_multi_f32(
     Distance::Cosine,
     TestStorageType::Multi(TestElementType::Float32),
@@ -381,6 +445,24 @@ fn test_gpu_vector_storage_pq(
     TestStorageType::Dense(TestElementType::Uint8),
     273,
     2057
+)]
+#[case::euclid_multi_f32(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float32),
+    67,
+    512
+)]
+#[case::euclid_multi_f16(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Float16),
+    67,
+    512
+)]
+#[case::euclid_multi_u8(
+    Distance::Euclid,
+    TestStorageType::Multi(TestElementType::Uint8),
+    67,
+    512
 )]
 #[case::cosine_multi_f32(
     Distance::Cosine,
@@ -703,6 +785,7 @@ fn test_gpu_vector_storage_turbo_dense(
 #[rstest]
 #[case::cosine(Distance::Cosine, 67, 1037)]
 #[case::dot(Distance::Dot, 67, 512)]
+#[case::euclid(Distance::Euclid, 67, 512)]
 fn test_gpu_vector_storage_turbo_multi(
     #[case] distance: Distance,
     #[case] dim: usize,
@@ -1050,7 +1133,10 @@ fn test_gpu_vector_storage_impl(
             test_point_id as PointOffsetType,
             point_id as PointOffsetType,
         );
-        assert!((score - gpu_score).abs() < precision);
+        assert!(
+            (score - gpu_score).abs() < precision,
+            "point {point_id}: CPU score {score}, GPU score {gpu_score}, tolerance {precision}",
+        );
     }
 }
 
