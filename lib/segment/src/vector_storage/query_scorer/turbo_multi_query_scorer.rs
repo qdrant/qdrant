@@ -17,30 +17,36 @@ use crate::vector_storage::query_scorer::QueryScorer;
 /// MaxSim, delegating the arithmetic and the sign convention to the storage.
 pub struct TurboMultiQueryScorer<'a, TStorage: TurboMultiScoring> {
     hw: HwScale,
+    is_dense: bool,
     query: Vec<EncodedQueryTQ>,
     storage: &'a TStorage,
 }
 
 impl<'a, TStorage: TurboMultiScoring> TurboMultiQueryScorer<'a, TStorage> {
-    pub fn new(raw_query: &MultiDenseVectorInternal, storage: &'a TStorage) -> Self {
+    pub fn new(
+        raw_query: &MultiDenseVectorInternal,
+        storage: &'a TStorage,
+        is_dense: bool,
+    ) -> Self {
         // Preprocess (per distance) and precompute each inner query vector once.
-        Self::with_query(storage.preprocess_query(raw_query), storage)
+        Self::with_query(storage.preprocess_query(raw_query), storage, is_dense)
     }
 
     /// Scores the stored inner vectors of `point` against the others as
     /// [`TurboMultiScoring::score_internal_max_similarity`] does, for building an index from the
     /// codes alone.
     pub fn stored(point: PointOffsetType, storage: &'a TStorage) -> Self {
-        Self::with_query(storage.stored_query(point), storage)
+        Self::with_query(storage.stored_query(point), storage, false)
     }
 
-    fn with_query(query: Vec<EncodedQueryTQ>, storage: &'a TStorage) -> Self {
+    fn with_query(query: Vec<EncodedQueryTQ>, storage: &'a TStorage, is_dense: bool) -> Self {
         Self {
             hw: HwScale {
                 cpu: 1,
                 vector_io_read: usize::from(storage.is_cold()),
             },
             query,
+            is_dense,
             storage,
         }
     }
@@ -60,9 +66,9 @@ impl<TStorage: TurboMultiScoring> QueryScorer for TurboMultiQueryScorer<'_, TSto
 
                 self.hw.cpu(records.len() * self.query.len());
 
-                scores[idx] = self
-                    .storage
-                    .score_records_max_similarity(&self.query, records);
+                scores[idx] =
+                    self.storage
+                        .score_records_max_similarity(&self.query, records, self.is_dense);
             })
     }
 

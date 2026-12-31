@@ -19,6 +19,7 @@ use crate::spaces::metric::Metric;
 use crate::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
 use crate::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
 use crate::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::MultivectorMmapOffset;
+use crate::vector_storage::query_scorer::quantized_euclidean_max_sim;
 use crate::vector_storage::turbo::shared;
 use crate::vector_storage::vector_storage_base::VectorStorageRead;
 use crate::vector_storage::{MultiTQVectorStorageRead, TurboMultiScoring, VectorOffsetType};
@@ -265,12 +266,21 @@ impl<S: UniversalRead> TurboMultiScoring for ReadOnlyChunkedMultiTurboVectorStor
                     max_sim = sim;
                 }
             }
-            sum += max_sim;
+            sum += if self.distance == Distance::Euclid {
+                quantized_euclidean_max_sim(max_sim)
+            } else {
+                max_sim
+            };
         }
         sum
     }
 
-    fn score_records_max_similarity(&self, query: &[EncodedQueryTQ], records: &[u8]) -> ScoreType {
+    fn score_records_max_similarity(
+        &self,
+        query: &[EncodedQueryTQ],
+        records: &[u8],
+        is_dense: bool,
+    ) -> ScoreType {
         let mut max_sim: SmallVec<[_; 8]> = smallvec![ScoreType::NEG_INFINITY; query.len()];
 
         for bytes in records.chunks_exact(self.quantizer.quantized_size()) {
@@ -281,7 +291,11 @@ impl<S: UniversalRead> TurboMultiScoring for ReadOnlyChunkedMultiTurboVectorStor
                 }
             }
         }
-        max_sim.into_iter().sum()
+        if !is_dense && self.distance == Distance::Euclid {
+            max_sim.into_iter().map(quantized_euclidean_max_sim).sum()
+        } else {
+            max_sim.into_iter().sum()
+        }
     }
 
     fn for_each_record_range<P: AccessPattern, U: Copy + UserData>(

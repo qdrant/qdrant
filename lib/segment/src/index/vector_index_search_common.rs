@@ -6,8 +6,7 @@ use crate::common::operation_error::OperationResult;
 use crate::data_types::vectors::QueryVector;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::types::{
-    SearchParams, VectorStorageDatatype, default_quantization_ignore_value,
-    default_quantization_oversampling_value,
+    SearchParams, default_quantization_ignore_value, default_quantization_oversampling_value,
 };
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::vector_storage::{RawScorerBuilder, VectorStorageRead};
@@ -85,22 +84,5 @@ where
         search_result.reverse();
     }
     search_result.truncate(top);
-
-    // Quantized scores without rescoring and TurboQuant storage still aggregate squared
-    // distances. Convert just the retained hits before merging them with full-precision hits.
-    if let QueryVector::Nearest(query) = vector
-        && query.sums_euclidean_distances(vector_storage.distance())
-        && ((quantization_enabled && !rescore)
-            || !matches!(
-                vector_storage.datatype(),
-                VectorStorageDatatype::Float32
-                    | VectorStorageDatatype::Float16
-                    | VectorStorageDatatype::Uint8
-            ))
-    {
-        for hit in &mut search_result {
-            hit.score = hit.score.abs().sqrt().copysign(hit.score);
-        }
-    }
     Ok(search_result)
 }

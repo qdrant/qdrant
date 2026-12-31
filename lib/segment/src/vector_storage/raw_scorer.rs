@@ -517,7 +517,9 @@ pub fn raw_turbo_multi_scorer_impl<'a, TStorage: TurboMultiScoring>(
 ) -> OperationResult<Box<dyn RawScorer + 'a>> {
     match query {
         QueryVector::Nearest(vector) => {
-            let query_scorer = TurboMultiQueryScorer::new(&vector.try_into()?, vector_storage);
+            let is_dense = matches!(vector, VectorInternal::Dense(_));
+            let query_scorer =
+                TurboMultiQueryScorer::new(&vector.try_into()?, vector_storage, is_dense);
             raw_scorer_from_query_scorer(query_scorer)
         }
         QueryVector::RecommendBestScore(reco_query) => {

@@ -72,6 +72,13 @@ impl<TQueryScorer: QueryScorer> QueryScorerBytes for QueryScorerBytesImpl<TQuery
     }
 }
 
+/// A quantized estimate of a negative squared distance may be slightly
+/// positive. Clamp it before taking the root of each winning row.
+#[inline]
+pub(crate) fn quantized_euclidean_max_sim(score: ScoreType) -> ScoreType {
+    -(-score).max(0.0).sqrt()
+}
+
 /// ColBERT MaxSim for multi-dense vectors (see <https://arxiv.org/pdf/2112.01488.pdf>, figure 1).
 /// Quantized vectors have a separate implementation in `QuantizedMultivectorStorage`.
 ///
