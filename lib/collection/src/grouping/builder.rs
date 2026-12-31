@@ -145,11 +145,11 @@ where
 }
 
 /// Attach looked-up points to groups, matching each group key by its parsed point id.
-fn attach_lookups(groups: &mut [PointGroup], mut lookups: HashMap<PointIdType, RecordInternal>) {
+fn attach_lookups(groups: &mut [PointGroup], lookups: HashMap<PointIdType, RecordInternal>) {
     for group in groups {
         group.lookup = PointIdType::try_from(PseudoId::from(group.id.clone()))
             .ok()
-            .and_then(|id| lookups.remove(&id))
+            .and_then(|id| lookups.get(&id).cloned())
             .map(api::rest::Record::from);
     }
 }
@@ -198,5 +198,36 @@ mod tests {
 
         assert_eq!(from_upper.id, from_lower.id);
         assert_eq!(from_upper.id, point_id);
+    }
+    #[test]
+    fn equivalent_uuid_group_keys_all_receive_lookup() {
+        let lowercase = "550e8400-e29b-41d4-a716-446655440000";
+        let point_id = PointIdType::try_from(PseudoId::from(lowercase)).unwrap();
+        let keys = [
+            "550E8400-E29B-41D4-A716-446655440000",
+            lowercase,
+            "550e8400e29b41d4a716446655440000",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+            "not-a-point-id",
+        ];
+        let mut groups: Vec<_> = keys
+            .iter()
+            .map(|key| PointGroup {
+                hits: vec![],
+                id: GroupId::from(*key),
+                lookup: None,
+            })
+            .collect();
+        attach_lookups(
+            &mut groups,
+            HashMap::from([(point_id, RecordInternal::new_empty(point_id))]),
+        );
+        for group in &groups[..4] {
+            assert_eq!(
+                group.lookup.as_ref().expect("lookup should be present").id,
+                point_id
+            );
+        }
+        assert!(groups[4].lookup.is_none());
     }
 }
