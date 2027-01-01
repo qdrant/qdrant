@@ -226,6 +226,30 @@ impl Collection {
                 .collect());
         };
 
+        // Search and enrichment must use the same shard keys. With fallback routing,
+        // re-running routing during enrichment could switch from the fallback key to a
+        // now-readable target key and drop hits that were returned from the fallback shard.
+        let fallback_shard_selector;
+        let shard_selection = match shard_selection {
+            ShardSelectorInternal::ShardKeyWithFallback(_) => {
+                let shard_keys = search_result
+                    .iter()
+                    .filter_map(|point| point.shard_key.clone())
+                    .unique()
+                    .collect::<Vec<_>>();
+                if shard_keys.is_empty() {
+                    return Ok(Vec::new());
+                }
+                fallback_shard_selector = ShardSelectorInternal::ShardKeys(shard_keys);
+                &fallback_shard_selector
+            }
+            ShardSelectorInternal::Empty
+            | ShardSelectorInternal::All
+            | ShardSelectorInternal::ShardKey(_)
+            | ShardSelectorInternal::ShardKeys(_)
+            | ShardSelectorInternal::ShardId(_) => shard_selection,
+        };
+
         let retrieve_request = PointRequestInternal {
             ids: search_result.iter().map(|x| x.id).collect(),
             with_payload,
