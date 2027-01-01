@@ -30,7 +30,9 @@ use crate::common::inference::params::InferenceParams;
 use crate::common::inference::service::InferenceType;
 use crate::common::inference::update_requests::*;
 use crate::common::strict_mode::*;
-use crate::common::validate_vectors::validate_vector_dimensions;
+use crate::common::validate_vectors::{
+    validate_update_vectors_dimensions, validate_vector_dimensions,
+};
 
 #[serde_with::serde_as]
 #[derive(Copy, Clone, Debug, Deserialize, Serialize, Validate)]
@@ -519,6 +521,18 @@ pub async fn do_update_vectors(
 
     let (points, usage) =
         convert_point_vectors(points, InferenceType::Update, inference_params).await?;
+
+    // Validate vector dimensions early, before writing to WAL.
+    // This ensures that dimension mismatches are reported even for async (wait=false) operations,
+    // rather than being silently discarded during background processing.
+    {
+        let collection_pass = auth
+            .unlogged_access()
+            .check_collection_access(&collection_name, AccessRequirements::new())?;
+        let collection = toc.get_collection(&collection_pass).await?;
+        let vectors_config = collection.vectors_config().await;
+        validate_update_vectors_dimensions(&points, &vectors_config)?;
+    }
 
     let operation = CollectionUpdateOperations::VectorOperation(VectorOperations::UpdateVectors(
         UpdateVectorsOp {

@@ -103,3 +103,68 @@ def test_async_batch_upsert_wrong_dimension_rejected(collection_name):
     assert not response.ok
     assert response.status_code == 400
     assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_sync_update_vectors_wrong_dimension_rejected(collection_name):
+    """With wait=true, wrong-dimension vector updates should be rejected with 4xx."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 20, "vector": [0.1, 0.2, 0.3]}  # 3-dim into 4-dim
+            ]
+        }
+    )
+    assert not response.ok
+    assert response.status_code == 400
+    assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_async_update_vectors_wrong_dimension_rejected(collection_name):
+    """With wait=false, wrong-dimension vector updates should also be rejected with 4xx."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'false'},
+        body={
+            "points": [
+                {"id": 21, "vector": [0.1, 0.2, 0.3]}  # 3-dim into 4-dim
+            ]
+        }
+    )
+    assert not response.ok
+    assert response.status_code == 400
+    assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_async_update_vectors_correct_dimension_accepted(collection_name):
+    """With wait=false, correct-dimension vector updates should still succeed."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 22, "vector": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }
+    )
+    assert response.ok
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'false'},
+        body={
+            "points": [
+                {"id": 22, "vector": [0.4, 0.3, 0.2, 0.1]}
+            ]
+        }
+    )
+    assert response.ok
