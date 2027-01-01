@@ -685,7 +685,8 @@ impl Validate for super::qdrant::points_selector::PointsSelectorOneOf {
 }
 
 /// Validate point selectors and filters in a batch operation, like the single operation
-/// endpoints do. Points and vectors are not validated here, which would be expensive.
+/// endpoints do. Points and vectors are not validated here, which would be expensive, except for
+/// vectors to infer.
 impl Validate for grpc::points_update_operation::Operation {
     fn validate(&self) -> Result<(), ValidationErrors> {
         use grpc::points_update_operation::{
@@ -695,11 +696,17 @@ impl Validate for grpc::points_update_operation::Operation {
 
         match self {
             Operation::Upsert(PointStructList {
-                points: _,
+                points,
                 shard_key_selector: _,
                 update_filter,
                 update_mode: _,
-            }) => update_filter.validate(),
+            }) => {
+                update_filter.validate()?;
+                points
+                    .iter()
+                    .filter_map(|point| point.vectors.as_ref())
+                    .try_for_each(validate_vectors_to_infer)
+            }
             Operation::DeleteDeprecated(points_selector) => points_selector.validate(),
             Operation::SetPayload(SetPayload {
                 payload: _,
@@ -720,10 +727,16 @@ impl Validate for grpc::points_update_operation::Operation {
             }) => points_selector.validate(),
             Operation::ClearPayloadDeprecated(points_selector) => points_selector.validate(),
             Operation::UpdateVectors(UpdateVectors {
-                points: _,
+                points,
                 shard_key_selector: _,
                 update_filter,
-            }) => update_filter.validate(),
+            }) => {
+                update_filter.validate()?;
+                points
+                    .iter()
+                    .filter_map(|point| point.vectors.as_ref())
+                    .try_for_each(validate_vectors_to_infer)
+            }
             Operation::DeleteVectors(DeleteVectors {
                 points_selector,
                 vectors: _,
@@ -738,6 +751,25 @@ impl Validate for grpc::points_update_operation::Operation {
                 shard_key_selector: _,
             }) => points.validate(),
         }
+    }
+}
+
+/// Validate only the vectors that have to be inferred, without reading the data of others.
+fn validate_vectors_to_infer(vectors: &grpc::Vectors) -> Result<(), ValidationErrors> {
+    use grpc::vector::Vector;
+    use grpc::vectors::VectorsOptions;
+
+    let validate = |vector: &grpc::Vector| match &vector.vector {
+        Some(Vector::Document(document)) => document.validate(),
+        Some(Vector::Image(image)) => image.validate(),
+        Some(Vector::Object(object)) => object.validate(),
+        Some(Vector::Dense(_) | Vector::Sparse(_) | Vector::MultiDense(_)) | None => Ok(()),
+    };
+
+    match &vectors.vectors_options {
+        Some(VectorsOptions::Vector(vector)) => validate(vector),
+        Some(VectorsOptions::Vectors(named)) => named.vectors.values().try_for_each(validate),
+        None => Ok(()),
     }
 }
 
@@ -807,14 +839,14 @@ mod tests {
         DeletePointVectors, DeletePoints, DenseVector, DenseVectorCreationConfig, Document,
         Expression, FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula,
         GeoBoundingBox, GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, Image,
-        InferenceObject, MinShould, MultiDenseVector, NaiveFeedbackStrategy, OptimizersConfigDiff,
-        OrderBy, PayloadIndexParams, PointStruct, PointsSelector, PointsUpdateOperation, Query,
-        QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints, ScrollPoints, SearchParams,
-        SearchPoints, ShardKey, SparseVector, StartFrom, SumExpression, TextIndexParams,
-        UpdateBatchPoints, UpdateCollection, UpsertPoints, Vector, VectorInput, Vectors,
-        VectorsSelector, condition, create_vector_name_request, expression, feedback_strategy,
-        payload_index_params, points_selector, query, shard_key, start_from, vector, vector_input,
-        vectors,
+        InferenceObject, MinShould, MultiDenseVector, NaiveFeedbackStrategy, NamedVectors,
+        OptimizersConfigDiff, OrderBy, PayloadIndexParams, PointStruct, PointVectors,
+        PointsSelector, PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput,
+        ReplicatePoints, ScrollPoints, SearchParams, SearchPoints, ShardKey, SparseVector,
+        StartFrom, SumExpression, TextIndexParams, UpdateBatchPoints, UpdateCollection,
+        UpdatePointVectors, UpsertPoints, Vector, VectorInput, Vectors, VectorsSelector, condition,
+        create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        points_selector, query, shard_key, start_from, vector, vector_input, vectors,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
 
@@ -833,9 +865,13 @@ mod tests {
         assert!(empty.validate().is_err());
     }
 
-    /// Same as REST, for queries and for points to upsert.
+    /// Same as REST, for queries and for points to upsert or update.
     #[test]
     fn test_inference_rejects_empty_model() {
+        use crate::grpc::qdrant::points_update_operation::{
+            Operation, PointStructList, UpdateVectors,
+        };
+
         for (model, is_valid) in [("", false), ("some/model", true)] {
             let document = Document {
                 text: "hello".to_string(),
@@ -882,18 +918,56 @@ mod tests {
                     vectors_count: None,
                     vector: Some(vector),
                 };
-                let request = UpsertPoints {
-                    collection_name: "test".to_string(),
-                    points: vec![PointStruct {
+                let single = vectors::VectorsOptions::Vector(vector.clone());
+                let named = vectors::VectorsOptions::Vectors(NamedVectors {
+                    vectors: HashMap::from([("name".to_string(), vector)]),
+                });
+
+                for vectors_options in [single, named] {
+                    let vectors = Some(Vectors {
+                        vectors_options: Some(vectors_options),
+                    });
+                    let point = PointStruct {
                         id: None,
                         payload: HashMap::new(),
-                        vectors: Some(Vectors {
-                            vectors_options: Some(vectors::VectorsOptions::Vector(vector)),
+                        vectors: vectors.clone(),
+                    };
+                    let point_vectors = PointVectors { id: None, vectors };
+
+                    let request = UpsertPoints {
+                        collection_name: "test".to_string(),
+                        points: vec![point.clone()],
+                        ..Default::default()
+                    };
+                    assert_eq!(request.validate().is_ok(), is_valid, "{request:?}");
+
+                    let request = UpdatePointVectors {
+                        collection_name: "test".to_string(),
+                        points: vec![point_vectors.clone()],
+                        ..Default::default()
+                    };
+                    assert_eq!(request.validate().is_ok(), is_valid, "{request:?}");
+
+                    for operation in [
+                        Operation::Upsert(PointStructList {
+                            points: vec![point],
+                            ..Default::default()
                         }),
-                    }],
-                    ..Default::default()
-                };
-                assert_eq!(request.validate().is_ok(), is_valid, "{request:?}");
+                        Operation::UpdateVectors(UpdateVectors {
+                            points: vec![point_vectors],
+                            ..Default::default()
+                        }),
+                    ] {
+                        let request = UpdateBatchPoints {
+                            collection_name: "test".to_string(),
+                            operations: vec![PointsUpdateOperation {
+                                operation: Some(operation),
+                            }],
+                            ..Default::default()
+                        };
+                        assert_eq!(request.validate().is_ok(), is_valid, "{request:?}");
+                    }
+                }
             }
         }
     }

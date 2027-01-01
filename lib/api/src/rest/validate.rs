@@ -179,9 +179,11 @@ impl Validate for BatchVectorStruct {
             BatchVectorStruct::Named(v) => {
                 common::validation::validate_iter(v.values().flat_map(|batch| batch.iter()))
             }
-            BatchVectorStruct::Document(_) => Ok(()),
-            BatchVectorStruct::Image(_) => Ok(()),
-            BatchVectorStruct::Object(_) => Ok(()),
+            BatchVectorStruct::Document(documents) => {
+                common::validation::validate_iter(documents.iter())
+            }
+            BatchVectorStruct::Image(images) => common::validation::validate_iter(images.iter()),
+            BatchVectorStruct::Object(objects) => common::validation::validate_iter(objects.iter()),
         }
     }
 }
@@ -330,6 +332,30 @@ mod tests {
         FeedbackItem, FeedbackStrategy, NaiveFeedbackStrategy, NaiveFeedbackStrategyParams,
         RelevanceFeedbackInput,
     };
+
+    #[test]
+    fn test_vectors_reject_empty_inference_model() {
+        for (model, is_valid) in [("", false), ("some/model", true)] {
+            for input in [r#""text": "a""#, r#""image": "a""#, r#""object": "a""#] {
+                let vector = format!(r#"{{{input}, "model": "{model}"}}"#);
+
+                for json in [vector.clone(), format!(r#"{{"name": {vector}}}"#)] {
+                    let vectors: VectorStruct = serde_json::from_str(&json).unwrap();
+                    assert_eq!(vectors.validate().is_ok(), is_valid, "{json}");
+
+                    let json = format!(r#"{{"id": 1, "vector": {json}}}"#);
+                    let point: PointVectors = serde_json::from_str(&json).unwrap();
+                    assert_eq!(point.validate().is_ok(), is_valid, "{json}");
+                }
+
+                for json in [format!("[{vector}]"), format!(r#"{{"name": [{vector}]}}"#)] {
+                    let json = format!(r#"{{"ids": [1], "vectors": {json}}}"#);
+                    let batch: Batch = serde_json::from_str(&json).unwrap();
+                    assert_eq!(batch.validate().is_ok(), is_valid, "{json}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_vectors_reject_non_finite_values() {
