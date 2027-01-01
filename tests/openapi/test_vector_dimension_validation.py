@@ -1,7 +1,7 @@
 """
-Test that vector dimension validation works for both sync (wait=true) and async (wait=false) upserts.
+Test that vector dimension validation works for both sync (wait=true) and async (wait=false) upserts and vector updates.
 
-Regression test for https://github.com/qdrant/qdrant/issues/9039
+Regression test for https://github.com/qdrant/qdrant/issues/9039 and https://github.com/qdrant/qdrant/issues/11720
 """
 
 import pytest
@@ -103,3 +103,94 @@ def test_async_batch_upsert_wrong_dimension_rejected(collection_name):
     assert not response.ok
     assert response.status_code == 400
     assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_sync_update_vectors_wrong_dimension_rejected(collection_name):
+    """With wait=true, updating vectors with wrong dimensions should be rejected with 4xx."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 20, "vector": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }
+    )
+    assert response.ok
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 20, "vector": [0.1, 0.2]}  # 2-dim into 4-dim
+            ]
+        }
+    )
+    assert not response.ok
+    assert response.status_code == 400
+    assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_async_update_vectors_wrong_dimension_rejected(collection_name):
+    """With wait=false (default), updating vectors with wrong dimensions should also be rejected with 4xx."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 21, "vector": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }
+    )
+    assert response.ok
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'false'},
+        body={
+            "points": [
+                {"id": 21, "vector": [0.9, 0.8]}  # 2-dim into 4-dim
+            ]
+        }
+    )
+    assert not response.ok
+    assert response.status_code == 400
+    assert "dimension" in response.json()["status"]["error"].lower()
+
+
+def test_async_update_vectors_correct_dimension_accepted(collection_name):
+    """With wait=false, updating vectors with correct dimensions should still succeed."""
+    response = request_with_validation(
+        api='/collections/{collection_name}/points',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'true'},
+        body={
+            "points": [
+                {"id": 22, "vector": [0.1, 0.2, 0.3, 0.4]}
+            ]
+        }
+    )
+    assert response.ok
+
+    response = request_with_validation(
+        api='/collections/{collection_name}/points/vectors',
+        method="PUT",
+        path_params={'collection_name': collection_name},
+        query_params={'wait': 'false'},
+        body={
+            "points": [
+                {"id": 22, "vector": [0.5, 0.6, 0.7, 0.8]}
+            ]
+        }
+    )
+    assert response.ok
