@@ -8,7 +8,7 @@ use futures::stream::FuturesUnordered;
 use futures::{StreamExt as _, TryStreamExt as _, future};
 use itertools::Itertools;
 use segment::data_types::order_by::{Direction, OrderBy};
-use segment::types::{ShardKey, WithPayload, WithPayloadInterface};
+use segment::types::{PointIdType, ShardKey, WithPayload, WithPayloadInterface};
 use shard::count::CountRequestInternal;
 use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
@@ -440,23 +440,23 @@ impl Collection {
         Ok(CountResult { count })
     }
 
-    pub async fn retrieve(
+    async fn retrieve_shard_records(
         &self,
         request: PointRequestInternal,
         read_consistency: Option<ReadConsistency>,
         routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
-    ) -> CollectionResult<Vec<RecordInternal>> {
-        if request.ids.is_empty() {
-            return Ok(Vec::new());
+    ) -> CollectionResult<(Vec<PointIdType>, Vec<RecordInternal>)> {
+        let ids = request.ids.clone();
+        if ids.is_empty() {
+            return Ok((ids, Vec::new()));
         }
         let with_payload_interface = request
             .with_payload
             .as_ref()
             .unwrap_or(&WithPayloadInterface::Bool(false));
         let with_payload = WithPayload::from(with_payload_interface);
-        let ids_len = request.ids.len();
         let request = Arc::new(request);
 
         let target_shards = self
@@ -498,23 +498,70 @@ impl Collection {
             })
             .collect::<FuturesUnordered<_>>();
 
-        // pre-allocate hashmap with capped capacity to protect from malevolent input
-        let mut covered_point_ids = HashMap::with_capacity(ids_len.min(1024));
+        let mut records = Vec::new();
         while let Some(response) = all_shard_collection_requests.try_next().await? {
-            for point in response {
-                // Add each point only once, deduplicate point IDs
-                covered_point_ids.insert(point.id, point);
-            }
+            records.extend(response);
+        }
+
+        Ok((ids, records))
+    }
+
+    pub async fn retrieve(
+        &self,
+        request: PointRequestInternal,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        shard_selection: &ShardSelectorInternal,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<Vec<RecordInternal>> {
+        let (ids, records) = self
+            .retrieve_shard_records(
+                request,
+                read_consistency,
+                routing_token,
+                shard_selection,
+                timeout,
+            )
+            .await?;
+
+        // pre-allocate hashmap with capped capacity to protect from malevolent input
+        let mut covered_point_ids = HashMap::with_capacity(ids.len().min(1024));
+        for point in records {
+            // Add each point only once, deduplicate point IDs
+            covered_point_ids.insert(point.id, point);
         }
 
         // Collect points in the same order as they were requested
-        let points = request
-            .ids
+        let points = ids
             .iter()
             .filter_map(|id| covered_point_ids.remove(id))
             .collect();
 
         Ok(points)
+    }
+
+    pub(crate) async fn retrieve_records_by_shard_key(
+        &self,
+        request: PointRequestInternal,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        shard_selection: &ShardSelectorInternal,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<HashMap<(Option<ShardKey>, PointIdType), RecordInternal>> {
+        let (_, records) = self
+            .retrieve_shard_records(
+                request,
+                read_consistency,
+                routing_token,
+                shard_selection,
+                timeout,
+            )
+            .await?;
+
+        Ok(records
+            .into_iter()
+            .map(|record| ((record.shard_key.clone(), record.id), record))
+            .collect())
     }
 }
 

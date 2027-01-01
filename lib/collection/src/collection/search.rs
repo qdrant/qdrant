@@ -2,13 +2,12 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use futures::future;
 use itertools::{Either, Itertools};
 use segment::types::{
-    ExtendedPointId, Filter, Order, ScoredPoint, WithPayloadInterface, WithVector,
+    ExtendedPointId, Filter, Order, ScoredPoint, ShardKey, WithPayloadInterface, WithVector,
 };
-use shard::retrieve::record_internal::RecordInternal;
 use shard::search::CoreSearchRequestBatch;
 use tokio::time::Instant;
 
@@ -232,8 +231,8 @@ impl Collection {
             with_payload,
             with_vector,
         };
-        let retrieved_records = self
-            .retrieve(
+        let mut records_map = self
+            .retrieve_records_by_shard_key(
                 retrieve_request,
                 read_consistency,
                 routing_token,
@@ -241,18 +240,15 @@ impl Collection {
                 timeout,
             )
             .await?;
-
-        let mut records_map: AHashMap<ExtendedPointId, RecordInternal> = retrieved_records
-            .into_iter()
-            .map(|rec| (rec.id, rec))
-            .collect();
         let enriched_result = search_result
             .into_iter()
             .filter_map(|mut scored_point| {
                 // Points might get deleted between search and retrieve.
                 // But it's not a problem, because we don't want to return deleted points.
                 // So we just filter out them.
-                records_map.remove(&scored_point.id).map(|record| {
+                let key: (Option<ShardKey>, ExtendedPointId) =
+                    (scored_point.shard_key.clone(), scored_point.id);
+                records_map.remove(&key).map(|record| {
                     scored_point.payload = record.payload;
                     scored_point.vector = record.vector;
                     scored_point

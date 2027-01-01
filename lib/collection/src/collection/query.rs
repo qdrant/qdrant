@@ -838,7 +838,7 @@ impl Collection {
                 shards_results
                     .into_iter()
                     .kmerge_by(|_, _| rng.random_bool(0.5))
-                    .unique_by(|point| point.id)
+                    .unique_by(|point| (point.shard_key.clone(), point.id))
                     .take(query_info.take)
                     .collect()
             };
