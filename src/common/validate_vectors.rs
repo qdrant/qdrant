@@ -4,6 +4,7 @@ use collection::operations::point_ops::{
 };
 use collection::operations::types::VectorsConfig;
 use segment::data_types::vectors::DEFAULT_VECTOR_NAME;
+use shard::operations::vector_ops::PointVectorsPersisted;
 use storage::content_manager::errors::StorageError;
 
 /// Validate vector dimensions in an upsert operation against the collection config.
@@ -23,6 +24,20 @@ pub fn validate_vector_dimensions(
                 validate_point_vectors(&point.vector, vectors_config)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Validate vector dimensions in an update-vectors operation against the collection config.
+///
+/// This performs an early O(n) check before the operation is written to WAL,
+/// ensuring that dimension mismatches are reported even for async (wait=false) operations.
+pub fn validate_update_vectors_dimensions(
+    points: &[PointVectorsPersisted],
+    vectors_config: &VectorsConfig,
+) -> Result<(), StorageError> {
+    for point in points {
+        validate_point_vectors(&point.vector, vectors_config)?;
     }
     Ok(())
 }
