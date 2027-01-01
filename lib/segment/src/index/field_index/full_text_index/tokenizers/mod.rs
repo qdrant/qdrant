@@ -10,6 +10,7 @@ mod multilingual;
 mod stemmer;
 pub mod tokens_processor;
 
+pub(super) use ascii_folding::fold_to_ascii_cow;
 use code::CodeTokenizer;
 use multilingual::MultilingualTokenizer;
 pub use stemmer::Stemmer;
@@ -200,7 +201,7 @@ impl Tokenizer {
 
         let lowercase = lowercase.unwrap_or(true);
         let ascii_folding = ascii_folding.unwrap_or(false);
-        let stopwords_filter = StopwordsFilter::shared(stopwords, lowercase);
+        let stopwords_filter = StopwordsFilter::shared(stopwords, lowercase, ascii_folding);
 
         let tokens_processor = TokensProcessor::new(
             lowercase,
@@ -453,8 +454,11 @@ mod tests {
         tokens.clear();
 
         // Test stopwords getting applied
-        let filter =
-            StopwordsFilter::new(&Some(StopwordsInterface::new_custom(&["の", "は"])), false);
+        let filter = StopwordsFilter::new(
+            &Some(StopwordsInterface::new_custom(&["の", "は"])),
+            false,
+            false,
+        );
         let tokens_processor =
             TokensProcessor::new(true, false, Arc::new(filter), None, None, None);
         MultilingualTokenizer::tokenize(text, &tokens_processor, |token| tokens.push(token));
@@ -480,7 +484,8 @@ mod tests {
         tokens.clear();
 
         // Test stopwords getting applied
-        let filter = StopwordsFilter::new(&Some(StopwordsInterface::new_custom(&["是"])), false);
+        let filter =
+            StopwordsFilter::new(&Some(StopwordsInterface::new_custom(&["是"])), false, false);
         let tokens_processor =
             TokensProcessor::new(true, false, Arc::new(filter), None, None, None);
         MultilingualTokenizer::tokenize(text, &tokens_processor, |token| tokens.push(token));
@@ -907,6 +912,26 @@ mod tests {
         let mut tokens_enabled = Vec::new();
         tokenizer_enabled.tokenize_doc(text, |token| tokens_enabled.push(token.to_string()));
         assert_eq!(tokens_enabled, expected_enabled);
+    }
+
+    #[test]
+    fn test_ascii_folding_with_stopwords() {
+        let text = "bonjour à paris";
+        let params = |ascii_folding| TextIndexParams {
+            ascii_folding: Some(ascii_folding),
+            stopwords: Some(StopwordsInterface::Language(Language::French)),
+            ..Default::default()
+        };
+
+        // Keep both tokenizers alive so the shared stopwords cache is exercised across settings.
+        let tokenizer_disabled = Tokenizer::new_from_text_index_params(&params(false));
+        let tokenizer_enabled = Tokenizer::new_from_text_index_params(&params(true));
+
+        for tokenizer in [&tokenizer_disabled, &tokenizer_enabled] {
+            let mut tokens = Vec::new();
+            tokenizer.tokenize_doc(text, |token| tokens.push(token.into_owned()));
+            assert_eq!(tokens, ["bonjour", "paris"]);
+        }
     }
 
     #[test]

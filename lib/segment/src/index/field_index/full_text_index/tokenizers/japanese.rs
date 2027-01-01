@@ -183,7 +183,7 @@ mod test {
         let tokens_processor = TokensProcessor::new(
             true,
             false,
-            Arc::new(StopwordsFilter::new(&None, true)),
+            Arc::new(StopwordsFilter::new(&None, true, false)),
             None,
             Some(2),
             None,
@@ -219,6 +219,7 @@ mod test {
             Arc::new(StopwordsFilter::new(
                 &Some(StopwordsInterface::new_custom(&["it"])),
                 true,
+                false,
             )),
             None,
             None,
@@ -242,7 +243,7 @@ mod test {
         let tokens_processor = TokensProcessor::new(
             true,
             false,
-            Arc::new(StopwordsFilter::new(&None, true)),
+            Arc::new(StopwordsFilter::new(&None, true, false)),
             None,
             None,
             Some(2),
