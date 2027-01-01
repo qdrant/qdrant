@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock, Weak};
 
 use ahash::{AHashMap, AHashSet};
 use parking_lot::RwLock;
 
+use super::tokenizers::fold_to_ascii_cow;
 use crate::data_types::index::{Language, StopwordsInterface};
 
 pub mod arabic;
@@ -73,27 +75,27 @@ pub struct StopwordsFilter {
 }
 
 impl StopwordsFilter {
-    pub fn new(option: &Option<StopwordsInterface>, lowercase: bool) -> Self {
+    pub fn new(option: &Option<StopwordsInterface>, lowercase: bool, ascii_folding: bool) -> Self {
         let mut this = Self::default();
 
         if let Some(option) = option {
             match option {
                 StopwordsInterface::Language(lang) => {
-                    this.add_language_stopwords(lang, lowercase);
+                    this.add_language_stopwords(lang, lowercase, ascii_folding);
                 }
                 StopwordsInterface::Set(set) => {
                     // Add stopwords from all languages in the languages field
                     if let Some(languages) = set.languages.as_ref() {
                         // If languages are provided, add their stopwords
                         for lang in languages {
-                            this.add_language_stopwords(lang, lowercase);
+                            this.add_language_stopwords(lang, lowercase, ascii_folding);
                         }
                     }
 
                     if let Some(custom) = set.custom.as_ref() {
                         // If custom stopwords are provided, add them
                         for word in custom {
-                            this.add_stopword(word, lowercase);
+                            this.add_stopword(word, lowercase, ascii_folding);
                         }
                     }
                 }
@@ -108,16 +110,18 @@ impl StopwordsFilter {
     /// set was most of that cost. Only weak references are kept, so a filter
     /// lives as long as some text index using it, and dead entries are pruned
     /// whenever a new filter is built.
-    pub fn shared(option: &Option<StopwordsInterface>, lowercase: bool) -> Arc<Self> {
+    pub fn shared(
+        option: &Option<StopwordsInterface>,
+        lowercase: bool,
+        ascii_folding: bool,
+    ) -> Arc<Self> {
         type Shared = AHashMap<Option<StopwordsInterface>, Weak<StopwordsFilter>>;
-        // Two maps: index 0 holds the filters built with `lowercase = false`,
-        // index 1 those built with `lowercase = true`. Splitting on it instead
-        // of keying by `(configuration, lowercase)` lets a lookup borrow the
-        // configuration, so only an insert clones it.
-        static SHARED: LazyLock<[RwLock<Shared>; 2]> = LazyLock::new(Default::default);
+        // Four maps, indexed by `[lowercase][ascii_folding]`. Splitting on them
+        // instead of keying by `(configuration, lowercase, ascii_folding)` lets
+        // a lookup borrow the configuration, so only an insert clones it.
+        static SHARED: LazyLock<[[RwLock<Shared>; 2]; 2]> = LazyLock::new(Default::default);
 
-        // `false` -> 0, `true` -> 1
-        let shared = &SHARED[usize::from(lowercase)];
+        let shared = &SHARED[usize::from(lowercase)][usize::from(ascii_folding)];
         if let Some(filter) = shared.read().get(option).and_then(Weak::upgrade) {
             return filter;
         }
@@ -126,7 +130,7 @@ impl StopwordsFilter {
             return filter;
         }
         shared.retain(|_, filter| filter.strong_count() > 0);
-        let filter = Arc::new(Self::new(option, lowercase));
+        let filter = Arc::new(Self::new(option, lowercase, ascii_folding));
         shared.insert(option.clone(), Arc::downgrade(&filter));
         filter
     }
@@ -140,16 +144,27 @@ impl StopwordsFilter {
         self.stopwords.contains(token)
     }
 
-    fn add_stopword(&mut self, word: &str, lowercase: bool) {
-        if lowercase {
-            self.stopwords.insert(word.to_lowercase());
+    fn add_stopword(&mut self, word: &str, lowercase: bool, ascii_folding: bool) {
+        let word = if ascii_folding {
+            fold_to_ascii_cow(Cow::Borrowed(word))
         } else {
-            self.stopwords.insert(word.to_string());
-        }
+            Cow::Borrowed(word)
+        };
+        let word = if lowercase {
+            word.to_lowercase()
+        } else {
+            word.into_owned()
+        };
+        self.stopwords.insert(word);
     }
 
     /// Add stopwords for a specific language
-    fn add_language_stopwords(&mut self, language: &Language, lowercase: bool) {
+    fn add_language_stopwords(
+        &mut self,
+        language: &Language,
+        lowercase: bool,
+        ascii_folding: bool,
+    ) {
         let stopwords_array = match language {
             Language::Arabic => ARABIC_STOPWORDS,
             Language::Azerbaijani => AZERBAIJANI_STOPWORDS,
@@ -184,7 +199,7 @@ impl StopwordsFilter {
         };
 
         for &word in stopwords_array {
-            self.add_stopword(word, lowercase);
+            self.add_stopword(word, lowercase, ascii_folding);
         }
     }
 }
@@ -196,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_empty_stopwords() {
-        let filter = StopwordsFilter::new(&None, true);
+        let filter = StopwordsFilter::new(&None, true, false);
         assert!(!filter.is_stopword("the"));
         assert!(!filter.is_stopword("hello"));
     }
@@ -204,18 +219,24 @@ mod tests {
     #[test]
     fn test_shared_filter_is_built_once_per_configuration() {
         let english = Some(StopwordsInterface::Language(Language::English));
-        let a = StopwordsFilter::shared(&english, true);
-        assert!(Arc::ptr_eq(&a, &StopwordsFilter::shared(&english, true)));
+        let a = StopwordsFilter::shared(&english, true, false);
+        assert!(Arc::ptr_eq(
+            &a,
+            &StopwordsFilter::shared(&english, true, false)
+        ));
         assert!(a.is_stopword("the"));
-        assert!(!Arc::ptr_eq(&a, &StopwordsFilter::shared(&english, false)));
+        assert!(!Arc::ptr_eq(
+            &a,
+            &StopwordsFilter::shared(&english, false, false)
+        ));
 
         // The shape the gRPC API produces for one language.
         let set = Some(StopwordsInterface::Set(StopwordsSet {
             languages: Some([Language::English].into_iter().collect()),
             custom: Some(["foo".to_string()].into_iter().collect()),
         }));
-        let b = StopwordsFilter::shared(&set, true);
-        assert!(Arc::ptr_eq(&b, &StopwordsFilter::shared(&set, true)));
+        let b = StopwordsFilter::shared(&set, true, false);
+        assert!(Arc::ptr_eq(&b, &StopwordsFilter::shared(&set, true, false)));
         assert!(b.is_stopword("the") && b.is_stopword("foo"));
         assert!(!Arc::ptr_eq(&a, &b));
     }
@@ -227,17 +248,17 @@ mod tests {
             languages: None,
             custom: Some(["freed".to_string()].into_iter().collect()),
         }));
-        let filter = StopwordsFilter::shared(&set, true);
+        let filter = StopwordsFilter::shared(&set, true, false);
         let weak = Arc::downgrade(&filter);
         drop(filter);
         assert!(weak.upgrade().is_none());
-        assert!(StopwordsFilter::shared(&set, true).is_stopword("freed"));
+        assert!(StopwordsFilter::shared(&set, true, false).is_stopword("freed"));
     }
 
     #[test]
     fn test_language_stopwords() {
         let option = Some(StopwordsInterface::Language(Language::English));
-        let filter = StopwordsFilter::new(&option, true);
+        let filter = StopwordsFilter::new(&option, true, false);
 
         assert!(filter.is_stopword("the"));
         assert!(filter.is_stopword("and"));
@@ -248,7 +269,7 @@ mod tests {
     #[test]
     fn test_custom_stopwords() {
         let option = Some(StopwordsInterface::new_custom(&["hello", "world"]));
-        let filter = StopwordsFilter::new(&option, true);
+        let filter = StopwordsFilter::new(&option, true, false);
 
         assert!(filter.is_stopword("hello"));
         assert!(filter.is_stopword("world"));
@@ -261,7 +282,7 @@ mod tests {
             &[Language::English],
             &["hello", "world"],
         ));
-        let filter = StopwordsFilter::new(&option, true);
+        let filter = StopwordsFilter::new(&option, true, false);
 
         assert!(filter.is_stopword("hello"));
         assert!(filter.is_stopword("world"));
@@ -274,7 +295,7 @@ mod tests {
     #[test]
     fn test_case_sensitivity() {
         let option = Some(StopwordsInterface::new_custom(&["Hello", "World"]));
-        let filter = StopwordsFilter::new(&option, false);
+        let filter = StopwordsFilter::new(&option, false, false);
 
         // Should match exact case
         assert!(filter.is_stopword("Hello"));
@@ -290,7 +311,7 @@ mod tests {
     #[test]
     fn test_language_stopwords_case_sensitivity() {
         let option = Some(StopwordsInterface::Language(Language::English));
-        let filter = StopwordsFilter::new(&option, false);
+        let filter = StopwordsFilter::new(&option, false, false);
 
         // English stopwords are typically lowercase in the source arrays
         assert!(filter.is_stopword("the"));
@@ -339,7 +360,7 @@ mod tests {
 
         for (language, stopword) in languages {
             let option = Some(StopwordsInterface::Language(language));
-            let filter = StopwordsFilter::new(&option, true);
+            let filter = StopwordsFilter::new(&option, true, false);
             assert!(
                 filter.is_stopword(stopword),
                 "Expected '{stopword}' to be a stopword in {language:?}"

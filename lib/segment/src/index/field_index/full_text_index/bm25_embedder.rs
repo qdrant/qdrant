@@ -248,7 +248,11 @@ fn build_tokens_processor(
     TokensProcessor::new(
         lowercase,
         ascii_folding,
-        Arc::new(StopwordsFilter::new(&stopwords_config, lowercase)),
+        Arc::new(StopwordsFilter::new(
+            &stopwords_config,
+            lowercase,
+            ascii_folding,
+        )),
         stemmer,
         min_token_len,
         max_token_len,
