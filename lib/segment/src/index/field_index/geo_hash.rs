@@ -303,7 +303,8 @@ pub(crate) fn has_remapped_geo_boundary(point: &GeoPoint) -> bool {
 
 /// Legacy cells at the south pole or the western antimeridian may contain
 /// points that older versions folded from the opposite upper boundary.
-pub(crate) fn may_contain_legacy_boundary(hash: GeoHash) -> bool {
+#[cfg(test)]
+fn may_contain_legacy_boundary(hash: GeoHash) -> bool {
     let mut south = true;
     let mut west = true;
     for bit in 0..hash.len() * 5 {
@@ -316,6 +317,41 @@ pub(crate) fn may_contain_legacy_boundary(hash: GeoHash) -> bool {
         }
     }
     south || west
+}
+
+/// Generate all geohash prefixes of the given length along the south pole or
+/// western antimeridian (cells where older versions folded upper-boundary points).
+pub(crate) fn legacy_boundary_prefixes(len: usize) -> Vec<GeoHash> {
+    let total_bits = len * GeoHash::CHAR_BITS as usize;
+    let even_bits = total_bits.div_ceil(2);
+    let odd_bits = total_bits / 2;
+
+    let mut prefixes = Vec::with_capacity((1 << even_bits) + (1 << odd_bits) - 1);
+
+    // South edge: all odd (latitude) bits are 0; vary all even (longitude) bits.
+    for lon_pattern in 0u64..(1u64 << even_bits) {
+        let mut chars = 0u64;
+        for i in 0..even_bits {
+            if (lon_pattern >> i) & 1 != 0 {
+                chars |= 1u64 << (63 - 2 * i);
+            }
+        }
+        prefixes.push(GeoHash::new_from_parts(chars, len as u64));
+    }
+
+    // West edge: all even (longitude) bits are 0; vary odd (latitude) bits (skip 0, already added).
+    for lat_pattern in 1u64..(1u64 << odd_bits) {
+        let mut chars = 0u64;
+        for i in 0..odd_bits {
+            if (lat_pattern >> i) & 1 != 0 {
+                chars |= 1u64 << (63 - (2 * i + 1));
+            }
+        }
+        prefixes.push(GeoHash::new_from_parts(chars, len as u64));
+    }
+
+    prefixes.sort_unstable();
+    prefixes
 }
 
 pub fn geo_hash_to_box(geo_hash: GeoHash) -> GeoBoundingBox {
@@ -1051,6 +1087,26 @@ mod tests {
     }
 
     /// Regression test for <https://github.com/qdrant/qdrant/issues/12195>.
+    #[test]
+    fn test_legacy_boundary_prefixes_len3() {
+        let generated = legacy_boundary_prefixes(3);
+        assert_eq!(generated.len(), 383);
+
+        let mut expected = Vec::new();
+        for &c0 in &GeoHash::BASE32 {
+            for &c1 in &GeoHash::BASE32 {
+                for &c2 in &GeoHash::BASE32 {
+                    let hash = GeoHash::new([c0, c1, c2]).unwrap();
+                    if may_contain_legacy_boundary(hash) {
+                        expected.push(hash);
+                    }
+                }
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(generated, expected);
+    }
+
     #[test]
     fn rectangle_hashes_at_lon_180_and_lat_90() {
         for (west, north, east, south) in [

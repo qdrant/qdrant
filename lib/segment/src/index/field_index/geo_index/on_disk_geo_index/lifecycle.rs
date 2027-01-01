@@ -33,7 +33,7 @@ use crate::index::field_index::deleted_mask::{
 use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::geo_hash::{
     GeoHash, GeoHashRaw, encode_legacy_max_precision, encode_max_precision,
-    has_remapped_geo_boundary, may_contain_legacy_boundary,
+    has_remapped_geo_boundary, legacy_boundary_prefixes,
 };
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
 use crate::types::{GeoPoint, Memory};
@@ -482,19 +482,20 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     /// remapped upper boundaries (lat = 90 / lon = 180). Only postings in legacy
     /// south/west cells are inspected, leaving the rest of the cold index on disk.
     fn build_legacy_overlay(&self) -> OperationResult<Option<Box<LegacyBoundaryOverlay>>> {
-        let legacy_prefixes: Vec<GeoHash> = {
-            let counts = self.storage.counts_per_hash.read_whole()?;
-            counts
-                .iter()
-                .map(|c| c.hash.normalize())
-                .filter(|&hash| hash.len() == 3 && may_contain_legacy_boundary(hash))
-                .collect()
-        };
+        let mut legacy_prefixes = Vec::new();
+        for hash in legacy_boundary_prefixes(3) {
+            if self.counts_of_hash(hash)?.is_some() {
+                legacy_prefixes.push(hash);
+            }
+        }
         if legacy_prefixes.is_empty() {
             return Ok(None);
         }
 
-        let candidate_ids = self.all_points_on_disk(legacy_prefixes, true)?;
+        let mut candidate_ids = AHashSet::new();
+        for prefix in legacy_prefixes {
+            candidate_ids.extend(self.all_points_on_disk(vec![prefix], true)?);
+        }
         if candidate_ids.is_empty() {
             return Ok(None);
         }
