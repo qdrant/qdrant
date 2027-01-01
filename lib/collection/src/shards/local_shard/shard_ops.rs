@@ -110,7 +110,7 @@ impl LocalShard {
             match Sender::clone(&update_sender).try_reserve_owned() {
                 Ok(slot) => return Ok((update_lock, slot)),
                 Err(TrySendError::Full(_)) => drop(update_lock),
-                Err(TrySendError::Closed(_)) => return Err(SendError(()).into()),
+                Err(TrySendError::Closed(_)) => return Err(CollectionError::from(SendError(()))),
             }
 
             let slot = Sender::clone(&update_sender).reserve_owned().await;
