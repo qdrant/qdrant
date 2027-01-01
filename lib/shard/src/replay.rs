@@ -21,9 +21,16 @@ use segment::common::operation_error::OperationResult;
 use segment::types::{Filter, PointIdType, SeqNumberType};
 
 use crate::operations::CollectionUpdateOperations;
+use crate::operations::point_ops::PointOperations;
 use crate::resolve::resolve_operation_with;
 use crate::segment_holder::{SegmentHolder, SegmentId};
 use crate::update::points_by_segment_filter;
+
+/// Evaluate the original filter in full if the replay wrote more points than this.
+///
+/// Every restricted filter lists all written points, which costs more than it saves if there are
+/// many of them and the filter is cheap to evaluate thanks to a payload index.
+const MAX_POINTS_IN_FILTER: usize = 1000;
 
 /// State of one pass over the WAL. Operations must be replayed in WAL order.
 pub struct WalReplay {
@@ -34,7 +41,7 @@ pub struct WalReplay {
     written_points: AHashSet<PointIdType>,
 }
 
-/// Points an operation lists, by whether the replay has to write them.
+/// Points an operation lists or may delete, by whether the replay has to write them.
 #[must_use = "pass to `WalReplay::finish` after applying the operation"]
 pub struct ReplayedPoints {
     /// Already hold the operation
@@ -73,14 +80,17 @@ impl WalReplay {
             })
         })?;
 
+        let point_ids = operation.point_ids().unwrap_or_default();
+        let synced_points = self.written_points_in_synced_range(&operation);
+
         // Points already at this version or newer are left as they are
-        let (current, outdated) = operation
-            .point_ids()
-            .unwrap_or_default()
-            .into_iter()
-            .partition(|&point_id| {
-                newest_version(segments, point_id).is_some_and(|version| version >= op_num)
-            });
+        let (current, outdated) =
+            point_ids
+                .into_iter()
+                .chain(synced_points)
+                .partition(|&point_id| {
+                    newest_version(segments, point_id).is_some_and(|version| version >= op_num)
+                });
 
         Ok((operation, ReplayedPoints { current, outdated }))
     }
@@ -97,6 +107,35 @@ impl WalReplay {
                 self.written_points.remove(&point_id);
             }
         }
+    }
+
+    /// Written points a sync operation may delete. It doesn't list them: it deletes all points in its
+    /// range that it doesn't list.
+    fn written_points_in_synced_range(
+        &self,
+        operation: &CollectionUpdateOperations,
+    ) -> Vec<PointIdType> {
+        let (from_id, to_id) = match operation {
+            CollectionUpdateOperations::PointOperation(operation) => match operation {
+                PointOperations::SyncPoints(sync) => (sync.from_id, sync.to_id),
+                PointOperations::SyncPointsRaw(sync) => (sync.from_id, sync.to_id),
+                PointOperations::UpsertPoints(_)
+                | PointOperations::UpsertPointsConditional(_)
+                | PointOperations::UpsertPointsRaw(_)
+                | PointOperations::DeletePoints { ids: _ }
+                | PointOperations::DeletePointsByFilter(_) => return Vec::new(),
+            },
+            CollectionUpdateOperations::VectorOperation(_)
+            | CollectionUpdateOperations::PayloadOperation(_)
+            | CollectionUpdateOperations::FieldIndexOperation(_)
+            | CollectionUpdateOperations::VectorNameOperation(_) => return Vec::new(),
+        };
+
+        self.written_points
+            .iter()
+            .copied()
+            .filter(|&id| from_id.is_none_or(|from| id >= from) && to_id.is_none_or(|to| id <= to))
+            .collect()
     }
 
     /// Filter that selects the points of a segment operation `op_num` can still change.
@@ -120,6 +159,10 @@ impl WalReplay {
 
         if self.written_points.is_empty() {
             return None;
+        }
+
+        if self.written_points.len() > MAX_POINTS_IN_FILTER {
+            return Some(Cow::Borrowed(filter));
         }
 
         let written_points = self.written_points.iter().copied();

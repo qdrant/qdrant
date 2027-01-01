@@ -15,7 +15,7 @@ use crate::fixtures::empty_segment;
 use crate::locked_segment::LockedSegment;
 use crate::operations::payload_ops::{PayloadOps, SetPayloadOp};
 use crate::operations::point_ops::{
-    PointInsertOperationsInternal, PointOperations, PointStructPersisted,
+    PointInsertOperationsInternal, PointOperations, PointStructPersisted, PointSyncOperation,
 };
 use crate::update::{process_payload_operation, process_point_operation};
 
@@ -235,6 +235,49 @@ fn filter_is_evaluated_only_where_the_operation_can_be_missing() {
         evaluated(&replay, fixture.appendable, 8),
         Some(filter.clone().with_point_ids([3.into()])),
     );
+
+    // Listing many points costs more than evaluating the filter
+    let many = 0..=MAX_POINTS_IN_FILTER as u64;
+    replay.written_points.extend(many.map(PointIdType::from));
+    assert_eq!(
+        evaluated(&replay, fixture.appendable, 8),
+        Some(filter.clone()),
+    );
+}
+
+/// A sync deletes points that it doesn't list. They must not be tracked forever.
+#[test]
+fn points_deleted_by_sync_are_forgotten() {
+    let _scope = ambient::test_guard();
+    let sync = |id: u64| {
+        CollectionUpdateOperations::PointOperation(PointOperations::SyncPoints(
+            PointSyncOperation {
+                from_id: Some(10.into()),
+                to_id: Some(20.into()),
+                points: vec![PointStructPersisted {
+                    id: id.into(),
+                    vector: VectorStructInternal::from(vec![1.0, 1.0, 0.0, 0.0]).into(),
+                    payload: None,
+                }],
+            },
+        ))
+    };
+    let wal = [upsert([1, 11, 12], 7), sync(13), sync(14)];
+    let fixture = Fixture::new(&wal, 0);
+
+    let mut replay = WalReplay::new(&fixture.segments);
+    for (op_num, operation) in (1..).zip(&wal) {
+        let (operation, points) = replay
+            .prepare(&fixture.segments, op_num, operation.clone())
+            .unwrap();
+        apply(&fixture.segments, op_num, operation).unwrap();
+        replay.finish(&fixture.segments, points);
+    }
+
+    // Point 1 is out of the range
+    let expected: AHashSet<PointIdType> = [1.into(), 14.into()].into_iter().collect();
+    assert_eq!(replay.written_points, expected);
+    assert_eq!(fixture.points().len(), 2);
 }
 
 /// Replaying a WAL after a crash between the flushes of two segments, which leaves them holding
