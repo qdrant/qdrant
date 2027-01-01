@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use common::ambient::hw::HwMetric;
 use common::binary_search::binary_search_by;
 use common::bitvec::{BitSlice, DeletedBitVec};
@@ -20,8 +21,9 @@ use memmap2::MmapMut;
 
 use super::super::mutable_geo_index::InMemoryGeoIndex;
 use super::{
-    COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH, OnDiskGeoIndex, POINTS_MAP,
-    POINTS_MAP_BLOCK_INDEX, POINTS_MAP_IDS, PointKeyValue, STATS_PATH, Storage, StoredGeoIndexStat,
+    COUNTS_PER_HASH, COUNTS_PER_HASH_BLOCK_INDEX, Counts, DELETED_PATH, LegacyBoundaryOverlay,
+    OnDiskGeoIndex, POINTS_MAP, POINTS_MAP_BLOCK_INDEX, POINTS_MAP_IDS, PointKeyValue, STATS_PATH,
+    Storage, StoredGeoIndexStat,
 };
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
@@ -29,7 +31,10 @@ use crate::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
 use crate::index::field_index::file_load::{FileLoad, OpenStage};
-use crate::index::field_index::geo_hash::{GeoHash, GeoHashRaw};
+use crate::index::field_index::geo_hash::{
+    GeoHash, GeoHashRaw, encode_legacy_max_precision, encode_max_precision,
+    has_remapped_geo_boundary, legacy_boundary_prefixes,
+};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
 use crate::types::{GeoPoint, Memory};
 
@@ -138,6 +143,7 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &StoredGeoIndexStat {
                 points_values_count: dynamic_index.points_values_count,
                 max_values_per_point: dynamic_index.max_values_per_point,
+                inner_upper_boundaries: true,
             },
         )?;
 
@@ -270,7 +276,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             &mut deleted,
         )?;
 
-        Ok(Some(Self {
+        let legacy_encoding = !stats.inner_upper_boundaries;
+        let mut index = Self {
             path: path.to_owned(),
             storage: Storage {
                 counts_per_hash,
@@ -285,7 +292,13 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             max_values_per_point: stats.max_values_per_point,
             compact_deleted_mask,
             cold: memory.is_cold(),
-        }))
+            legacy_encoding,
+            legacy_overlay: None,
+        };
+        if legacy_encoding && !memory.is_heap() {
+            index.legacy_overlay = index.build_legacy_overlay()?;
+        }
+        Ok(Some(index))
     }
 
     pub fn check_values_any(
@@ -336,6 +349,18 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             .unwrap_or(0))
     }
 
+    fn apply_counts_delta(&self, hash: GeoHash, base: Option<Counts>) -> (usize, usize) {
+        let (mut points, mut values) =
+            base.map_or((0i64, 0i64), |c| (c.points as i64, c.values as i64));
+        if let Some(overlay) = &self.legacy_overlay
+            && let Some(&(dp, dv)) = overlay.counts_delta.get(&hash)
+        {
+            points = (points + dp).max(0);
+            values = (values + dv).max(0);
+        }
+        (points as usize, values as usize)
+    }
+
     pub(in super::super) fn points_per_hash(
         &self,
         filter: impl Fn(&(GeoHash, usize)) -> bool,
@@ -345,27 +370,41 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             Sequential,
         )?;
         let mut results = Vec::with_capacity(counts.len());
+        let mut seen_overlay = AHashSet::new();
         for count in counts.iter() {
-            let pair = (count.hash.normalize(), count.points as usize);
-            if filter(&pair) {
-                results.push(pair);
+            let hash = count.hash.normalize();
+            let (points, _) = self.apply_counts_delta(hash, Some(*count));
+            if self.legacy_overlay.is_some() {
+                seen_overlay.insert(hash);
+            }
+            if points > 0 {
+                let pair = (hash, points);
+                if filter(&pair) {
+                    results.push(pair);
+                }
+            }
+        }
+        if let Some(overlay) = &self.legacy_overlay {
+            for (&hash, &(dp, _)) in &overlay.counts_delta {
+                if dp > 0 && !seen_overlay.contains(&hash) {
+                    let pair = (hash, dp as usize);
+                    if filter(&pair) {
+                        results.push(pair);
+                    }
+                }
             }
         }
         Ok(results)
     }
 
     pub fn points_of_hash(&self, hash: GeoHash) -> OperationResult<usize> {
-        Ok(self
-            .counts_of_hash(hash)?
-            .map(|c| c.points as usize)
-            .unwrap_or(0))
+        let (points, _) = self.apply_counts_delta(hash, self.counts_of_hash(hash)?);
+        Ok(points)
     }
 
     pub fn values_of_hash(&self, hash: GeoHash) -> OperationResult<usize> {
-        Ok(self
-            .counts_of_hash(hash)?
-            .map(|c| c.values as usize)
-            .unwrap_or(0))
+        let (_, values) = self.apply_counts_delta(hash, self.counts_of_hash(hash)?);
+        Ok(values)
     }
 
     /// Counts of all `hashes` in one batched read of their blocks.
@@ -374,14 +413,10 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         hashes: impl Iterator<Item = (U, GeoHash)>,
         mut f: impl FnMut(U, usize, usize),
     ) -> OperationResult<()> {
-        let mut emit = |user_data, counts: Option<Counts>| {
-            let (points, values) =
-                counts.map_or((0, 0), |c| (c.points as usize, c.values as usize));
-            f(user_data, points, values);
-        };
         let Some(block_index) = &self.storage.counts_per_hash_block_index else {
             for (user_data, hash) in hashes {
-                emit(user_data, self.counts_of_hash(hash)?);
+                let (points, values) = self.apply_counts_delta(hash, self.counts_of_hash(hash)?);
+                f(user_data, points, values);
             }
             return Ok(());
         };
@@ -391,7 +426,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             ranges,
             Random,
             |(user_data, hash), counts: &[Counts]| {
-                emit(user_data, find_counts(counts, hash));
+                let (points, values) = self.apply_counts_delta(hash, find_counts(counts, hash));
+                f(user_data, points, values);
                 OperationResult::Ok(())
             },
         )
@@ -440,6 +476,96 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
         }
         let _ = fs::remove_dir(path);
         Ok(())
+    }
+
+    /// Build a bounded in-memory overlay for legacy cold indexes containing points at
+    /// remapped upper boundaries (lat = 90 / lon = 180). Only postings in legacy
+    /// south/west cells are inspected, leaving the rest of the cold index on disk.
+    fn build_legacy_overlay(&self) -> OperationResult<Option<Box<LegacyBoundaryOverlay>>> {
+        let mut legacy_prefixes = Vec::new();
+        for hash in legacy_boundary_prefixes(3) {
+            if self.counts_of_hash(hash)?.is_some() {
+                legacy_prefixes.push(hash);
+            }
+        }
+        if legacy_prefixes.is_empty() {
+            return Ok(None);
+        }
+
+        let mut candidate_ids = AHashSet::new();
+        for prefix in legacy_prefixes {
+            candidate_ids.extend(self.all_points_on_disk(vec![prefix], true)?);
+        }
+        if candidate_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let mut remapped_points = AHashSet::new();
+        let mut added_points: BTreeMap<GeoHash, Vec<PointOffsetType>> = BTreeMap::new();
+        let mut counts_delta: AHashMap<GeoHash, (i64, i64)> = AHashMap::new();
+        let mut point_new_hashes: AHashMap<PointOffsetType, Vec<GeoHash>> = AHashMap::new();
+
+        for idx in candidate_ids {
+            let Some(values_iter) = self.get_values(idx)? else {
+                continue;
+            };
+            let values: Vec<GeoPoint> = values_iter.collect();
+            if !values.iter().any(has_remapped_geo_boundary) {
+                continue;
+            }
+
+            let mut legacy_hashes = Vec::with_capacity(values.len());
+            let mut new_hashes = Vec::with_capacity(values.len());
+            for point in &values {
+                legacy_hashes.push(encode_legacy_max_precision(point.lon.0, point.lat.0)?);
+                new_hashes.push(encode_max_precision(point.lon.0, point.lat.0)?);
+            }
+
+            // Subtract legacy hashes from on-disk counts (including points already deleted at open,
+            // since on-disk counts_per_hash reflects build-time counts).
+            let mut legacy_seen = AHashSet::new();
+            for &h in &legacy_hashes {
+                for len in 1..=h.len() {
+                    let prefix = h.truncate(len);
+                    let entry = counts_delta.entry(prefix).or_insert((0, 0));
+                    entry.1 -= 1;
+                    if legacy_seen.insert(prefix) {
+                        entry.0 -= 1;
+                    }
+                }
+            }
+
+            if self.storage.deleted.is_active(idx) {
+                remapped_points.insert(idx);
+                let mut new_seen = AHashSet::new();
+                for &h in &new_hashes {
+                    added_points.entry(h).or_default().push(idx);
+                    for len in 1..=h.len() {
+                        let prefix = h.truncate(len);
+                        let entry = counts_delta.entry(prefix).or_insert((0, 0));
+                        entry.1 += 1;
+                        if new_seen.insert(prefix) {
+                            entry.0 += 1;
+                        }
+                    }
+                }
+                point_new_hashes.insert(idx, new_hashes);
+            }
+        }
+
+        if remapped_points.is_empty() && counts_delta.is_empty() {
+            return Ok(None);
+        }
+        for ids in added_points.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Ok(Some(Box::new(LegacyBoundaryOverlay {
+            remapped_points,
+            added_points,
+            counts_delta,
+            point_new_hashes,
+        })))
     }
 
     pub fn files(&self) -> Vec<PathBuf> {
@@ -492,12 +618,48 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
     /// `deleted_points` argument to [`Self::open`].
     pub fn remove_point(&mut self, idx: PointOffsetType) {
         self.storage.deleted.mark_deleted(idx);
+        if let Some(overlay) = &mut self.legacy_overlay
+            && let Some(new_hashes) = overlay.point_new_hashes.remove(&idx)
+        {
+            let mut seen = AHashSet::new();
+            for h in new_hashes {
+                for len in 1..=h.len() {
+                    let prefix = h.truncate(len);
+                    let entry = overlay.counts_delta.entry(prefix).or_insert((0, 0));
+                    entry.1 -= 1;
+                    if seen.insert(prefix) {
+                        entry.0 -= 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Return all unique point IDs which have any of the geo-hash prefixes.
     pub(in super::super) fn all_points(
         &self,
+        geo_hashes: Vec<GeoHash>,
+    ) -> OperationResult<AHashSet<PointOffsetType>> {
+        let mut points = self.all_points_on_disk(geo_hashes.clone(), false)?;
+        if let Some(overlay) = &self.legacy_overlay {
+            points.retain(|id| !overlay.remapped_points.contains(id));
+            let deleted = &self.storage.deleted;
+            for prefix in &geo_hashes {
+                for (&hash, ids) in overlay.added_points.range(*prefix..) {
+                    if !hash.starts_with(*prefix) {
+                        break;
+                    }
+                    points.extend(ids.iter().copied().filter(|&id| deleted.is_active(id)));
+                }
+            }
+        }
+        Ok(points)
+    }
+
+    fn all_points_on_disk(
+        &self,
         mut geo_hashes: Vec<GeoHash>,
+        include_deleted: bool,
     ) -> OperationResult<AHashSet<PointOffsetType>> {
         if geo_hashes.is_empty() {
             return Ok(AHashSet::default());
@@ -615,7 +777,11 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             point_map_ranges.into_iter().enumerate(),
             Random,
             |_idx, values| {
-                points.extend(values.iter().copied().filter(|&id| deleted.is_active(id)));
+                if include_deleted {
+                    points.extend(values.iter().copied());
+                } else {
+                    points.extend(values.iter().copied().filter(|&id| deleted.is_active(id)));
+                }
                 UioResult::Ok(())
             },
         )?;
@@ -657,6 +823,8 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
             max_values_per_point: _,
             compact_deleted_mask,
             cold: _,
+            legacy_encoding: _,
+            legacy_overlay: _,
         } = self;
         let Storage {
             counts_per_hash,
@@ -687,6 +855,10 @@ impl<S: UniversalRead> OnDiskGeoIndex<S> {
 
     pub(crate) fn ram_usage_bytes(&self) -> usize {
         self.storage.ram_usage_bytes()
+            + self
+                .legacy_overlay
+                .as_ref()
+                .map_or(0, |overlay| overlay.ram_usage_bytes())
     }
 }
 

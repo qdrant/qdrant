@@ -263,8 +263,95 @@ fn sphere_neighbor(hash: GeoHash, direction: Direction) -> Result<GeoHash, Geoha
 }
 
 pub fn encode_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    // The geohash encoder folds longitude 180 into the cells at -180 and latitude 90
+    // into the cells at -90. Query covers already step inside those edges. Indexed
+    // points have to use the same cells, or a point at the north pole is stored in a
+    // south-pole cell and a radius query centered on it misses the point.
+    // Values just below the upper bounds can also round to 2.0 in the encoder.
+    let lon = if reaches_upper_boundary(lon, true) {
+        LON_RANGE.end - COORD_EPS
+    } else {
+        lon
+    };
+    let lat = if reaches_upper_boundary(lat, false) {
+        LAT_RANGE.end - COORD_EPS
+    } else {
+        lat
+    };
     let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
     GeoHash::try_from(encoded_string)
+}
+
+fn reaches_upper_boundary(value: f64, longitude: bool) -> bool {
+    if longitude {
+        value <= LON_RANGE.end && value * 0.002777777777777778 + 1.5 == 2.0
+    } else {
+        value <= LAT_RANGE.end && value * 0.005555555555555556 + 1.5 == 2.0
+    }
+}
+
+/// Encode using the legacy geohash behavior (without clamping upper boundaries).
+pub(crate) fn encode_legacy_max_precision(lon: f64, lat: f64) -> Result<GeoHash, GeohashError> {
+    let encoded_string = encode((lon, lat).into(), GeoHash::MAX_LEN)?;
+    GeoHash::try_from(encoded_string)
+}
+
+/// Whether older geo indexes stored this point in a different cell.
+pub(crate) fn has_remapped_geo_boundary(point: &GeoPoint) -> bool {
+    reaches_upper_boundary(point.lon.0, true) || reaches_upper_boundary(point.lat.0, false)
+}
+
+/// Legacy cells at the south pole or the western antimeridian may contain
+/// points that older versions folded from the opposite upper boundary.
+#[cfg(test)]
+fn may_contain_legacy_boundary(hash: GeoHash) -> bool {
+    let mut south = true;
+    let mut west = true;
+    for bit in 0..hash.len() * 5 {
+        if (hash.0 >> (63 - bit)) & 1 != 0 {
+            if bit % 2 == 0 {
+                west = false;
+            } else {
+                south = false;
+            }
+        }
+    }
+    south || west
+}
+
+/// Generate all geohash prefixes of the given length along the south pole or
+/// western antimeridian (cells where older versions folded upper-boundary points).
+pub(crate) fn legacy_boundary_prefixes(len: usize) -> Vec<GeoHash> {
+    let total_bits = len * GeoHash::CHAR_BITS as usize;
+    let even_bits = total_bits.div_ceil(2);
+    let odd_bits = total_bits / 2;
+
+    let mut prefixes = Vec::with_capacity((1 << even_bits) + (1 << odd_bits) - 1);
+
+    // South edge: all odd (latitude) bits are 0; vary all even (longitude) bits.
+    for lon_pattern in 0u64..(1u64 << even_bits) {
+        let mut chars = 0u64;
+        for i in 0..even_bits {
+            if (lon_pattern >> i) & 1 != 0 {
+                chars |= 1u64 << (63 - 2 * i);
+            }
+        }
+        prefixes.push(GeoHash::new_from_parts(chars, len as u64));
+    }
+
+    // West edge: all even (longitude) bits are 0; vary odd (latitude) bits (skip 0, already added).
+    for lat_pattern in 1u64..(1u64 << odd_bits) {
+        let mut chars = 0u64;
+        for i in 0..odd_bits {
+            if (lat_pattern >> i) & 1 != 0 {
+                chars |= 1u64 << (63 - (2 * i + 1));
+            }
+        }
+        prefixes.push(GeoHash::new_from_parts(chars, len as u64));
+    }
+
+    prefixes.sort_unstable();
+    prefixes
 }
 
 pub fn geo_hash_to_box(geo_hash: GeoHash) -> GeoBoundingBox {
@@ -1001,6 +1088,26 @@ mod tests {
 
     /// Regression test for <https://github.com/qdrant/qdrant/issues/12195>.
     #[test]
+    fn test_legacy_boundary_prefixes_len3() {
+        let generated = legacy_boundary_prefixes(3);
+        assert_eq!(generated.len(), 383);
+
+        let mut expected = Vec::new();
+        for &c0 in &GeoHash::BASE32 {
+            for &c1 in &GeoHash::BASE32 {
+                for &c2 in &GeoHash::BASE32 {
+                    let hash = GeoHash::new([c0, c1, c2]).unwrap();
+                    if may_contain_legacy_boundary(hash) {
+                        expected.push(hash);
+                    }
+                }
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(generated, expected);
+    }
+
+    #[test]
     fn rectangle_hashes_at_lon_180_and_lat_90() {
         for (west, north, east, south) in [
             (-180.0, 60.0, 180.0, 30.0),
@@ -1093,6 +1200,57 @@ mod tests {
         for max_regions in [10, 21, 50] {
             let hashes = circle_hashes(&circle, max_regions).unwrap();
             assert!(hashes.iter().any(|&hash| point_hash.starts_with(hash)));
+        }
+    }
+
+    /// A point at latitude 90 is the north pole. Its hash must sit in the cells a small
+    /// radius around that pole searches, not in the south-pole cells the encoder would
+    /// otherwise emit. Regression test for a geo index that returns the point before
+    /// indexing and nothing after.
+    #[test]
+    fn circle_at_north_pole_covers_the_pole() {
+        let point_hash = encode_max_precision(0.0, 90.0).unwrap();
+        let circle = GeoRadius {
+            center: GeoPoint {
+                lon: OrderedFloat(0.0),
+                lat: OrderedFloat(90.0),
+            },
+            radius: OrderedFloat(500.0),
+        };
+        assert!(circle.check_point(&GeoPoint {
+            lon: OrderedFloat(0.0),
+            lat: OrderedFloat(90.0),
+        }));
+        let hashes = circle_hashes(&circle, GeoHash::MAX_LEN).unwrap();
+        assert!(
+            hashes.iter().any(|&hash| point_hash.starts_with(hash)),
+            "pole hash {point_hash} is outside {hashes:?}"
+        );
+    }
+
+    #[test]
+    fn coordinates_just_below_upper_bounds_use_inner_cells() {
+        for steps in 0..4 {
+            let mut lat: f64 = 90.0;
+            let mut lon: f64 = 180.0;
+            for _ in 0..steps {
+                lat = lat.next_down();
+                lon = lon.next_down();
+            }
+            let point_hash = encode_max_precision(0.0, lat).unwrap();
+            assert_eq!(point_hash, encode_max_precision(0.0, 90.0).unwrap());
+            let circle = GeoRadius {
+                center: GeoPoint {
+                    lon: OrderedFloat(0.0),
+                    lat: OrderedFloat(90.0),
+                },
+                radius: OrderedFloat(500.0),
+            };
+            let hashes = circle_hashes(&circle, GeoHash::MAX_LEN).unwrap();
+            assert!(hashes.iter().any(|&hash| point_hash.starts_with(hash)));
+
+            let hash = encode_max_precision(lon, 0.0).unwrap();
+            assert_eq!(hash, encode_max_precision(180.0, 0.0).unwrap());
         }
     }
 
