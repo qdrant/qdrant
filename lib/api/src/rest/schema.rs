@@ -98,9 +98,9 @@ impl Validate for Vector {
                 validate_multi_vector(m)?;
                 validate_finite_vector(m.iter().flatten())
             }
-            Vector::Document(_) => Ok(()),
-            Vector::Image(_) => Ok(()),
-            Vector::Object(_) => Ok(()),
+            Vector::Document(document) => document.validate(),
+            Vector::Image(image) => image.validate(),
+            Vector::Object(object) => object.validate(),
         }
     }
 }
@@ -186,9 +186,9 @@ impl Validate for VectorStruct {
                 validate_finite_vector(v.iter().flatten())
             }
             VectorStruct::Named(v) => common::validation::validate_iter(v.values()),
-            VectorStruct::Document(_) => Ok(()),
-            VectorStruct::Image(_) => Ok(()),
-            VectorStruct::Object(_) => Ok(()),
+            VectorStruct::Document(document) => document.validate(),
+            VectorStruct::Image(image) => image.validate(),
+            VectorStruct::Object(object) => object.validate(),
         }
     }
 }

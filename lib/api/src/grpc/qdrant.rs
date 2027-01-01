@@ -7693,6 +7693,7 @@ pub struct SparseIndices {
 /// The `qdrant/bm25` model is computed by Qdrant itself and works everywhere.
 /// Other models require Qdrant Cloud Inference.
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Document {
@@ -7701,6 +7702,7 @@ pub struct Document {
     pub text: ::prost::alloc::string::String,
     /// Model name
     #[prost(string, tag = "3")]
+    #[validate(length(min = 1))]
     pub model: ::prost::alloc::string::String,
     /// Model options
     #[prost(map = "string, message", tag = "4")]
@@ -7709,6 +7711,7 @@ pub struct Document {
 /// Image to be embedded into a vector by the specified model.
 /// Requires Qdrant Cloud Inference.
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Image {
@@ -7717,6 +7720,7 @@ pub struct Image {
     pub image: ::core::option::Option<Value>,
     /// Model name
     #[prost(string, tag = "2")]
+    #[validate(length(min = 1))]
     pub model: ::prost::alloc::string::String,
     /// Model options
     #[prost(map = "string, message", tag = "3")]
@@ -7725,6 +7729,7 @@ pub struct Image {
 /// Custom object to be embedded into a vector by the specified model.
 /// Requires Qdrant Cloud Inference.
 #[allow(clippy::all)]
+#[derive(validator::Validate)]
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InferenceObject {
@@ -7733,6 +7738,7 @@ pub struct InferenceObject {
     pub object: ::core::option::Option<Value>,
     /// Model name
     #[prost(string, tag = "2")]
+    #[validate(length(min = 1))]
     pub model: ::prost::alloc::string::String,
     /// Model options
     #[prost(map = "string, message", tag = "3")]
