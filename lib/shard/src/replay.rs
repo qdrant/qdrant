@@ -14,8 +14,10 @@
 //! points it wrote, and always evaluates filters on them.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::ops::Bound;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use common::types::DeferredBehavior;
 use segment::common::operation_error::OperationResult;
 use segment::types::{Filter, PointIdType, SeqNumberType};
@@ -37,8 +39,9 @@ pub struct WalReplay {
     /// Version of each segment as loaded from disk, before the replay changes it.
     loaded_versions: AHashMap<SegmentId, SeqNumberType>,
 
-    /// Points that exist and were last written by this replay.
-    written_points: AHashSet<PointIdType>,
+    /// Points that exist and were last written by this replay. Ordered, to find those in the range
+    /// of a sync without going through all of them.
+    written_points: BTreeSet<PointIdType>,
 }
 
 /// Points an operation lists or may delete, by whether the replay has to write them.
@@ -60,7 +63,7 @@ impl WalReplay {
 
         Self {
             loaded_versions,
-            written_points: AHashSet::new(),
+            written_points: BTreeSet::new(),
         }
     }
 
@@ -131,11 +134,16 @@ impl WalReplay {
             | CollectionUpdateOperations::VectorNameOperation(_) => return Vec::new(),
         };
 
-        self.written_points
-            .iter()
-            .copied()
-            .filter(|&id| from_id.is_none_or(|from| id >= from) && to_id.is_none_or(|to| id <= to))
-            .collect()
+        // `BTreeSet::range` panics on an inverted range
+        if let (Some(from_id), Some(to_id)) = (from_id, to_id)
+            && from_id > to_id
+        {
+            return Vec::new();
+        }
+
+        let from = from_id.map_or(Bound::Unbounded, Bound::Included);
+        let to = to_id.map_or(Bound::Unbounded, Bound::Included);
+        self.written_points.range((from, to)).copied().collect()
     }
 
     /// Filter that selects the points of a segment operation `op_num` can still change.

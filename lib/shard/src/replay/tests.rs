@@ -275,8 +275,18 @@ fn points_deleted_by_sync_are_forgotten() {
     }
 
     // Point 1 is out of the range
-    let expected: AHashSet<PointIdType> = [1.into(), 14.into()].into_iter().collect();
+    let expected: BTreeSet<PointIdType> = [1.into(), 14.into()].into_iter().collect();
     assert_eq!(replay.written_points, expected);
+
+    // An inverted range holds no points
+    let inverted = CollectionUpdateOperations::PointOperation(PointOperations::SyncPoints(
+        PointSyncOperation {
+            from_id: Some(20.into()),
+            to_id: Some(10.into()),
+            points: vec![],
+        },
+    ));
+    assert!(replay.written_points_in_synced_range(&inverted).is_empty());
     assert_eq!(fixture.points().len(), 2);
 }
 
