@@ -66,7 +66,7 @@ impl ShardReplicaSet {
             self.resolve_read_consistency_plan(read_consistency, &remotes)?;
 
         self.execute_and_resolve_with_plan(
-            read_operation,
+            |_peer_id, shard| read_operation(shard),
             required_successful_results,
             condition,
             routing_token,
@@ -83,10 +83,10 @@ impl ShardReplicaSet {
         condition: ResolveCondition,
         routing_token: Option<RoutingToken>,
         remotes: &[RemoteShard],
-        allowed_peers: Option<&[PeerId]>,
+        preferred_peers: Option<&[PeerId]>,
     ) -> CollectionResult<Res>
     where
-        F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
+        F: Fn(PeerId, &(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
         Res: Resolve,
     {
         let mut responses: Vec<Res> = self
@@ -95,7 +95,7 @@ impl ShardReplicaSet {
                 required_successful_results,
                 routing_token,
                 Some(remotes),
-                allowed_peers,
+                preferred_peers,
             )
             .await?
             .into_iter()
@@ -216,7 +216,7 @@ impl ShardReplicaSet {
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
         self.execute_cluster_read_operation_with_peers(
-            read_operation,
+            |_peer_id, shard| read_operation(shard),
             required_successful_results,
             routing_token,
             remotes,
@@ -232,10 +232,10 @@ impl ShardReplicaSet {
         required_successful_results: usize,
         routing_token: Option<RoutingToken>,
         remotes: Option<&[RemoteShard]>,
-        allowed_peers: Option<&[PeerId]>,
+        preferred_peers: Option<&[PeerId]>,
     ) -> CollectionResult<Vec<(PeerId, Res)>>
     where
-        F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
+        F: Fn(PeerId, &(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
         let remotes_guard;
         let remotes: &[RemoteShard] = match remotes {
@@ -265,10 +265,7 @@ impl ShardReplicaSet {
             None => (None, false, None),
         };
 
-        let peer_allowed =
-            |peer_id: PeerId| allowed_peers.is_none_or(|peers| peers.contains(&peer_id));
-        let local_is_readable =
-            self.peer_is_readable(self.this_peer_id()) && peer_allowed(self.this_peer_id());
+        let local_is_readable = self.peer_is_readable(self.this_peer_id());
 
         // With a routing token we route deterministically (see `RoutingToken`):
         // candidates are ordered by a stable hash of `(token, peer_id)` and the local
@@ -286,7 +283,7 @@ impl ShardReplicaSet {
                     )));
                 };
 
-                read_operation(local.get()).await
+                read_operation(local_peer_id, local.get()).await
             };
 
             Some((
@@ -304,12 +301,12 @@ impl ShardReplicaSet {
         // TODO(resharding): Handle resharded shard?
         let readable_remotes = remotes
             .iter()
-            .filter(|remote| self.peer_is_readable(remote.peer_id) && peer_allowed(remote.peer_id))
+            .filter(|remote| self.peer_is_readable(remote.peer_id))
             .map(|remote| {
                 let peer_id = remote.peer_id;
                 (
                     peer_id,
-                    read_operation(remote)
+                    read_operation(peer_id, remote)
                         .map(move |result| (peer_id, result, false))
                         .right_future(),
                 )
@@ -333,6 +330,12 @@ impl ShardReplicaSet {
             None => {
                 ordered_operations[local_count..].shuffle(&mut rand::rng());
             }
+        }
+
+        // Prioritize peers that already participated in a prior phase (e.g. IDF alignment)
+        // while keeping spare readable replicas behind them for hedging and failover.
+        if let Some(preferred) = preferred_peers {
+            ordered_operations.sort_by_key(|(peer_id, _)| !preferred.contains(peer_id));
         }
 
         let mut operations = ordered_operations
