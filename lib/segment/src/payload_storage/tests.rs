@@ -83,6 +83,24 @@ fn test_trait_impl<S: PayloadStorage>(open: impl Fn(&Path) -> S) {
     storage.clear(0).unwrap();
     assert_eq!(storage.get(0).unwrap(), payload_json! {});
 
+    // set after clear removes null keys instead of storing them
+    storage
+        .set(
+            0,
+            &payload_json! {
+                "b": null,
+                "c": 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        storage.get(0).unwrap(),
+        payload_json! {
+            "c": 1,
+        }
+    );
+    storage.clear(0).unwrap();
+
     for i in 1..10 {
         storage.set(i, &payload).unwrap();
     }

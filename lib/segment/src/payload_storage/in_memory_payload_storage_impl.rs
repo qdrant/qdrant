@@ -118,7 +118,9 @@ impl PayloadStorage for InMemoryPayloadStorage {
         match self.payload.entry(point_id) {
             Entry::Occupied(mut e) => e.get_mut().merge(payload),
             Entry::Vacant(e) => {
-                e.insert(payload.to_owned());
+                let mut dest_payload = Payload::default();
+                dest_payload.merge(payload);
+                e.insert(dest_payload);
             }
         }
         Ok(())
@@ -258,6 +260,18 @@ mod tests {
             // Point 2 has no payload at all
             [Some(payload.to_bytes()), None],
         );
+    }
+
+    #[test]
+    fn test_set_nulls_after_clear() {
+        let mut storage = InMemoryPayloadStorage::default();
+        let payload: Payload = serde_json::from_str(r#"{"b": null, "c": 1}"#).unwrap();
+
+        storage.clear(0).unwrap();
+        storage.set(0, &payload).unwrap();
+
+        let expected: Payload = serde_json::from_str(r#"{"c": 1}"#).unwrap();
+        assert_eq!(storage.get(0).unwrap(), expected);
     }
 
     #[test]
