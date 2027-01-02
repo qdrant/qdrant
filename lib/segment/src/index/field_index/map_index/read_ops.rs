@@ -270,28 +270,48 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         debug_assert!(total_excluded_value_count <= self.get_values_count());
         debug_assert!(excluded_unique_values_count <= self.get_unique_values_count());
 
-        let non_excluded_values_count = self
-            .get_values_count()
-            .saturating_sub(total_excluded_value_count);
+        let live_points = self.get_indexed_points();
+        let build_points = self.get_values_count();
+        let non_excluded_values_count = build_points.saturating_sub(total_excluded_value_count);
         let max_values_per_point = self
             .get_unique_values_count()
             .saturating_sub(excluded_unique_values_count);
 
-        if non_excluded_values_count == 0 || max_values_per_point == 0 {
-            debug_assert_eq!(non_excluded_values_count, 0);
+        if live_points == 0 || non_excluded_values_count == 0 || max_values_per_point == 0 {
+            debug_assert!(live_points == 0 || non_excluded_values_count == 0);
             return Ok(CardinalityEstimation::exact(0));
+        }
+
+        // For single-valued on-disk indexes whose stored posting counts include runtime
+        // deletions (`build_points > live_points`), derive deletion-aware bounds directly
+        // from the surviving build-time count instead of mixing build-time values with live
+        // points via `div_ceil`.
+        if self.is_single_valued() && build_points > live_points {
+            let deleted = build_points - live_points;
+            let min = non_excluded_values_count
+                .saturating_sub(deleted)
+                .min(live_points);
+            let max = non_excluded_values_count.min(live_points);
+            let exp = ((non_excluded_values_count as f64
+                * (live_points as f64 / build_points as f64))
+                .round() as usize)
+                .clamp(min, max);
+            return Ok(CardinalityEstimation {
+                primary_clauses: vec![],
+                min,
+                exp,
+                max,
+            });
         }
 
         let min_not_excluded_by_values = non_excluded_values_count.div_ceil(max_values_per_point);
 
-        let min = min_not_excluded_by_values.max(
-            self.get_indexed_points()
-                .saturating_sub(total_excluded_value_count),
-        );
+        let min =
+            min_not_excluded_by_values.max(live_points.saturating_sub(total_excluded_value_count));
 
-        let max = self.get_indexed_points().min(non_excluded_values_count);
+        let max = live_points.min(non_excluded_values_count);
 
-        let exp = number_of_selected_points(self.get_indexed_points(), non_excluded_values_count)
+        let exp = number_of_selected_points(live_points, non_excluded_values_count)
             .max(min)
             .min(max);
 

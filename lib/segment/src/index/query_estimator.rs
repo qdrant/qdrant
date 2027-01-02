@@ -429,6 +429,12 @@ fn extract_exact_match_clause(
         | Condition::CustomIdChecker(_)
         | Condition::ResolvedPoints(_) => return None,
     };
+    extract_exact_match_field_clause(field_condition)
+}
+
+fn extract_exact_match_field_clause(
+    field_condition: &FieldCondition,
+) -> Option<(&JsonPath, ExactMatchKind, ExactClause)> {
     let FieldCondition {
         key,
         r#match,
@@ -478,6 +484,52 @@ fn extract_exact_match_clause(
         | Match::Prefix(_)
         | Match::Substring(_) => None,
     }
+}
+
+/// Checks whether every condition in `uncovered` (from a pure `should` or
+/// `min_should(min_count = 1)` group `should_conditions`) is exactly covered by a
+/// merged exact-match primary clause in `estimation`.
+///
+/// `estimate_should` merges same-field `Value`/`Any` clauses on certified single-valued
+/// fields into one `Match::Any` primary clause for batched posting reads. A `(key, kind)`
+/// group is covered when the union of all its `Value`/`Any` clauses in `should_conditions`
+/// equals the value set of a single `Value`/`Any` primary clause.
+pub(crate) fn merged_should_primary_clauses_cover(
+    should_conditions: &[Condition],
+    uncovered: &[&Condition],
+    estimation: &CardinalityEstimation,
+) -> bool {
+    let mut needed_groups: IndexSet<(&JsonPath, ExactMatchKind)> = IndexSet::new();
+    for &condition in uncovered {
+        let Some((key, kind, ExactClause::In(_))) = extract_exact_match_clause(condition) else {
+            return false;
+        };
+        needed_groups.insert((key, kind));
+    }
+
+    let mut group_unions: IndexMap<(&JsonPath, ExactMatchKind), IndexSet<ExactValue>> =
+        IndexMap::with_capacity(needed_groups.len());
+    for condition in should_conditions {
+        if let Some((key, kind, ExactClause::In(values))) = extract_exact_match_clause(condition)
+            && needed_groups.contains(&(key, kind))
+        {
+            group_unions.entry((key, kind)).or_default().extend(values);
+        }
+    }
+
+    group_unions.into_iter().all(|((key, kind), union_values)| {
+        estimation.primary_clauses.iter().any(|clause| {
+            let PrimaryCondition::Condition(primary_field) = &clause.condition else {
+                return false;
+            };
+            match extract_exact_match_field_clause(primary_field) {
+                Some((primary_key, primary_kind, ExactClause::In(primary_values))) => {
+                    primary_key == key && primary_kind == kind && primary_values == union_values
+                }
+                Some((_, _, ExactClause::Except(_))) | None => false,
+            }
+        })
+    })
 }
 
 fn any_variants_to_exact_set(variants: &AnyVariants) -> (ExactMatchKind, IndexSet<ExactValue>) {
@@ -1334,31 +1386,47 @@ where
 
                 if surviving.is_empty() {
                     CardinalityEstimation::exact(0)
-                } else if surviving.len() == 1
-                    && let Some(&(idx, _)) = must_in.iter().find(|(_, values)| values.len() == 1)
-                {
-                    let est = &individual[idx];
-                    CardinalityEstimation {
-                        primary_clauses: Vec::new(),
-                        min: est.min,
-                        exp: est.exp,
-                        max: est.max,
-                    }
                 } else {
                     let cache_key = (key, kind, sorted_exact_values(&surviving));
                     if let Some(cached) = subset_cache.get(&cache_key) {
                         cached.clone()
                     } else {
-                        let est = sum_disjoint_values(
-                            estimator,
-                            is_single_valued,
-                            sum_exact_values,
-                            key,
-                            kind,
-                            surviving,
-                            total,
-                            false,
-                        )?;
+                        let singleton_idx = if surviving.len() == 1 {
+                            must_in
+                                .iter()
+                                .find(|(_, values)| values.len() == 1)
+                                .map(|&(idx, _)| idx)
+                        } else {
+                            None
+                        };
+                        let est = if let Some(idx) = singleton_idx {
+                            if let Some(any_variants) = exact_set_to_any_variants(kind, &surviving)
+                                && let Some(estimation) = sum_exact_values(key, &any_variants)?
+                            {
+                                let mut estimation = estimation.bounded_by(total);
+                                estimation.primary_clauses.clear();
+                                estimation
+                            } else {
+                                let est = &individual[idx];
+                                CardinalityEstimation {
+                                    primary_clauses: Vec::new(),
+                                    min: est.min,
+                                    exp: est.exp,
+                                    max: est.max,
+                                }
+                            }
+                        } else {
+                            sum_disjoint_values(
+                                estimator,
+                                is_single_valued,
+                                sum_exact_values,
+                                key,
+                                kind,
+                                surviving,
+                                total,
+                                false,
+                            )?
+                        };
                         subset_cache.insert(cache_key, est.clone());
                         est
                     }
@@ -2700,5 +2768,116 @@ mod tests {
             assert_eq!(est.exp, expected.exp, "{label}: exp mismatch");
             assert_eq!(est.max, expected.max, "{label}: max mismatch");
         }
+    }
+
+    #[test]
+    fn min_should_singleton_uses_batch_callback_and_caches_or_reuses_leaf() {
+        use std::cell::Cell;
+
+        let kw_val = |v: &str| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from(v.to_string()),
+            ))
+        };
+        let kw_any = |vals: &[&str]| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::new_any(AnyVariants::Strings(
+                    vals.iter().map(|s| (*s).to_string()).collect(),
+                )),
+            ))
+        };
+
+        // Three clauses whose pairwise intersections (0,1), (0,2), (1,2) all collapse to
+        // singleton `red` (first two include the `Value(red)` leaf).
+        let filter = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![
+                    kw_val("red"),
+                    kw_any(&["red", "blue"]),
+                    kw_any(&["red", "green"]),
+                ],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+
+        // 1. With a deletion-aware batch callback, the singleton shortcut must consult and
+        //    cache it rather than copying the stale leaf count (`min = 100`).
+        let batch_calls = Cell::new(0usize);
+        let stale_leaf_estimator =
+            |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                let Condition::Field(field) = condition else {
+                    panic!("unexpected condition {condition:?}");
+                };
+                Ok(match &field.r#match {
+                    Some(Match::Value(_)) => CardinalityEstimation::exact(100),
+                    Some(Match::Any(_)) => CardinalityEstimation {
+                        primary_clauses: vec![],
+                        min: 0,
+                        exp: 150,
+                        max: 200,
+                    },
+                    _ => CardinalityEstimation::exact(0),
+                })
+            };
+        let deletion_aware_batch = |key: &JsonPath,
+                                    values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
+            batch_calls.set(batch_calls.get() + 1);
+            assert_eq!(key.to_string(), "kw");
+            let AnyVariants::Strings(vals) = values else {
+                return Ok(None);
+            };
+            assert_eq!(vals.len(), 1);
+            assert!(vals.contains("red"));
+            Ok(Some(CardinalityEstimation {
+                primary_clauses: vec![],
+                min: 0,
+                exp: 75,
+                max: 100,
+            }))
+        };
+
+        let est = estimate_filter_with_single_valued(
+            &stale_leaf_estimator,
+            &single_valued_kw,
+            &deletion_aware_batch,
+            &filter,
+            300,
+        )
+        .unwrap();
+        assert_eq!(
+            est.min, 0,
+            "singleton intersection must use deletion-aware lower bound: {est:?}"
+        );
+        assert_eq!(
+            batch_calls.get(),
+            1,
+            "singleton deletion-aware estimate should be cached across combinations"
+        );
+
+        // 2. When the batch callback returns `None`, reuse the leaf estimate without extra
+        //    leaf-estimator calls.
+        let leaf_calls = Cell::new(0usize);
+        let counting_estimator =
+            |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                leaf_calls.set(leaf_calls.get() + 1);
+                stale_leaf_estimator(condition)
+            };
+        let _est = estimate_filter_with_single_valued(
+            &counting_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &filter,
+            300,
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_calls.get(),
+            3,
+            "fallback without batch callback must keep leaf-call count at initial 3"
+        );
     }
 }

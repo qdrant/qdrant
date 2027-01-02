@@ -1515,3 +1515,314 @@ fn on_disk_single_valued_certification_survives_deletions() {
         assert_eq!(est.max, 199, "deletion-aware upper bound: {est:?}");
     });
 }
+
+#[test]
+fn on_disk_deleted_except_and_min_should_keep_sound_bounds() {
+    use common::types::PointOffsetType;
+
+    use crate::data_types::index::KeywordIndexParams;
+    use crate::id_tracker::IdTracker;
+    use crate::index::field_index::FieldIndex;
+    use crate::index::field_index::map_index::MapIndex;
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+    use crate::types::{AnyVariants, MinShould};
+
+    let dir = Builder::new().prefix("on_disk_sv_bounds").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+        }))
+        .unwrap();
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
+            .unwrap();
+    }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker.clone(),
+        HashMap::new(),
+        dir.path(),
+        StorageType::NonAppendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
+
+    let on_disk_kw =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    index.set_indexed(&JsonPath::new("kw"), on_disk_kw).unwrap();
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("kw"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "kw field must use OnDiskMapIndex",
+    );
+
+    // Delete all 100 red points (300 live points remain: blue, green, yellow).
+    for i in (0..400usize).step_by(4) {
+        index.clear_payload(i as PointOffsetType).unwrap();
+        id_tracker
+            .borrow_mut()
+            .drop(PointIdType::NumId(i as u64), None)
+            .unwrap();
+    }
+
+    let kw_val = |v: &str| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::from(v.to_string()),
+        ))
+    };
+    let kw_any = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_any(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+    let kw_except = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_except(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+
+    // 1. `min_should: [Value(red), Any(red, blue)]` with `min_count = 2` matches 0 live points.
+    index.with_view(|payload_index| {
+        let filter = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw_val("red"), kw_any(&["red", "blue"])],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&filter).unwrap();
+        assert_eq!(
+            est.min, 0,
+            "min_should singleton on deleted on-disk value must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max);
+    });
+
+    // Also delete all 100 blue points (200 live points remain: 100 green, 100 yellow).
+    for i in (1..400usize).step_by(4) {
+        index.clear_payload(i as PointOffsetType).unwrap();
+        id_tracker
+            .borrow_mut()
+            .drop(PointIdType::NumId(i as u64), None)
+            .unwrap();
+    }
+
+    // 2. Merged `Except(green)` + `Except(yellow)` matches 0 live points in both `must`
+    //    and `min_should`.
+    index.with_view(|payload_index| {
+        let must_except = Filter {
+            must: Some(vec![kw_except(&["green"]), kw_except(&["yellow"])]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&must_except).unwrap();
+        assert_eq!(
+            est.min, 0,
+            "merged must Except on deleted on-disk index must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max && est.max <= 200);
+
+        let min_should_except = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw_except(&["green"]), kw_except(&["yellow"])],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&min_should_except)
+            .unwrap();
+        assert_eq!(
+            est.min, 0,
+            "merged min_should Except on deleted on-disk index must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max && est.max <= 200);
+    });
+}
+
+#[test]
+fn merged_should_primary_clauses_preserve_exact_cover() {
+    use common::types::PointOffsetType;
+
+    use crate::index::FilterCandidates;
+    use crate::index::field_index::{CardinalityEstimation, PrimaryClause, PrimaryCondition};
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+    use crate::types::{AnyVariants, MinShould};
+
+    let dir = Builder::new().prefix("merged_should_cover").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+        }))
+        .unwrap();
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
+            .unwrap();
+    }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker,
+        HashMap::new(),
+        dir.path(),
+        StorageType::Appendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
+    index
+        .set_indexed(
+            &JsonPath::new("kw"),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+        )
+        .unwrap();
+
+    let kw_val = |v: &str| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::from(v.to_string()),
+        ))
+    };
+    let kw_any = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_any(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+
+    let should_two_values = Filter {
+        should: Some(vec![kw_val("red"), kw_val("blue")]),
+        ..Default::default()
+    };
+    let should_overlapping_any = Filter {
+        should: Some(vec![kw_val("red"), kw_any(&["red", "blue"])]),
+        ..Default::default()
+    };
+    let min_should_one = Filter {
+        min_should: Some(MinShould {
+            conditions: vec![kw_val("red"), kw_val("blue")],
+            min_count: 1,
+        }),
+        ..Default::default()
+    };
+
+    let is_stopped = AtomicBool::new(false);
+    index.with_view(|payload_index| {
+        for (label, filter) in [
+            ("should: [red, blue]", &should_two_values),
+            ("should: [red, Any(red, blue)]", &should_overlapping_any),
+            ("min_should(1): [red, blue]", &min_should_one),
+        ] {
+            let est = payload_index.estimate_cardinality(filter).unwrap();
+            assert_eq!(est.exp, 200, "{label}: {est:?}");
+            assert_eq!(
+                est.primary_clauses.len(),
+                1,
+                "{label}: expected single merged Match::Any primary clause: {:?}",
+                est.primary_clauses
+            );
+            let candidates = payload_index
+                .filter_candidates(filter, &est, 400, &is_stopped, DeferredBehavior::VisibleOnly)
+                .unwrap();
+            match candidates {
+                Some(FilterCandidates::Matches(points)) => {
+                    assert_eq!(points.len(), 200, "{label}: matched point count");
+                }
+                other => panic!("{label}: expected FilterCandidates::Matches, got {other:?}"),
+            }
+            if let Some(io) = payload_index.filter_io(filter, &est) {
+                assert_eq!(
+                    io.index_checks, 0,
+                    "{label}: no-recheck path should schedule 0 post-checks: {io:?}"
+                );
+            }
+        }
+
+        // Negative guard: a superset primary clause must NOT be treated as an exact cover.
+        let superset_est = CardinalityEstimation {
+            primary_clauses: vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::new_any(AnyVariants::Strings(
+                        ["red", "blue", "green"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect(),
+                    )),
+                ))),
+                exp: 300,
+            }],
+            min: 300,
+            exp: 300,
+            max: 300,
+        };
+        assert!(
+            matches!(
+                payload_index
+                    .filter_candidates(
+                        &should_two_values,
+                        &superset_est,
+                        400,
+                        &is_stopped,
+                        DeferredBehavior::VisibleOnly,
+                    )
+                    .unwrap(),
+                Some(FilterCandidates::Superset(_))
+            ),
+            "superset Match::Any primary clause must not be treated as an exact cover"
+        );
+
+        // Negative guard: `must` must never use merged-should exact-cover recognition.
+        let must_two_values = Filter {
+            must: Some(vec![kw_val("red"), kw_val("blue")]),
+            ..Default::default()
+        };
+        let should_est = payload_index
+            .estimate_cardinality(&should_two_values)
+            .unwrap();
+        assert!(
+            matches!(
+                payload_index
+                    .filter_candidates(
+                        &must_two_values,
+                        &should_est,
+                        400,
+                        &is_stopped,
+                        DeferredBehavior::VisibleOnly,
+                    )
+                    .unwrap(),
+                Some(FilterCandidates::Superset(_))
+            ),
+            "must filter must not match merged should primary clause"
+        );
+    });
+}
