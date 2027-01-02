@@ -807,10 +807,11 @@ mod tests {
         FeedbackItem, FeedbackStrategy, FieldCondition, Filter, Formula, GeoBoundingBox,
         GeoDistance, GeoLineString, GeoPoint, GeoPolygon, GeoRadius, MinShould, MultiDenseVector,
         NaiveFeedbackStrategy, OptimizersConfigDiff, OrderBy, PayloadIndexParams, PointsSelector,
-        PointsUpdateOperation, Query, QueryPoints, Range, RelevanceFeedbackInput, ReplicatePoints,
-        ScrollPoints, SearchParams, SearchPoints, ShardKey, SparseVector, StartFrom, SumExpression,
-        TextIndexParams, UpdateBatchPoints, UpdateCollection, Vector, VectorInput, VectorsSelector,
-        condition, create_vector_name_request, expression, feedback_strategy, payload_index_params,
+        PointsUpdateOperation, Query, QueryPoints, Range, RecommendBatchPoints, RecommendPoints,
+        RelevanceFeedbackInput, ReplicatePoints, ScrollPoints, SearchParams, SearchPoints,
+        ShardKey, SparseVector, StartFrom, SumExpression, TextIndexParams, UpdateBatchPoints,
+        UpdateCollection, Vector, VectorInput, VectorsSelector, condition,
+        create_vector_name_request, expression, feedback_strategy, payload_index_params,
         points_selector, query, shard_key, start_from, vector, vector_input,
     };
     use crate::rest::validate::MAX_FEEDBACK_ITEMS;
@@ -1106,6 +1107,24 @@ mod tests {
             bad_request.validate().is_err(),
             "bad search request should error on validation"
         );
+    }
+
+    #[test]
+    fn test_recommend_points_requires_positive_limit() {
+        let request = |limit| RecommendPoints {
+            collection_name: "test".into(),
+            limit,
+            ..Default::default()
+        };
+        assert!(request(0).validate().is_err());
+        assert!(request(1).validate().is_ok());
+
+        let batch = RecommendBatchPoints {
+            collection_name: "test".into(),
+            recommend_points: vec![request(0)],
+            ..Default::default()
+        };
+        assert!(batch.validate().is_err());
     }
 
     #[test]
