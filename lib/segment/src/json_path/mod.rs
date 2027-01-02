@@ -193,7 +193,7 @@ impl JsonPath {
     ///
     /// Basically, it checks if pattern is a prefix of path, but not the other way around.
     pub fn check_exclude_pattern(&self, pattern: &Self) -> bool {
-        self.first_key == pattern.first_key && pattern.rest.starts_with(&self.rest)
+        self.first_key == pattern.first_key && self.rest.starts_with(&pattern.rest)
     }
 
     pub fn extend_or_new(base: Option<&Self>, other: &Self) -> Self {
@@ -1039,12 +1039,23 @@ mod tests {
     }
 
     #[test]
+    fn test_check_exclude_pattern_prefix_direction() {
+        // An exclude pattern is a prefix of the path, not the other way around.
+        assert!(JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a.b")));
+        assert!(!JsonPath::new("a").check_exclude_pattern(&JsonPath::new("a.b")));
+        // A sibling path is not covered by an exclude pattern.
+        assert!(!JsonPath::new("a.b.d").check_exclude_pattern(&JsonPath::new("a.b.c")));
+        // Different first keys never match.
+        assert!(!JsonPath::new("x.b").check_exclude_pattern(&JsonPath::new("a.b")));
+    }
+
+    #[test]
     fn test_check_exclude_pattern() {
         assert!(JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a.b.c")));
-        assert!(!JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a.b")));
+        assert!(JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a.b")));
         assert!(!JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a.b.d")));
-        assert!(!JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a")));
-        assert!(JsonPath::new("a").check_exclude_pattern(&JsonPath::new("a.d")));
+        assert!(JsonPath::new("a.b.c").check_exclude_pattern(&JsonPath::new("a")));
+        assert!(!JsonPath::new("a").check_exclude_pattern(&JsonPath::new("a.d")));
     }
 
     #[test]
