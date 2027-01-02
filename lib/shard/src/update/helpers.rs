@@ -1,6 +1,7 @@
 //! Shared helpers for update operations: filter-based point selection
 //! (including the deferred-points corner case) and result validation.
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
 use ahash::{AHashMap, AHashSet};
@@ -74,6 +75,15 @@ pub(crate) fn points_by_filter(
     segments: &SegmentHolder,
     filter: &Filter,
 ) -> OperationResult<Vec<PointIdType>> {
+    points_by_segment_filter(segments, |_segment_id| Some(Cow::Borrowed(filter)))
+}
+
+/// Like [`points_by_filter`], but `segment_filter` picks the filter for each segment. No points are
+/// selected in a segment for which it returns `None`.
+pub(crate) fn points_by_segment_filter<'a>(
+    segments: &SegmentHolder,
+    segment_filter: impl Fn(SegmentId) -> Option<Cow<'a, Filter>>,
+) -> OperationResult<Vec<PointIdType>> {
     // we don’t want to cancel this filtered read
     let is_stopped = AtomicBool::new(false);
     let mut has_deferred = false;
@@ -81,14 +91,17 @@ pub(crate) fn points_by_filter(
         .iter()
         .map(|(segment_id, segment)| {
             let segment = segment.get().read();
-            let point_ids = segment.read_filtered(
-                None,
-                None,
-                Some(filter),
-                &is_stopped,
-                // Read operation used for updates, so we must handle all points
-                DeferredBehavior::WithDeferred,
-            )?;
+            let point_ids = match segment_filter(segment_id) {
+                Some(filter) => segment.read_filtered(
+                    None,
+                    None,
+                    Some(&filter),
+                    &is_stopped,
+                    // Read operation used for updates, so we must handle all points
+                    DeferredBehavior::WithDeferred,
+                )?,
+                None => Vec::new(),
+            };
             has_deferred |= segment.has_deferred_points();
             Ok((segment_id, point_ids))
         })

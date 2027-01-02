@@ -13,6 +13,7 @@ pub mod payload_index_schema;
 pub mod proxy_segment;
 pub mod query;
 pub mod quota;
+pub mod replay;
 pub mod resolve;
 pub mod retrieve;
 pub mod scroll;

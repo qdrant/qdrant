@@ -11,6 +11,7 @@ use shard::operations::{
     CollectionUpdateOperations, CreateIndex, FieldIndexOperations, OperationWithClockTag,
     VectorNameOperations,
 };
+use shard::replay::WalReplay;
 use shard::update::*;
 
 use super::update_log::UpdateLog;
@@ -68,8 +69,9 @@ impl EdgeShard {
     /// operations written to the WAL before a crash are not lost.
     ///
     /// Entries come from this shard's own updates or from a Qdrant snapshot's WAL. Re-applying an
-    /// operation the segments already hold is a no-op thanks to point versions. An operation that
-    /// fails with a user error is skipped, as it failed the same way when it was first applied.
+    /// operation the segments already hold is a no-op thanks to point versions, and [`WalReplay`]
+    /// avoids evaluating its filter on the points that hold it. An operation that fails with a user
+    /// error is skipped, as it failed the same way when it was first applied.
     pub(super) fn replay_wal(&self) -> OperationResult<()> {
         let update_log = self.update_log.lock();
         let wal = match &*update_log {
@@ -92,6 +94,8 @@ impl EdgeShard {
                 .collect()
         };
 
+        let mut replay = WalReplay::new(&self.segments.read());
+
         for entry in wal.read(wal.first_index()) {
             let (operation_id, record) = entry.map_err(|err| {
                 OperationError::service_error(format!("failed to read WAL entry: {err}"))
@@ -106,7 +110,14 @@ impl EdgeShard {
             }
             operation.retain_vector_names(&valid_vector_names);
 
-            if let Err(err) = self.apply(operation_id, operation) {
+            let prepared = replay.prepare(&self.segments.read(), operation_id, operation);
+            let result = prepared.and_then(|(operation, points)| {
+                let result = self.apply(operation_id, operation);
+                replay.finish(&self.segments.read(), points);
+                result
+            });
+
+            if let Err(err) = result {
                 if aborts_wal_replay(&err) {
                     return Err(err);
                 }

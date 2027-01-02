@@ -15,7 +15,7 @@
 //! update fence.
 
 use segment::common::operation_error::OperationResult;
-use segment::types::PointIdType;
+use segment::types::{Filter, PointIdType};
 
 use crate::operations::payload_ops::{DeletePayloadOp, PayloadOps, SetPayloadOp};
 use crate::operations::point_ops::{ConditionalInsertOperationInternal, PointOperations};
@@ -84,11 +84,23 @@ pub fn resolve_operation(
     segments: &SegmentHolder,
     operation: CollectionUpdateOperations,
 ) -> OperationResult<CollectionUpdateOperations> {
+    resolve_operation_with(segments, operation, |filter| {
+        points_by_filter(segments, filter)
+    })
+}
+
+/// [`resolve_operation`], but `select_points` evaluates the filters that select the points of an
+/// operation. Conditions on points an operation lists explicitly are always evaluated in full.
+pub(crate) fn resolve_operation_with(
+    segments: &SegmentHolder,
+    operation: CollectionUpdateOperations,
+    select_points: impl Fn(&Filter) -> OperationResult<Vec<PointIdType>>,
+) -> OperationResult<CollectionUpdateOperations> {
     let resolved = match operation {
         CollectionUpdateOperations::PointOperation(op) => {
             CollectionUpdateOperations::PointOperation(match op {
                 PointOperations::DeletePointsByFilter(filter) => {
-                    let ids = matched_ids(segments, &filter)?;
+                    let ids = matched_ids(&select_points, &filter)?;
                     PointOperations::DeletePoints { ids }
                 }
                 PointOperations::UpsertPointsConditional(op) => {
@@ -104,7 +116,7 @@ pub fn resolve_operation(
         CollectionUpdateOperations::VectorOperation(op) => {
             CollectionUpdateOperations::VectorOperation(match op {
                 VectorOperations::DeleteVectorsByFilter(filter, vector_names) => {
-                    let ids = matched_ids(segments, &filter)?;
+                    let ids = matched_ids(&select_points, &filter)?;
                     VectorOperations::DeleteVectors(ids.into(), vector_names)
                 }
                 VectorOperations::UpdateVectors(update) => {
@@ -131,10 +143,10 @@ pub fn resolve_operation(
         CollectionUpdateOperations::PayloadOperation(op) => {
             CollectionUpdateOperations::PayloadOperation(match op {
                 PayloadOps::SetPayload(sp) => {
-                    PayloadOps::SetPayload(resolve_set_payload(segments, sp)?)
+                    PayloadOps::SetPayload(resolve_set_payload(&select_points, sp)?)
                 }
                 PayloadOps::OverwritePayload(sp) => {
-                    PayloadOps::OverwritePayload(resolve_set_payload(segments, sp)?)
+                    PayloadOps::OverwritePayload(resolve_set_payload(&select_points, sp)?)
                 }
                 PayloadOps::DeletePayload(dp) => {
                     let DeletePayloadOp {
@@ -142,7 +154,7 @@ pub fn resolve_operation(
                         points,
                         filter,
                     } = dp;
-                    let points = resolve_points_or_filter(segments, points, filter)?;
+                    let points = resolve_points_or_filter(&select_points, points, filter)?;
                     PayloadOps::DeletePayload(DeletePayloadOp {
                         keys,
                         points,
@@ -150,7 +162,7 @@ pub fn resolve_operation(
                     })
                 }
                 PayloadOps::ClearPayloadByFilter(filter) => {
-                    let points = matched_ids(segments, &filter)?;
+                    let points = matched_ids(&select_points, &filter)?;
                     PayloadOps::ClearPayload { points }
                 }
                 op @ PayloadOps::ClearPayload { .. } => op,
@@ -168,12 +180,12 @@ pub fn resolve_operation(
 /// Resolve the point set matched by `filter`, deduplicated and in a
 /// deterministic order.
 fn matched_ids(
-    segments: &SegmentHolder,
-    filter: &segment::types::Filter,
+    select_points: impl Fn(&Filter) -> OperationResult<Vec<PointIdType>>,
+    filter: &Filter,
 ) -> OperationResult<Vec<PointIdType>> {
-    // `points_by_filter` flattens per-segment matches, so a point with copies
+    // The selection flattens per-segment matches, so a point with copies
     // in several segments can appear more than once.
-    let mut ids = points_by_filter(segments, filter)?;
+    let mut ids = select_points(filter)?;
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
@@ -183,12 +195,12 @@ fn matched_ids(
 /// list takes precedence over the filter on apply, so a filter only resolves
 /// when there is no id list.
 fn resolve_points_or_filter(
-    segments: &SegmentHolder,
+    select_points: impl Fn(&Filter) -> OperationResult<Vec<PointIdType>>,
     points: Option<Vec<PointIdType>>,
-    filter: Option<segment::types::Filter>,
+    filter: Option<Filter>,
 ) -> OperationResult<Option<Vec<PointIdType>>> {
     match (points, filter) {
-        (None, Some(filter)) => Ok(Some(matched_ids(segments, &filter)?)),
+        (None, Some(filter)) => Ok(Some(matched_ids(select_points, &filter)?)),
         (points, _) => Ok(points),
     }
 }
@@ -211,7 +223,7 @@ fn resolve_conditional_upsert(
 }
 
 fn resolve_set_payload(
-    segments: &SegmentHolder,
+    select_points: impl Fn(&Filter) -> OperationResult<Vec<PointIdType>>,
     operation: SetPayloadOp,
 ) -> OperationResult<SetPayloadOp> {
     let SetPayloadOp {
@@ -220,7 +232,7 @@ fn resolve_set_payload(
         filter,
         key,
     } = operation;
-    let points = resolve_points_or_filter(segments, points, filter)?;
+    let points = resolve_points_or_filter(select_points, points, filter)?;
     Ok(SetPayloadOp {
         payload,
         points,
@@ -233,9 +245,7 @@ fn resolve_set_payload(
 mod tests {
     use common::ambient;
     use segment::payload_json;
-    use segment::types::{
-        Condition, FieldCondition, Filter, Match, MatchValue, Payload, ValueVariants,
-    };
+    use segment::types::{Condition, FieldCondition, Match, MatchValue, Payload, ValueVariants};
     use tempfile::Builder;
 
     use super::*;
