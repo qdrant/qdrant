@@ -348,6 +348,7 @@ impl State<'_, '_> {
             if !self.hop1_visited.check(hop2) && !self.hop2_visited.check_and_update_visited(hop2) {
                 self.unchecked_hop2.push(ScoredLink {
                     id: hop2,
+                    rank: self.unchecked_hop2.len() as u32,
                     score: self.links_scorer.scorer_bytes.score_bytes(link_vector),
                 });
             }
@@ -360,18 +361,18 @@ impl State<'_, '_> {
         )?;
 
         // Same as `admit_matches`, but keeps the scores.
-        let mut quota = self.hop2_limit;
-        for link in &self.unchecked_hop2[..n] {
-            if quota == 0 {
-                self.hop2_visited.unvisit(link.id);
-            } else {
-                quota -= 1;
-                self.hop1_visited.check_and_update_visited(link.id);
-                self.links_ctx.process_candidate(ScoredPointOffset {
-                    idx: link.id,
-                    score: link.score,
-                });
-            }
+        let matches = &mut self.unchecked_hop2[..n];
+        matches.sort_unstable_by_key(|link| link.rank);
+        let (admitted, over_quota) = matches.split_at(n.min(self.hop2_limit));
+        for link in over_quota {
+            self.hop2_visited.unvisit(link.id);
+        }
+        for link in admitted {
+            self.hop1_visited.check_and_update_visited(link.id);
+            self.links_ctx.process_candidate(ScoredPointOffset {
+                idx: link.id,
+                score: link.score,
+            });
         }
         Ok(())
     }
@@ -391,6 +392,8 @@ struct Hop1Link {
 #[derive(Clone, Copy, Debug)]
 struct ScoredLink {
     id: PointOffsetType,
+    /// Position among the links read from the bridge.
+    rank: u32,
     score: ScoreType,
 }
 

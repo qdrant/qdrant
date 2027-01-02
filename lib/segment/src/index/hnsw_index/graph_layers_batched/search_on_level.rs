@@ -9,7 +9,7 @@ use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
 
 use super::GraphLayersBatched;
-use super::helpers::{Link, admit_matches, nth, pop_batch};
+use super::helpers::{Link, SourceLink, admit_matches, nth, pop_batch};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::point_scorer::{FilteredBytesScorer, FilteredScorer};
 use crate::index::hnsw_index::search_context::SearchContext;
@@ -88,6 +88,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                         Select::Matches,
                         Rest::Discard,
                     )?;
+                    // The filter reorders the links, see `admit_matches`.
+                    links[..n].sort_unstable_by_key(|link| link.position);
                     let scored = n.min(member_limit);
                     for link in &links[scored..n] {
                         visited_list.unvisit(link.id);
@@ -148,12 +150,13 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
             self.links
                 .links(arena, &batch, level, |position, links_iter| {
-                    let position = position as u32;
+                    let source = position as u32;
                     for id in links_iter {
                         // Q: Why `check_and_update_visited` instead of `check`?
                         // A: To deduplicate ids before passing them to filters.
                         if !visited_list.check_and_update_visited(id) {
-                            links.push(Link { id, position });
+                            let rank = links.len() as u32;
+                            links.push(SourceLink { id, source, rank });
                         }
                     }
                 })?;
@@ -163,10 +166,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 Select::Matches,
                 Rest::Discard,
             )?;
-            let (matches, _) = links.split_at(n);
-
-            let quotas = arena.alloc_slice_fill_with(batch.len(), |_| member_limit);
-            admit_matches(matches, quotas, &mut visited_list, |id| points_ids.push(id));
+            admit_matches(
+                arena,
+                &mut links[..n],
+                batch.len(),
+                member_limit,
+                &mut visited_list,
+                |id| points_ids.push(id),
+            );
             trace::mark!("round links done ({} to score)", points_ids.len());
 
             points_scorer

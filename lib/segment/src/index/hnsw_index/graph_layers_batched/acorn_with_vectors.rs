@@ -194,7 +194,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                             {
                                 unchecked_hop2.push(ScoredLink {
                                     id: hop2,
-                                    position: bridge_idx as u32,
+                                    source: bridge_idx as u32,
+                                    rank: unchecked_hop2.len() as u32,
                                     score: links_scorer.scorer_bytes.score_bytes(link_vector),
                                 });
                             }
@@ -210,9 +211,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
                 )?;
 
                 // Same as `admit_matches`, but keeps the scores.
+                let matches = &mut unchecked_hop2[..n];
+                matches.sort_unstable_by_key(|link| link.rank);
                 let quotas = arena.alloc_slice_fill_with(to_explore.len(), |_| hop2_limit);
-                for link in &unchecked_hop2[..n] {
-                    let quota = &mut quotas[link.position as usize];
+                for link in &*matches {
+                    let quota = &mut quotas[link.source as usize];
                     if *quota == 0 {
                         hop2_visited_list.unvisit(link.id);
                     } else {
@@ -235,12 +238,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
     }
 }
 
-/// A [`Link`] scored with its link vector.
+/// A [`SourceLink`](super::helpers::SourceLink) scored with its link vector.
 #[derive(Clone, Copy, Debug)]
 struct ScoredLink {
     id: PointOffsetType,
-    /// Position within an array.
-    position: u32,
+    /// Position of the bridge in the array of bridges read.
+    source: u32,
+    /// Position among the links read. Links of one bridge keep their storage order.
+    rank: u32,
     score: ScoreType,
 }
 

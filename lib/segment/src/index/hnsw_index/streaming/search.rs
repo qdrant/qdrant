@@ -299,6 +299,8 @@ fn search_level0<S: UniversalRead>(
                     Select::Matches,
                     Rest::Discard,
                 )?;
+                // The filter reorders the links, see `admit_matches`.
+                links_buf[..n].sort_unstable_by_key(|link| link.position);
                 for link in &links_buf[..n.min(member_limit)] {
                     if !visited_list.check_and_update_visited(link.id) {
                         links_ctx.process_candidate(links[link.position as usize]);
@@ -438,6 +440,8 @@ fn expand(
     let n = links_scorer
         .filters
         .check_batched(links, Select::Matches, Rest::Discard)?;
+    // The filter reorders the links, see `admit_matches`.
+    links[..n].sort_unstable_by_key(|link| link.position);
     let scored = n.min(member_limit);
     for link in &links[scored..n] {
         visited_list.unvisit(link.id);
