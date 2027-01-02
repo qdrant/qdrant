@@ -30,7 +30,7 @@ use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{FieldCondition, PayloadKeyType};
+use crate::types::{AnyVariants, FieldCondition, PayloadKeyType};
 
 impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyFieldIndex<S> {
     fn count_indexed_points(&self) -> OperationResult<usize> {
@@ -218,15 +218,17 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
     }
 
     fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
-        let telemetry = match (self, kind) {
+        match (self, kind) {
             (ReadOnlyFieldIndex::KeywordIndex(idx), ExactMatchKind::Keyword) => {
-                idx.get_telemetry_data()
+                Ok(idx.is_single_valued())
             }
             (ReadOnlyFieldIndex::IntMapIndex(idx), ExactMatchKind::Integer) => {
-                idx.get_telemetry_data()
+                Ok(idx.is_single_valued())
             }
             (ReadOnlyFieldIndex::BoolIndex(idx), ExactMatchKind::Bool) => {
-                idx.get_telemetry_data()?
+                let telemetry = idx.get_telemetry_data()?;
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
             }
             (
                 ReadOnlyFieldIndex::KeywordIndex(_)
@@ -242,9 +244,34 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
                 | ReadOnlyFieldIndex::NullIndex(_)
                 | ReadOnlyFieldIndex::Nested(_),
                 ExactMatchKind::Keyword | ExactMatchKind::Integer | ExactMatchKind::Bool,
-            ) => return Ok(false),
-        };
-        Ok(telemetry.points_count > 0 && telemetry.points_values_count == telemetry.points_count)
+            ) => Ok(false),
+        }
+    }
+
+    fn sum_exact_match_values(&self, values: &AnyVariants) -> OperationResult<Option<usize>> {
+        match (self, values) {
+            (ReadOnlyFieldIndex::KeywordIndex(idx), AnyVariants::Strings(strings)) => idx
+                .sum_counts_for_values(strings.iter().map(String::as_str))
+                .map(Some),
+            (ReadOnlyFieldIndex::IntMapIndex(idx), AnyVariants::Integers(integers)) => {
+                idx.sum_counts_for_values(integers.iter()).map(Some)
+            }
+            (
+                ReadOnlyFieldIndex::KeywordIndex(_)
+                | ReadOnlyFieldIndex::IntMapIndex(_)
+                | ReadOnlyFieldIndex::BoolIndex(_)
+                | ReadOnlyFieldIndex::IntIndex(_)
+                | ReadOnlyFieldIndex::DatetimeIndex(_)
+                | ReadOnlyFieldIndex::FloatIndex(_)
+                | ReadOnlyFieldIndex::GeoIndex(_)
+                | ReadOnlyFieldIndex::UuidIndex(_)
+                | ReadOnlyFieldIndex::FullTextIndex(_)
+                | ReadOnlyFieldIndex::UuidMapIndex(_)
+                | ReadOnlyFieldIndex::NullIndex(_)
+                | ReadOnlyFieldIndex::Nested(_),
+                AnyVariants::Strings(_) | AnyVariants::Integers(_),
+            ) => Ok(None),
+        }
     }
 
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {

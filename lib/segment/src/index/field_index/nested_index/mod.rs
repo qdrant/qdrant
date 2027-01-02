@@ -60,7 +60,7 @@ use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{FieldCondition, PayloadKeyType};
+use crate::types::{AnyVariants, FieldCondition, PayloadKeyType};
 
 /// What a per-element index needs from the index it wraps, besides reading it.
 ///
@@ -563,6 +563,10 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
 
     fn is_single_valued_exact_match(&self, _kind: ExactMatchKind) -> OperationResult<bool> {
         Ok(false)
+    }
+
+    fn sum_exact_match_values(&self, _values: &AnyVariants) -> OperationResult<Option<usize>> {
+        Ok(None)
     }
 
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {

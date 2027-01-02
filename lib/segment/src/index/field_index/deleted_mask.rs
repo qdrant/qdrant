@@ -124,6 +124,22 @@ where
     S: UniversalRead,
     Fs: UniversalReadFs<File = S>,
 {
+    Ok(bitor_deleted_mask_counting(fs, dir, legacy_file, options, deleted)?.0)
+}
+
+/// Same as [`bitor_deleted_mask`], also returning how many bits in `0..deleted.len()`
+/// were set in the persisted build-time mask alone (before OR-ing with runtime deletions).
+pub(super) fn bitor_deleted_mask_counting<S, Fs>(
+    fs: &Fs,
+    dir: &Path,
+    legacy_file: &str,
+    options: OpenOptions,
+    deleted: &mut BitVec,
+) -> OperationResult<(bool, usize)>
+where
+    S: UniversalRead,
+    Fs: UniversalReadFs<File = S>,
+{
     let compact = StoredBitmask::<S>::open(fs, deleted_mask_path(dir), options, Default::default())
         .ok_not_found()?;
 
@@ -132,19 +148,30 @@ where
             StoredBitSlice::<S>::open(fs, dir.join(legacy_file), options, Default::default())?;
         // The legacy file is padded up to whole u64 words; the padding bits are
         // always clear, so OR-ing the full slice is harmless.
-        deleted.bitor_assign(legacy.read_all()?.as_ref());
-        return Ok(false);
+        let bits = legacy.read_all()?;
+        let bits_slice = bits.as_ref();
+        let persisted_ones = bits_slice[..deleted.len().min(bits_slice.len())].count_ones();
+        deleted.bitor_assign(bits_slice);
+        return Ok((false, persisted_ones));
     };
 
-    match mask.read()? {
-        BitmaskContent::Dense(bits) => deleted.bitor_assign(bits.as_ref()),
+    let persisted_ones = match mask.read()? {
+        BitmaskContent::Dense(bits) => {
+            let bits_slice = bits.as_ref();
+            let ones = bits_slice[..deleted.len().min(bits_slice.len())].count_ones();
+            deleted.bitor_assign(bits_slice);
+            ones
+        }
         BitmaskContent::Ones(ones) => {
+            let mut count = 0usize;
             for idx in ones {
                 let idx = idx as usize;
                 if idx < deleted.len() {
                     deleted.set(idx, true);
+                    count += 1;
                 }
             }
+            count
         }
         BitmaskContent::Zeros(zeros) => {
             // Everything in `0..bit_len` except `zeros` is set: fill the gaps
@@ -152,6 +179,7 @@ where
             // (majority) ones one by one.
             let end = (mask.bit_len() as usize).min(deleted.len());
             let mut cursor = 0usize;
+            let mut zeros_in_range = 0usize;
             for zero in zeros {
                 let zero = zero as usize;
                 if zero >= end {
@@ -159,11 +187,13 @@ where
                 }
                 deleted[cursor..zero].fill(true);
                 cursor = zero + 1;
+                zeros_in_range += 1;
             }
             deleted[cursor..end].fill(true);
+            end - zeros_in_range
         }
-    }
-    Ok(true)
+    };
+    Ok((true, persisted_ones))
 }
 
 /// Schedule background prefetch of whichever mask file exists.

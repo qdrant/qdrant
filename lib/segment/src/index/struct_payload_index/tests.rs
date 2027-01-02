@@ -1327,3 +1327,111 @@ fn same_field_cardinality_respects_single_vs_multi_valued() {
         );
     });
 }
+
+#[test]
+fn on_disk_single_valued_certification_survives_deletions() {
+    use crate::data_types::index::KeywordIndexParams;
+    use crate::types::PayloadSchemaParams;
+
+    let dir = Builder::new().prefix("on_disk_sv_del").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Cosine).unwrap();
+    let colors = ["red", "blue", "green", "yellow"];
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+            "num": (i % 4) as i64,
+            "tags": [format!("a-{}", i % 2), format!("b-{}", i % 2)],
+        }))
+        .unwrap();
+        segment
+            .upsert_point(0, (i as u64).into(), only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        segment
+            .set_full_payload(0, (i as u64).into(), &payload)
+            .unwrap();
+    }
+
+    let on_disk_kw =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    let on_disk_int =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(IntegerIndexParams {
+            lookup: Some(true),
+            range: Some(false),
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    segment
+        .create_field_index(0, &JsonPath::new("kw"), Some(&on_disk_kw))
+        .unwrap();
+    segment
+        .create_field_index(0, &JsonPath::new("num"), Some(&on_disk_int))
+        .unwrap();
+    segment
+        .create_field_index(0, &JsonPath::new("tags"), Some(&on_disk_kw))
+        .unwrap();
+
+    // Delete one green point (id = 2): on-disk `points_count` drops from 400 to 399 while
+    // `total_key_value_pairs` stays 400. Single-value certification must remain valid.
+    segment.delete_point(1, 2u64.into()).unwrap();
+
+    segment.payload_index.borrow().with_view(|payload_index| {
+        let kw_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("red".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("blue".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&kw_filter).unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "on-disk keyword index must remain single-valued after deleting a point: {est:?}"
+        );
+
+        let int_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(0i64),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(1i64),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&int_filter).unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "on-disk int map index must remain single-valued after deleting a point: {est:?}"
+        );
+
+        // Multi-valued on-disk keyword index must still keep independence.
+        let multi_filter = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("a-0".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("b-0".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&multi_filter).unwrap();
+        assert!(
+            est.exp > 0,
+            "multi-valued on-disk index must keep independence: {est:?}"
+        );
+    });
+}

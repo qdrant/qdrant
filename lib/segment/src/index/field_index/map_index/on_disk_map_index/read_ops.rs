@@ -85,6 +85,10 @@ impl<'a, N: MapIndexKey + Key + ?Sized + 'a, S: UniversalRead> MapIndexRead<'a, 
         self.total_key_value_pairs
     }
 
+    fn is_single_valued(&self) -> bool {
+        self.single_valued_at_build && self.get_indexed_points() > 0
+    }
+
     fn get_unique_values_count(&self) -> usize {
         self.storage.value_to_points.keys_count()
     }

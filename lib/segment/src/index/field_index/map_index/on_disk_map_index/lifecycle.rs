@@ -20,7 +20,7 @@ use super::{
 use crate::common::Flusher;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::index::field_index::deleted_mask::{
-    bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
+    bitor_deleted_mask_counting, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
 use crate::index::field_index::file_load::{FileLoad, OpenStage};
 use crate::index::field_index::on_disk_point_to_values::OnDiskPointToValues;
@@ -169,13 +169,16 @@ where
         // (the id-tracker is the source of truth for deletions, and a shorter
         // mask just means it doesn't yet know about those higher offsets).
         deleted.resize(point_to_values.len(), false);
-        let compact_deleted_mask = bitor_deleted_mask(
+        let (compact_deleted_mask, persisted_empty_count) = bitor_deleted_mask_counting(
             fs,
             path,
             DELETED_PATH,
             Self::open_options(Populate::No),
             &mut deleted,
         )?;
+        let build_time_indexed_points = point_to_values.len().saturating_sub(persisted_empty_count);
+        let single_valued_at_build = build_time_indexed_points > 0
+            && config.total_key_value_pairs == build_time_indexed_points;
 
         Ok(Some(Self {
             path: path.to_path_buf(),
@@ -186,6 +189,7 @@ where
                 prefix_index,
             },
             total_key_value_pairs: config.total_key_value_pairs,
+            single_valued_at_build,
             compact_deleted_mask,
             cold: memory.is_cold(),
         }))
@@ -242,6 +246,7 @@ where
             path,
             storage,
             total_key_value_pairs: _,
+            single_valued_at_build: _,
             compact_deleted_mask,
             cold: _,
         } = self;

@@ -35,6 +35,12 @@ pub struct OnDiskMapIndex<N: MapIndexKey + Key + ?Sized, S: UniversalRead = Mmap
     pub(super) path: PathBuf,
     pub(super) storage: Storage<N, S>,
     pub(super) total_key_value_pairs: usize,
+    /// Whether every non-empty point had exactly one indexed value at build time.
+    ///
+    /// Because on-disk indexes only ever mark points deleted afterwards (updating
+    /// `deleted` without decrementing `total_key_value_pairs`), preserving this
+    /// build-time certificate keeps single-value detection valid across deletions.
+    pub(super) single_valued_at_build: bool,
     /// Whether the "no values" mask was read from the compact
     /// `deleted_mask.bin` or the legacy `deleted.bin`.
     pub(super) compact_deleted_mask: bool,

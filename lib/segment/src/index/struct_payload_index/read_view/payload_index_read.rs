@@ -34,7 +34,7 @@ use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{
-    Condition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
+    AnyVariants, Condition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
 };
 use crate::vector_storage::VectorStorageRead;
 
@@ -65,7 +65,25 @@ where
             }
             Ok(false)
         };
-        estimate_filter_with_single_valued(&estimator, &is_single_valued, query, available_points)
+        let sum_exact_values =
+            |key: &JsonPath, values: &AnyVariants| -> OperationResult<Option<usize>> {
+                let Some(indexes) = self.field_indexes.get(key) else {
+                    return Ok(None);
+                };
+                for index in indexes {
+                    if let Some(sum) = index.sum_exact_match_values(values)? {
+                        return Ok(Some(sum));
+                    }
+                }
+                Ok(None)
+            };
+        estimate_filter_with_single_valued(
+            &estimator,
+            &is_single_valued,
+            &sum_exact_values,
+            query,
+            available_points,
+        )
     }
 
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize> {

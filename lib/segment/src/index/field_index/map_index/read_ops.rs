@@ -152,6 +152,24 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     // that every `MapIndexRead<N>` impl — `MapIndex<N>`, `ReadOnlyMapIndex<N, S>`,
     // and the leaf variants — exposes them via the same call syntax.
 
+    /// True if every currently indexed point holds exactly one indexed value.
+    fn is_single_valued(&self) -> bool {
+        let points_count = self.get_indexed_points();
+        points_count > 0 && self.get_values_count() == points_count
+    }
+
+    /// Sum posting counts across `values` using a single batched lookup.
+    fn sum_counts_for_values<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+    ) -> OperationResult<usize> {
+        let mut total = 0usize;
+        self.count_for_values_batch(values, |count| {
+            total = total.saturating_add(count.unwrap_or(0));
+        })?;
+        Ok(total)
+    }
+
     fn get_telemetry_data(&self) -> PayloadIndexTelemetry {
         PayloadIndexTelemetry {
             field_name: None,
@@ -452,6 +470,14 @@ where
         }
     }
 
+    fn is_single_valued(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.is_single_valued(),
+            MapIndex::Immutable(index) => index.is_single_valued(),
+            MapIndex::OnDisk(index) => index.is_single_valued(),
+        }
+    }
+
     fn get_unique_values_count(&self) -> usize {
         match self {
             MapIndex::Mutable(index) => index.get_unique_values_count(),
@@ -598,6 +624,19 @@ where
                 MapIndex::OnDisk(_) => "mmap_map",
             },
         }
+    }
+
+    /// Convenience wrapper around [`MapIndexRead::is_single_valued`].
+    pub fn is_single_valued(&self) -> bool {
+        <Self as MapIndexRead<'_, N>>::is_single_valued(self)
+    }
+
+    /// Convenience wrapper around [`MapIndexRead::sum_counts_for_values`].
+    pub fn sum_counts_for_values<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+    ) -> OperationResult<usize> {
+        <Self as MapIndexRead<'_, N>>::sum_counts_for_values(self, values)
     }
 
     /// Convenience wrapper around [`MapIndexRead::values_count`] for callers
