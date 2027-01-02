@@ -14,7 +14,10 @@ use crate::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::index::hnsw_index::graph_links::{
     GraphLinksFormat, GraphLinksFormatParam, UpperReindexSource,
 };
-use crate::index::hnsw_index::tests::create_graph_layer_builder_fixture;
+use crate::index::hnsw_index::tests::{
+    SecondHopFixture, assert_over_budget, create_graph_layer_builder_fixture,
+    create_over_budget_graph_fixture, create_second_hop_fixture, odd_points_filters,
+};
 use crate::types::Distance;
 use crate::vector_storage::{DEFAULT_STOPPED, RawScorerBuilder};
 
@@ -155,6 +158,242 @@ fn test_batched_search_matches_in_ram_extra_links() {
                 }
             }
         }
+    }
+}
+
+/// A node can hold more matching links than the search takes from it. Which ones it takes must
+/// not depend on the order the filter returns them in.
+#[test]
+fn test_batched_search_ignores_filter_order() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let (vector_holder, graph_layers_builder) =
+        create_over_budget_graph_fixture(1000, 8, DIM, false, DISTANCE, &mut rng);
+    let graph = graph_layers_builder
+        .into_graph_layers(dir.path(), GraphLinksFormatParam::Compressed, true)
+        .unwrap();
+    assert_over_budget(&graph, 1000, 8);
+    let batched = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+
+    let num_points = batched.num_points();
+    let none_deleted = BitVec::repeat(false, num_points);
+    let entry = SearchEntry::Point(
+        batched
+            .entry_points
+            .get_entry_point(|idx| idx % 2 == 1)
+            .unwrap(),
+    );
+    for algorithm in [SearchAlgorithm::Hnsw, SearchAlgorithm::Acorn] {
+        for batch_size in [1, 4, 16] {
+            for _ in 0..50 {
+                let query = random_vector(&mut rng, DIM);
+                let [ordered, reversed] = odd_points_filters(num_points).map(|filter| {
+                    let mut scorer = FilteredScorer::new(
+                        query.clone().into(),
+                        vector_holder.storage(),
+                        vector_holder.quantized_vectors(),
+                        Some(filter),
+                        &none_deleted,
+                    )
+                    .unwrap();
+                    batched
+                        .search(
+                            EF, // All the walk found, not only the best of it
+                            EF,
+                            algorithm,
+                            &mut scorer,
+                            &entry,
+                            batch_size,
+                            &DEFAULT_STOPPED,
+                        )
+                        .unwrap()
+                });
+                assert_eq!(ordered, reversed, "{algorithm:?}, batch_size={batch_size}");
+            }
+        }
+    }
+}
+
+/// Same as [`test_batched_search_ignores_filter_order`], for graphs with inline vectors.
+#[test]
+fn test_batched_with_vectors_ignores_filter_order() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let (vector_holder, graph_layers_builder) =
+        create_over_budget_graph_fixture(1000, 8, DIM, true, DISTANCE, &mut rng);
+    let graph_links_vectors = vector_holder.graph_links_vectors();
+    let graph = graph_layers_builder
+        .into_graph_layers(
+            dir.path(),
+            GraphLinksFormat::CompressedWithVectors
+                .with_param_for_tests(graph_links_vectors.as_ref()),
+            true,
+        )
+        .unwrap();
+    assert_over_budget(&graph, 1000, 8);
+    let batched = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+
+    let num_points = batched.num_points();
+    let none_deleted = BitVec::repeat(false, num_points);
+    let entry = SearchEntry::Point(
+        batched
+            .entry_points
+            .get_entry_point(|idx| idx % 2 == 1)
+            .unwrap(),
+    );
+    for algorithm in [SearchAlgorithm::Hnsw, SearchAlgorithm::Acorn] {
+        for batch_size in [1, 4, 16] {
+            for _ in 0..50 {
+                let query = random_vector(&mut rng, DIM);
+                let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+                let base_scorer = vector_holder
+                    .storage()
+                    .build_raw_scorer(query.clone().into())
+                    .unwrap();
+                let [ordered, reversed] = odd_points_filters(num_points).map(|filter| {
+                    let links_scorer = FilteredScorer::new(
+                        query.clone().into(),
+                        vector_holder.storage(),
+                        vector_holder.quantized_vectors(),
+                        Some(filter),
+                        &none_deleted,
+                    )
+                    .unwrap();
+                    let scorers = GraphWithVectorsScorers {
+                        links: &links_scorer,
+                        links_bytes: &links_scorer.scorer_bytes().unwrap(),
+                        base: base_scorer.scorer_bytes().unwrap(),
+                    };
+                    batched
+                        .search_with_vectors(
+                            EF, // All the walk found, not only the best of it
+                            EF,
+                            algorithm,
+                            scorers,
+                            &entry,
+                            batch_size,
+                            &DEFAULT_STOPPED,
+                        )
+                        .unwrap()
+                });
+                assert_eq!(ordered, reversed, "{algorithm:?}, batch_size={batch_size}");
+            }
+        }
+    }
+}
+
+/// Same as [`test_batched_search_ignores_filter_order`], for the second hop of ACORN.
+#[test]
+fn test_batched_acorn_second_hop_ignores_filter_order() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let SecondHopFixture {
+        vector_holder,
+        graph_layers_builder,
+        entry,
+        expected,
+    } = create_second_hop_fixture(DIM, false, DISTANCE, &mut rng);
+    graph_layers_builder
+        .into_graph_layers(dir.path(), GraphLinksFormatParam::Compressed, true)
+        .unwrap();
+    let graph = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+
+    let num_points = graph.num_points();
+    let none_deleted = BitVec::repeat(false, num_points);
+    let query = random_vector(&mut rng, DIM);
+    let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+    for filter in odd_points_filters(num_points) {
+        let mut scorer = FilteredScorer::new(
+            query.clone().into(),
+            vector_holder.storage(),
+            vector_holder.quantized_vectors(),
+            Some(filter),
+            &none_deleted,
+        )
+        .unwrap();
+        let result = graph
+            .search(
+                num_points,
+                num_points,
+                SearchAlgorithm::Acorn,
+                &mut scorer,
+                &entry,
+                1,
+                &DEFAULT_STOPPED,
+            )
+            .unwrap();
+        let mut found: Vec<_> = result.into_iter().map(|point| point.idx).collect();
+        found.sort_unstable();
+        assert_eq!(found, expected);
+    }
+}
+
+/// Same as [`test_batched_with_vectors_ignores_filter_order`], for the second hop of ACORN.
+#[test]
+fn test_batched_acorn_with_vectors_second_hop_ignores_filter_order() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let SecondHopFixture {
+        vector_holder,
+        graph_layers_builder,
+        entry,
+        expected,
+    } = create_second_hop_fixture(DIM, true, DISTANCE, &mut rng);
+    let graph_links_vectors = vector_holder.graph_links_vectors();
+    graph_layers_builder
+        .into_graph_layers(
+            dir.path(),
+            GraphLinksFormat::CompressedWithVectors
+                .with_param_for_tests(graph_links_vectors.as_ref()),
+            true,
+        )
+        .unwrap();
+    let graph = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+
+    let num_points = graph.num_points();
+    let none_deleted = BitVec::repeat(false, num_points);
+    let query = random_vector(&mut rng, DIM);
+    let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+    let base_scorer = vector_holder
+        .storage()
+        .build_raw_scorer(query.clone().into())
+        .unwrap();
+    for filter in odd_points_filters(num_points) {
+        let links_scorer = FilteredScorer::new(
+            query.clone().into(),
+            vector_holder.storage(),
+            vector_holder.quantized_vectors(),
+            Some(filter),
+            &none_deleted,
+        )
+        .unwrap();
+        let scorers = GraphWithVectorsScorers {
+            links: &links_scorer,
+            links_bytes: &links_scorer.scorer_bytes().unwrap(),
+            base: base_scorer.scorer_bytes().unwrap(),
+        };
+        let result = graph
+            .search_with_vectors(
+                num_points,
+                num_points,
+                SearchAlgorithm::Acorn,
+                scorers,
+                &entry,
+                1,
+                &DEFAULT_STOPPED,
+            )
+            .unwrap();
+        let mut found: Vec<_> = result.into_iter().map(|point| point.idx).collect();
+        found.sort_unstable();
+        assert_eq!(found, expected);
     }
 }
 

@@ -9,7 +9,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use common::universal_io::UniversalRead;
 
 use super::GraphLayersBatched;
-use super::helpers::{Link, admit_matches, pop_batch};
+use super::helpers::{Link, SourceLink, admit_matches, pop_batch};
 use crate::common::operation_error::{OperationResult, check_process_stopped};
 use crate::index::hnsw_index::graph_layers::evenly_spaced;
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
@@ -64,7 +64,8 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
         }
 
         let mut hop1_links = Vec::with_capacity(2 * capacity);
-        let mut unchecked_links = Vec::with_capacity(2 * capacity);
+        let mut unchecked_hop1 = Vec::with_capacity(2 * capacity);
+        let mut unchecked_hop2 = Vec::with_capacity(2 * capacity);
         let mut to_score = Vec::with_capacity(capacity);
         let mut to_explore = Vec::with_capacity(capacity);
         let mut tail_bridges = Vec::new();
@@ -77,14 +78,14 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
             arena.reset();
             hop1_links.clear();
-            unchecked_links.clear();
+            unchecked_hop1.clear();
 
             // Collect 1-hop neighbors (direct neighbors)
             self.links
                 .links(arena, &batch, level, |source_idx, links_iter| {
                     for (dest_idx, hop1) in links_iter.enumerate() {
                         if !hop1_visited_list.check_and_update_visited(hop1) {
-                            unchecked_links.push(Link {
+                            unchecked_hop1.push(Link {
                                 id: hop1,
                                 position: hop1_links.len() as u32,
                             });
@@ -100,11 +101,11 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
             // Split 1-hop neighbors into matches and non-matches.
             let n = points_scorer.filters().check_batched(
-                &mut unchecked_links,
+                &mut unchecked_hop1,
                 Select::Matches,
                 Rest::Discard,
             )?;
-            for link in &unchecked_links[..n] {
+            for link in &unchecked_hop1[..n] {
                 hop1_links[link.position as usize].is_match = true;
             }
 
@@ -149,31 +150,39 @@ impl<S: UniversalRead> GraphLayersBatched<S> {
 
             // Collect 2-hop neighbors (neighbors of neighbors)
             if !to_explore.is_empty() {
-                unchecked_links.clear();
+                unchecked_hop2.clear();
                 self.links
                     .links(arena, &to_explore, level, |position, links_iter| {
-                        let position = position as u32;
+                        let source = position as u32;
                         for hop2 in links_iter {
                             if !hop1_visited_list.check(hop2)
                                 && !hop2_visited_list.check_and_update_visited(hop2)
                             {
-                                unchecked_links.push(Link { id: hop2, position });
+                                unchecked_hop2.push(SourceLink {
+                                    id: hop2,
+                                    source,
+                                    rank: unchecked_hop2.len() as u32,
+                                });
                             }
                         }
                     })?;
 
                 let n = points_scorer.filters().check_batched(
-                    &mut unchecked_links,
+                    &mut unchecked_hop2,
                     Select::Matches,
                     Rest::Discard,
                 )?;
-                let (matches, _) = unchecked_links.split_at(n);
-
-                let quotas = arena.alloc_slice_fill_with(to_explore.len(), |_| hop2_limit);
-                admit_matches(matches, quotas, &mut hop2_visited_list, |id| {
-                    hop1_visited_list.check_and_update_visited(id);
-                    to_score.push(id);
-                });
+                admit_matches(
+                    arena,
+                    &mut unchecked_hop2[..n],
+                    to_explore.len(),
+                    hop2_limit,
+                    &mut hop2_visited_list,
+                    |id| {
+                        hop1_visited_list.check_and_update_visited(id);
+                        to_score.push(id);
+                    },
+                );
             }
 
             points_scorer
