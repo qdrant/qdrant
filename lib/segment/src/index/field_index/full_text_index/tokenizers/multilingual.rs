@@ -46,7 +46,7 @@ impl MultilingualTokenizer {
         for token in charabia_token_iter(input) {
             let lemma = token.lemma;
 
-            if lemma.chars().all(|char| !char.is_alphabetic()) {
+            if lemma.chars().all(|char| !char.is_alphanumeric()) {
                 // Skip tokens that are not alphanumeric.
                 continue;
             }
@@ -171,6 +171,21 @@ mod test {
             "日本語のテキストです。Qdrantのコードで単体テストで使用されています。",
             "日本|語|の|テキスト|です|Qdrant|の|コード|で|単体|テスト|で|使用|さ|れ|て|い|ます",
         );
+    }
+
+    #[test]
+    fn test_multilingual_tokenization_keeps_numbers() {
+        // Latin
+        assert_tokenization("iPhone 15, 256 GB", "iphone|15|256|gb");
+        // Cyrillic
+        assert_tokenization("Версия 2024", "версия|2024");
+        // Chinese
+        assert_tokenization("型号 2024", "型号|2024");
+        // Japanese
+        assert_tokenization("これは 2024 のテストです", "これ|は|2024|の|テスト|です");
+        assert_tokenization("2024年10月のテスト2", "2024|年|10|月|の|テスト|2");
+        // Without any letters, and punctuation is still skipped
+        assert_tokenization("- 2024 ... !", "2024");
     }
 
     #[test]

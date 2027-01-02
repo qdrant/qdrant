@@ -891,6 +891,55 @@ fn test_unseen_token_estimation_is_primary() {
     }
 }
 
+/// Numbers are part of the text: a query has to require them, like any other word.
+#[test]
+fn test_multilingual_tokenizer_matches_numbers() {
+    let temp_dir = Builder::new().prefix("test_dir").tempdir().unwrap();
+    let config = TextIndexParams {
+        tokenizer: TokenizerType::Multilingual,
+        phrase_matching: Some(true),
+        ..TextIndexParams::default()
+    };
+
+    let mut index = FullTextIndex::new_gridstore(temp_dir.path().to_path_buf(), config, true)
+        .unwrap()
+        .unwrap();
+
+    let _scope = ambient::test_guard();
+
+    for (i, text) in [
+        "iPhone 14",
+        "iPhone 15",
+        "型号 2024",
+        "これは 2024 のテストです",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        index
+            .add_many(i as PointOffsetType, vec![text.to_string()])
+            .unwrap();
+    }
+
+    let cases = [
+        (Match::new_text("iphone"), vec![0, 1]),
+        (Match::new_text("iphone 15"), vec![1]),
+        (Match::new_text("2024"), vec![2, 3]),
+        (
+            Match::Phrase(MatchPhrase {
+                phrase: "iphone 14".into(),
+            }),
+            vec![0],
+        ),
+    ];
+
+    for (r#match, expected) in cases {
+        let condition = FieldCondition::new_match("title".try_into().unwrap(), r#match);
+        let matched: Vec<_> = index.filter(&condition).unwrap().unwrap().collect();
+        assert_eq!(matched, expected, "{condition:?}");
+    }
+}
+
 /// An object store opens a file without checking that it exists. An index
 /// without the length sidecar must still open over one when nothing
 /// preopened it, as on a config reload.

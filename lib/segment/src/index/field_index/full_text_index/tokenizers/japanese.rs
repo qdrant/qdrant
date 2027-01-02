@@ -49,26 +49,49 @@ impl JapaneseTokenizer {
 
         self.predictor.predict(&mut s);
 
+        // Run the same pipeline as the charabia branch, so that
+        // `ascii_folding`, `lowercase`, `stopwords`, `stemmer` and the
+        // `min_token_len` / `max_token_len` bounds all apply. Checking
+        // stopwords here instead would compare them against the raw
+        // surface, before lowercasing, so a capitalised stopword would
+        // survive.
+        let mut emit = |surface: String| {
+            if let Some(token) = tokens_processor.process_token_cow(Cow::Owned(surface), true) {
+                cb(token);
+            }
+        };
+
+        // The model splits numbers between digits, and not always in the same place. Join them
+        // back, so that a number is the same token here and in the charabia branch.
+        let mut number = String::new();
+
         // TODO(multilingual): Implement similar method to `iter_tokens()` that allows returning borrowed Cows instead of needlessly cloning here.
         for i in s.iter_tokens() {
-            // Clone up front: `iter_tokens()` borrows from `s`, so the surface
-            // cannot outlive this loop iteration.
-            let surface: Cow<'a, str> = Cow::Owned(i.surface().to_string());
+            let surface = i.surface();
+
+            if surface
+                .chars()
+                .all(|char| char.is_numeric() && !char.is_alphabetic())
+            {
+                number.push_str(surface);
+                continue;
+            }
+            if !number.is_empty() {
+                emit(std::mem::take(&mut number));
+            }
 
             // Skip if all characters are not alphanumeric.
-            if surface.chars().all(|char| !char.is_alphabetic()) {
+            if surface.chars().all(|char| !char.is_alphanumeric()) {
                 continue;
             }
 
-            // Run the same pipeline as the charabia branch, so that
-            // `ascii_folding`, `lowercase`, `stopwords`, `stemmer` and the
-            // `min_token_len` / `max_token_len` bounds all apply. Checking
-            // stopwords here instead would compare them against the raw
-            // surface, before lowercasing, so a capitalised stopword would
-            // survive.
-            if let Some(surface) = tokens_processor.process_token_cow(surface, true) {
-                cb(surface);
-            }
+            // Clone: `iter_tokens()` borrows from `s`, so the surface cannot
+            // outlive this loop iteration.
+            emit(surface.to_string());
+        }
+
+        if !number.is_empty() {
+            emit(number);
         }
     }
 }
