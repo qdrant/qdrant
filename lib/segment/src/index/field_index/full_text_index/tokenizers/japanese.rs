@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use vaporetto::{Model, Predictor, Sentence};
 
 use super::TokensProcessor;
+use super::multilingual::charabia_token_iter;
 
 /// Vaporetto prediction model. Source: https://github.com/daac-tools/vaporetto/releases/tag/v0.7.0
 const MODEL: &[u8] = include_bytes!(concat!(
@@ -49,27 +50,56 @@ impl JapaneseTokenizer {
 
         self.predictor.predict(&mut s);
 
+        // Run the same pipeline as the charabia branch, so that
+        // `ascii_folding`, `lowercase`, `stopwords`, `stemmer` and the
+        // `min_token_len` / `max_token_len` bounds all apply. Checking
+        // stopwords here instead would compare them against the raw
+        // surface, before lowercasing, so a capitalised stopword would
+        // survive.
+        let mut emit = |surface: String| {
+            if let Some(token) = tokens_processor.process_token_cow(Cow::Owned(surface), true) {
+                cb(token);
+            }
+        };
+
+        // The model splits numbers between digits, and not always in the same place. Join them
+        // back and normalize them (e.g. full-width digits), so that a number is the same token
+        // here and in the charabia branch, which a query with only a number takes.
+        let mut number = String::new();
+        let emit_number = |number: &mut String, emit: &mut dyn FnMut(String)| {
+            if number.is_empty() {
+                return;
+            }
+            for token in charabia_token_iter(number) {
+                emit(token.lemma.into_owned());
+            }
+            number.clear();
+        };
+
         // TODO(multilingual): Implement similar method to `iter_tokens()` that allows returning borrowed Cows instead of needlessly cloning here.
         for i in s.iter_tokens() {
-            // Clone up front: `iter_tokens()` borrows from `s`, so the surface
-            // cannot outlive this loop iteration.
-            let surface: Cow<'a, str> = Cow::Owned(i.surface().to_string());
+            let surface = i.surface();
+
+            if surface
+                .chars()
+                .all(|char| char.is_numeric() && !char.is_alphabetic())
+            {
+                number.push_str(surface);
+                continue;
+            }
+            emit_number(&mut number, &mut emit);
 
             // Skip if all characters are not alphanumeric.
-            if surface.chars().all(|char| !char.is_alphabetic()) {
+            if surface.chars().all(|char| !char.is_alphanumeric()) {
                 continue;
             }
 
-            // Run the same pipeline as the charabia branch, so that
-            // `ascii_folding`, `lowercase`, `stopwords`, `stemmer` and the
-            // `min_token_len` / `max_token_len` bounds all apply. Checking
-            // stopwords here instead would compare them against the raw
-            // surface, before lowercasing, so a capitalised stopword would
-            // survive.
-            if let Some(surface) = tokens_processor.process_token_cow(surface, true) {
-                cb(surface);
-            }
+            // Clone: `iter_tokens()` borrows from `s`, so the surface cannot
+            // outlive this loop iteration.
+            emit(surface.to_string());
         }
+
+        emit_number(&mut number, &mut emit);
     }
 }
 
