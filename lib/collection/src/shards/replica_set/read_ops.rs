@@ -185,22 +185,31 @@ impl ShardReplicaSet {
                             .is_some_and(|peers| !peers.contains(&peer_id));
                     let empty_probe = Arc::clone(&empty_probe);
                     async move {
-                        if needs_compat_probe
-                            && shard
+                        let search_timeout = if needs_compat_probe {
+                            let probe_timeout = remaining_read_timeout(
+                                timeout,
+                                start,
+                                "collect_idf_statistics",
+                            )?;
+                            if shard
                                 .collect_idf_statistics(
                                     empty_probe,
                                     &search_runtime,
-                                    remaining_timeout,
+                                    probe_timeout,
                                 )
                                 .await?
                                 .is_none()
-                        {
-                            return Err(CollectionError::service_error(format!(
-                                "Peer {peer_id} does not support aligned IDF statistics"
-                            )));
-                        }
+                            {
+                                return Err(CollectionError::service_error(format!(
+                                    "Peer {peer_id} does not support aligned IDF statistics"
+                                )));
+                            }
+                            remaining_read_timeout(timeout, start, "core_search")?
+                        } else {
+                            remaining_timeout
+                        };
                         shard
-                            .core_search(request, &search_runtime, remaining_timeout, idf_stats)
+                            .core_search(request, &search_runtime, search_timeout, idf_stats)
                             .await
                     }
                     .boxed()
@@ -446,22 +455,31 @@ impl ShardReplicaSet {
                             .is_some_and(|peers| !peers.contains(&peer_id));
                     let empty_probe = Arc::clone(&empty_probe);
                     async move {
-                        if needs_compat_probe
-                            && shard
+                        let search_timeout = if needs_compat_probe {
+                            let probe_timeout = remaining_read_timeout(
+                                timeout,
+                                start,
+                                "collect_idf_statistics",
+                            )?;
+                            if shard
                                 .collect_idf_statistics(
                                     empty_probe,
                                     &search_runtime,
-                                    remaining_timeout,
+                                    probe_timeout,
                                 )
                                 .await?
                                 .is_none()
-                        {
-                            return Err(CollectionError::service_error(format!(
-                                "Peer {peer_id} does not support aligned IDF statistics"
-                            )));
-                        }
+                            {
+                                return Err(CollectionError::service_error(format!(
+                                    "Peer {peer_id} does not support aligned IDF statistics"
+                                )));
+                            }
+                            remaining_read_timeout(timeout, start, "query_batch")?
+                        } else {
+                            remaining_timeout
+                        };
                         shard
-                            .query_batch(requests, &search_runtime, remaining_timeout, idf_stats)
+                            .query_batch(requests, &search_runtime, search_timeout, idf_stats)
                             .await
                     }
                     .boxed()
@@ -822,8 +840,10 @@ mod idf_consistency_tests {
         shard: Arc<LocalShard>,
         search_runtime: AdaptiveSearchHandle,
         collect_idf_calls: Arc<AtomicUsize>,
+        empty_probe_calls: Arc<AtomicUsize>,
         search_with_idf_calls: Arc<AtomicUsize>,
         reject_collect_idf_unimplemented: Arc<AtomicBool>,
+        collect_idf_delay: Option<Duration>,
         query_delay: Option<Duration>,
     }
 
@@ -1076,6 +1096,11 @@ mod idf_consistency_tests {
                 .map(query_idf_stats_from_proto)
                 .transpose()?
                 .unwrap_or_default();
+            if query_idf.is_empty() {
+                self.empty_probe_calls.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(delay) = self.collect_idf_delay {
+                tokio::time::sleep(delay).await;
+            }
             let stats = self
                 .shard
                 .collect_idf_statistics(
@@ -1229,8 +1254,10 @@ mod idf_consistency_tests {
             shard: Arc::clone(&remote_local_shard),
             search_runtime: search_runtime.clone(),
             collect_idf_calls: Arc::clone(&collect_idf_calls),
+            empty_probe_calls: Arc::new(AtomicUsize::new(0)),
             search_with_idf_calls: Arc::new(AtomicUsize::new(0)),
             reject_collect_idf_unimplemented: Arc::clone(&reject_unimplemented),
+            collect_idf_delay: None,
             query_delay: None,
         };
 
@@ -1637,8 +1664,10 @@ mod idf_consistency_tests {
                     shard,
                     search_runtime,
                     collect_idf_calls: Arc::new(AtomicUsize::new(0)),
+                    empty_probe_calls: Arc::new(AtomicUsize::new(0)),
                     search_with_idf_calls: Arc::clone(&search_with_idf_calls),
                     reject_collect_idf_unimplemented: Arc::new(AtomicBool::new(is_old_peer)),
+                    collect_idf_delay: None,
                     query_delay: None,
                 };
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1728,30 +1757,75 @@ mod idf_consistency_tests {
         }]);
 
         let factor2 = Some(ReadConsistency::Factor(2));
-        for run in 0..20 {
-            let b_before = b_with_idf.load(Ordering::SeqCst);
-            let res = replica_set
-                .query_batch(Arc::clone(&shard_query), factor2, None, false, None)
-                .measured(AmbientContext::new())
-                .await
-                .unwrap();
-            assert_eq!(
-                c_with_idf.load(Ordering::SeqCst),
-                0,
-                "run {run}: older peer C must never receive aligned idf_stats"
-            );
-            if b_with_idf.load(Ordering::SeqCst) > b_before {
-                let ids: Vec<_> = res[0][0].iter().map(|p| p.id).collect();
-                assert_eq!(
-                    ids,
-                    vec![1.into(), 2.into(), 3.into()],
-                    "run {run}: aligned A+B read must return all 3 points"
-                );
-            }
-        }
-        assert!(
-            b_with_idf.load(Ordering::SeqCst) > 0,
-            "expected at least one aligned A+B factor-2 execution"
+
+        // Deterministically select A+B (both ranked ahead of C) and verify that the aligned
+        // factor-2 read runs on B with aligned IDF and returns all 3 points.
+        let ab_token = (0u64..)
+            .map(RoutingToken::from_seed)
+            .find(|token| {
+                token.peer_key(PEER_A) < token.peer_key(PEER_C)
+                    && token.peer_key(PEER_B) < token.peer_key(PEER_C)
+            })
+            .unwrap();
+        let b_before = b_with_idf.load(Ordering::SeqCst);
+        let res = replica_set
+            .query_batch(
+                Arc::clone(&shard_query),
+                factor2,
+                Some(ab_token),
+                false,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            b_with_idf.load(Ordering::SeqCst),
+            b_before + 1,
+            "deterministic A+B factor-2 read must send aligned idf_stats to B"
+        );
+        assert_eq!(
+            c_with_idf.load(Ordering::SeqCst),
+            0,
+            "older peer C must never receive aligned idf_stats"
+        );
+        let ids: Vec<_> = res[0][0].iter().map(|p| p.id).collect();
+        assert_eq!(
+            ids,
+            vec![1.into(), 2.into(), 3.into()],
+            "aligned A+B factor-2 read must return all 3 points"
+        );
+
+        // Deterministically select A+C (both ranked ahead of B) and verify older peer C falls
+        // back to unaligned execution without receiving aligned IDF.
+        let ac_token = (0u64..)
+            .map(RoutingToken::from_seed)
+            .find(|token| {
+                token.peer_key(PEER_A) < token.peer_key(PEER_B)
+                    && token.peer_key(PEER_C) < token.peer_key(PEER_B)
+            })
+            .unwrap();
+        let b_before = b_with_idf.load(Ordering::SeqCst);
+        replica_set
+            .query_batch(
+                Arc::clone(&shard_query),
+                factor2,
+                Some(ac_token),
+                false,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            b_with_idf.load(Ordering::SeqCst),
+            b_before,
+            "A+C factor-2 read should fall back to unaligned execution"
+        );
+        assert_eq!(
+            c_with_idf.load(Ordering::SeqCst),
+            0,
+            "older peer C must never receive aligned idf_stats"
         );
 
         replica_set.stop_gracefully().await;
@@ -1834,15 +1908,21 @@ mod idf_consistency_tests {
             .await
             .unwrap();
 
-        let spawn_peer = |shard: Arc<LocalShard>, query_delay: Option<Duration>| {
+        let spawn_peer = |shard: Arc<LocalShard>,
+                          collect_idf_delay: Option<Duration>,
+                          query_delay: Option<Duration>| {
             let search_runtime = search_runtime.clone();
             async move {
+                let empty_probe_calls = Arc::new(AtomicUsize::new(0));
+                let search_with_idf_calls = Arc::new(AtomicUsize::new(0));
                 let server = LocalShardGrpcServer {
                     shard,
                     search_runtime,
                     collect_idf_calls: Arc::new(AtomicUsize::new(0)),
-                    search_with_idf_calls: Arc::new(AtomicUsize::new(0)),
+                    empty_probe_calls: Arc::clone(&empty_probe_calls),
+                    search_with_idf_calls: Arc::clone(&search_with_idf_calls),
                     reject_collect_idf_unimplemented: Arc::new(AtomicBool::new(false)),
+                    collect_idf_delay,
                     query_delay,
                 };
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1854,14 +1934,21 @@ mod idf_consistency_tests {
                         .serve_with_incoming(TcpIncoming::from(listener)),
                 ));
                 let uri: tonic::transport::Uri = format!("http://{addr}").parse().unwrap();
-                (uri, handle)
+                (uri, empty_probe_calls, search_with_idf_calls, handle)
             }
         };
 
-        // B answers CollectIdfStatistics quickly, but stalls on query_batch well past our 1s timeout.
-        let (uri_b, _handle_b) =
-            spawn_peer(Arc::clone(&shard_b), Some(Duration::from_secs(5))).await;
-        let (uri_c, _handle_c) = spawn_peer(Arc::clone(&shard_c), None).await;
+        // B answers CollectIdfStatistics quickly, while C delays non-empty stats collection so
+        // A+B deterministically supply alignment statistics and C remains a spare replica.
+        // B then stalls on query_batch well past our 1s timeout.
+        let (uri_b, _b_empty_probes, _b_with_idf, _handle_b) =
+            spawn_peer(Arc::clone(&shard_b), None, Some(Duration::from_secs(5))).await;
+        let (uri_c, c_empty_probes, c_with_idf, _handle_c) = spawn_peer(
+            Arc::clone(&shard_c),
+            Some(Duration::from_millis(200)),
+            None,
+        )
+        .await;
 
         let channel_service = ChannelService::default();
         {
@@ -1948,6 +2035,16 @@ mod idf_consistency_tests {
             .expect("hedging to spare replica C must complete before timeout");
         let ids: Vec<_> = res[0][0].iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![1.into(), 2.into(), 3.into()]);
+        assert_eq!(
+            c_empty_probes.load(Ordering::SeqCst),
+            1,
+            "spare replica C must receive an empty compatibility probe before aligned search"
+        );
+        assert_eq!(
+            c_with_idf.load(Ordering::SeqCst),
+            1,
+            "spare replica C must execute the aligned search"
+        );
 
         replica_set.stop_gracefully().await;
     }
