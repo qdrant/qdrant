@@ -1,10 +1,10 @@
 use std::str::FromStr;
 
 use nom::branch::alt;
-use nom::bytes::complete::tag;
-use nom::character::complete::{char, digit1, none_of, satisfy};
+use nom::bytes::complete::{tag, take_while, take_while1};
+use nom::character::complete::{char, digit1};
 use nom::combinator::{all_consuming, map_res, recognize};
-use nom::multi::{many0, many1};
+use nom::multi::many0;
 use nom::sequence::{delimited, preceded};
 use nom::{IResult, Parser};
 
@@ -40,17 +40,14 @@ fn json_path(input: &str) -> IResult<&str, JsonPath> {
 }
 
 fn raw_str(input: &str) -> IResult<&str, &str> {
-    recognize(many1(
-        satisfy(|c: char| c.is_alphanumeric() || c == '_' || c == '-').map(|_: char| ()),
-    ))
-    .parse(input)
+    take_while1(|c: char| c.is_alphanumeric() || c == '_' || c == '-').parse(input)
 }
 
 fn quoted_str(input: &str) -> IResult<&str, String> {
     let (input, _) = char('"')(input)?;
-    let (input, rest) = many0(none_of("\\\"")).parse(input)?;
+    let (input, rest) = take_while(|c: char| c != '\\' && c != '"').parse(input)?;
     let (input, _) = char('"')(input)?;
-    Ok((input, rest.iter().collect()))
+    Ok((input, rest.to_string()))
 }
 
 fn number(input: &str) -> IResult<&str, usize> {
