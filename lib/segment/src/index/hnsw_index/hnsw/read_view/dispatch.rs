@@ -1,3 +1,4 @@
+use common::bitvec::BitSliceExt as _;
 use common::condition_checker::ConditionChecker;
 use common::types::ScoredPointOffset;
 use common::universal_io::UniversalRead;
@@ -68,10 +69,24 @@ where
                 // Because an HNSW graph is built, we'd normally always assume to search the graph.
                 // But because a lot of points may be deleted in this graph, it may just be faster
                 // to do a plain search instead.
+                let has_live_entry_point = || {
+                    let deleted_points = query_context
+                        .deleted_points()
+                        .unwrap_or_else(|| self.id_tracker.deleted_point_bitslice());
+                    self.graph
+                        .entry_points()
+                        .get_entry_point(|point_id| {
+                            !deleted_points.get_bit(point_id as usize).unwrap_or(false)
+                                && !self.vector_storage.is_deleted_vector(point_id)
+                        })
+                        .is_some()
+                };
+
                 let plain_search = exact
                     || is_hnsw_disabled
                     || self.vector_storage.available_vector_count()
-                        < self.config.full_scan_threshold;
+                        < self.config.full_scan_threshold
+                    || !has_live_entry_point();
 
                 // Do plain or graph search
                 if plain_search {

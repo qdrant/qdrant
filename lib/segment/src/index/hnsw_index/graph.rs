@@ -308,7 +308,7 @@ impl<S: UniversalRead> HnswGraph<S> {
         }
     }
 
-    fn entry_points(&self) -> &EntryPoints {
+    pub(crate) fn entry_points(&self) -> &EntryPoints {
         match self {
             HnswGraph::Direct(graph) => &graph.entry_points,
             HnswGraph::Batched(graph) => &graph.entry_points,

@@ -1,4 +1,5 @@
 mod test_compact_graph_layer;
+mod test_deleted_entry_points;
 mod test_graph_connectivity;
 mod test_heal_payload_links;
 mod test_main_graph_over_budget;
