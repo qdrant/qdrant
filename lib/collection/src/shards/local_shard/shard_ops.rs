@@ -559,6 +559,8 @@ impl ShardOperation for LocalShard {
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
     ) -> CollectionResult<Option<QueryIdfStats>> {
+        self.check_read_rate_limiter_available("collect_idf_statistics", || BASE_COST)
+            .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
         let stats = self
             .collect_local_idf_statistics(

@@ -17,9 +17,12 @@ use super::ShardReplicaSet;
 use crate::operations::consistency_params::ReadConsistency;
 use crate::operations::routing::RoutingToken;
 use crate::operations::types::*;
+use crate::operations::universal_query::planned_query::PlannedQuery;
 use crate::operations::universal_query::shard_query::{
     MmrInternal, ScoringQuery, ShardPrefetch, ShardQueryRequest, ShardQueryResponse,
 };
+use crate::operations::verification::operation_rate_cost::BASE_COST;
+use crate::shards::shard::{PeerId, Shard};
 
 impl ShardReplicaSet {
     pub async fn scroll_by(
@@ -140,12 +143,17 @@ impl ShardReplicaSet {
         let (required_replicas, condition) =
             self.resolve_read_consistency_plan(read_consistency, &remotes)?;
 
+        let mut aligned_peers: Option<Vec<PeerId>> = None;
         if idf_stats.is_none() && required_replicas > 1 {
             let template = self.build_core_search_idf_template(&request).await;
             if !template.is_empty() {
+                self.check_local_read_rate_admission("core_search", || {
+                    request.searches.iter().map(|s| s.search_rate_cost()).sum()
+                })
+                .await?;
                 let align_timeout =
                     remaining_read_timeout(timeout, start, "collect_idf_statistics")?;
-                idf_stats = self
+                if let Some((merged_idf, peers)) = self
                     .align_idf_statistics(
                         template,
                         required_replicas,
@@ -153,29 +161,65 @@ impl ShardReplicaSet {
                         align_timeout,
                         &remotes,
                     )
-                    .await?;
+                    .await?
+                {
+                    idf_stats = Some(merged_idf);
+                    aligned_peers = Some(peers);
+                }
             }
         }
         let remaining_timeout = remaining_read_timeout(timeout, start, "core_search")?;
 
-        self.execute_and_resolve_with_plan(
-            |shard| {
-                let request = Arc::clone(&request);
-                let idf_stats = idf_stats.clone();
-                let search_runtime = self.search_runtime.clone();
-                async move {
-                    shard
-                        .core_search(request, &search_runtime, remaining_timeout, idf_stats)
-                        .await
-                }
-                .boxed()
-            },
-            required_replicas,
-            condition,
-            routing_token,
-            remotes,
-        )
-        .await
+        let result = self
+            .execute_and_resolve_with_plan(
+                |shard| {
+                    let request = Arc::clone(&request);
+                    let idf_stats = idf_stats.clone();
+                    let search_runtime = self.search_runtime.clone();
+                    async move {
+                        shard
+                            .core_search(request, &search_runtime, remaining_timeout, idf_stats)
+                            .await
+                    }
+                    .boxed()
+                },
+                required_replicas,
+                condition,
+                routing_token,
+                &remotes,
+                aligned_peers.as_deref(),
+            )
+            .await;
+
+        match result {
+            Err(err)
+                if err.is_transient()
+                    && aligned_peers
+                        .as_ref()
+                        .is_some_and(|peers| self.readable_peers_count(&remotes) > peers.len()) =>
+            {
+                let fallback_timeout = remaining_read_timeout(timeout, start, "core_search")?;
+                self.execute_and_resolve_with_plan(
+                    |shard| {
+                        let request = Arc::clone(&request);
+                        let search_runtime = self.search_runtime.clone();
+                        async move {
+                            shard
+                                .core_search(request, &search_runtime, fallback_timeout, None)
+                                .await
+                        }
+                        .boxed()
+                    },
+                    required_replicas,
+                    condition,
+                    routing_token,
+                    &remotes,
+                    None,
+                )
+                .await
+            }
+            other => other,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -328,12 +372,27 @@ impl ShardReplicaSet {
         let (required_replicas, condition) =
             self.resolve_read_consistency_plan(read_consistency, &remotes)?;
 
+        let mut aligned_peers: Option<Vec<PeerId>> = None;
         if idf_stats.is_none() && required_replicas > 1 {
             let template = self.build_query_batch_idf_template(&requests).await;
             if !template.is_empty() {
+                self.check_local_read_rate_admission("query_batch", || {
+                    PlannedQuery::try_from(requests.as_ref().to_owned())
+                        .map(|planned| {
+                            planned
+                                .searches
+                                .iter()
+                                .map(|s| s.search_rate_cost())
+                                .chain(planned.scrolls.iter().map(|s| s.scroll_rate_cost()))
+                                .chain(planned.texts.iter().map(|t| t.text_rate_cost()))
+                                .sum()
+                        })
+                        .unwrap_or(BASE_COST)
+                })
+                .await?;
                 let align_timeout =
                     remaining_read_timeout(timeout, start, "collect_idf_statistics")?;
-                idf_stats = self
+                if let Some((merged_idf, peers)) = self
                     .align_idf_statistics(
                         template,
                         required_replicas,
@@ -341,29 +400,65 @@ impl ShardReplicaSet {
                         align_timeout,
                         &remotes,
                     )
-                    .await?;
+                    .await?
+                {
+                    idf_stats = Some(merged_idf);
+                    aligned_peers = Some(peers);
+                }
             }
         }
         let remaining_timeout = remaining_read_timeout(timeout, start, "query_batch")?;
 
-        self.execute_and_resolve_with_plan(
-            |shard| {
-                let requests = Arc::clone(&requests);
-                let idf_stats = idf_stats.clone();
-                let search_runtime = self.search_runtime.clone();
-                async move {
-                    shard
-                        .query_batch(requests, &search_runtime, remaining_timeout, idf_stats)
-                        .await
-                }
-                .boxed()
-            },
-            required_replicas,
-            condition,
-            routing_token,
-            remotes,
-        )
-        .await
+        let result = self
+            .execute_and_resolve_with_plan(
+                |shard| {
+                    let requests = Arc::clone(&requests);
+                    let idf_stats = idf_stats.clone();
+                    let search_runtime = self.search_runtime.clone();
+                    async move {
+                        shard
+                            .query_batch(requests, &search_runtime, remaining_timeout, idf_stats)
+                            .await
+                    }
+                    .boxed()
+                },
+                required_replicas,
+                condition,
+                routing_token,
+                &remotes,
+                aligned_peers.as_deref(),
+            )
+            .await;
+
+        match result {
+            Err(err)
+                if err.is_transient()
+                    && aligned_peers
+                        .as_ref()
+                        .is_some_and(|peers| self.readable_peers_count(&remotes) > peers.len()) =>
+            {
+                let fallback_timeout = remaining_read_timeout(timeout, start, "query_batch")?;
+                self.execute_and_resolve_with_plan(
+                    |shard| {
+                        let requests = Arc::clone(&requests);
+                        let search_runtime = self.search_runtime.clone();
+                        async move {
+                            shard
+                                .query_batch(requests, &search_runtime, fallback_timeout, None)
+                                .await
+                        }
+                        .boxed()
+                    },
+                    required_replicas,
+                    condition,
+                    routing_token,
+                    &remotes,
+                    None,
+                )
+                .await
+            }
+            other => other,
+        }
     }
 
     /// Collect local IDF statistics on this peer's local shard (used by internal gRPC handler).
@@ -447,6 +542,36 @@ impl ShardReplicaSet {
         idf_stats
     }
 
+    fn readable_peers_count(&self, remotes: &[crate::shards::remote_shard::RemoteShard]) -> usize {
+        usize::from(self.peer_is_readable(self.this_peer_id()))
+            + remotes
+                .iter()
+                .filter(|remote| self.peer_is_readable(remote.peer_id))
+                .count()
+    }
+
+    async fn check_local_read_rate_admission<F>(
+        &self,
+        context: &str,
+        cost_fn: F,
+    ) -> CollectionResult<()>
+    where
+        F: FnOnce() -> usize,
+    {
+        if !self.peer_is_readable(self.this_peer_id()) {
+            return Ok(());
+        }
+        let Ok(local_guard) = self.local.try_read() else {
+            return Ok(());
+        };
+        if let Some(Shard::Local(local)) = local_guard.as_ref() {
+            local
+                .check_read_rate_limiter_available(context, cost_fn)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn align_idf_statistics(
         &self,
         template: QueryIdfStats,
@@ -454,10 +579,10 @@ impl ShardReplicaSet {
         routing_token: Option<RoutingToken>,
         timeout: Option<Duration>,
         remotes: &[crate::shards::remote_shard::RemoteShard],
-    ) -> CollectionResult<Option<Arc<QueryIdfStats>>> {
+    ) -> CollectionResult<Option<(Arc<QueryIdfStats>, Vec<PeerId>)>> {
         let template = Arc::new(template);
         let replica_responses = self
-            .execute_cluster_read_operation(
+            .execute_cluster_read_operation_with_peers(
                 |shard| {
                     let template = Arc::clone(&template);
                     let search_runtime = self.search_runtime.clone();
@@ -471,30 +596,32 @@ impl ShardReplicaSet {
                 required_replicas,
                 routing_token,
                 Some(remotes),
+                None,
             )
             .await?;
 
         let mut collected = Vec::with_capacity(replica_responses.len());
-        for response in replica_responses {
+        let mut aligned_peers = Vec::with_capacity(replica_responses.len());
+        for (peer_id, response) in replica_responses {
             let Some(stats) = response else {
                 // At least one participating replica does not support IDF alignment yet
                 // (e.g. rolling upgrade); fall back to replica-local IDF statistics.
                 log::debug!(
-                    "Skipping cross-replica IDF alignment for shard {}: peer does not support CollectIdfStatistics",
+                    "Skipping cross-replica IDF alignment for shard {}: peer {peer_id} does not support CollectIdfStatistics",
                     self.shard_id
                 );
                 return Ok(None);
             };
+            aligned_peers.push(peer_id);
             collected.push(stats);
         }
 
-        if collected.is_empty() {
+        let Some(merged) = QueryIdfStats::merge_replica_stats_for_template(&template, &collected)
+        else {
             return Ok(None);
-        }
+        };
 
-        Ok(Some(Arc::new(QueryIdfStats::merge_replica_stats(
-            &collected,
-        ))))
+        Ok(Some((Arc::new(merged), aligned_peers)))
     }
 
     pub async fn facet(
@@ -648,6 +775,7 @@ mod idf_consistency_tests {
         shard: Arc<LocalShard>,
         search_runtime: AdaptiveSearchHandle,
         collect_idf_calls: Arc<AtomicUsize>,
+        search_with_idf_calls: Arc<AtomicUsize>,
         reject_collect_idf_unimplemented: Arc<AtomicBool>,
     }
 
@@ -796,10 +924,14 @@ mod idf_consistency_tests {
                 .into_iter()
                 .map(CoreSearchRequest::try_from)
                 .collect::<Result<_, _>>()?;
-            let idf_stats = idf_stats
-                .map(query_idf_stats_from_proto)
-                .transpose()?
-                .map(Arc::new);
+            let idf_stats = if self.reject_collect_idf_unimplemented.load(Ordering::SeqCst) {
+                None
+            } else {
+                idf_stats
+                    .map(query_idf_stats_from_proto)
+                    .transpose()?
+                    .map(Arc::new)
+            };
             let res = self
                 .shard
                 .core_search(
@@ -838,10 +970,17 @@ mod idf_consistency_tests {
                 .into_iter()
                 .map(ShardQueryRequest::try_from)
                 .collect::<Result<_, _>>()?;
-            let idf_stats = idf_stats
-                .map(query_idf_stats_from_proto)
-                .transpose()?
-                .map(Arc::new);
+            if idf_stats.is_some() {
+                self.search_with_idf_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            let idf_stats = if self.reject_collect_idf_unimplemented.load(Ordering::SeqCst) {
+                None
+            } else {
+                idf_stats
+                    .map(query_idf_stats_from_proto)
+                    .transpose()?
+                    .map(Arc::new)
+            };
             let res = self
                 .shard
                 .query_batch(
@@ -900,6 +1039,10 @@ mod idf_consistency_tests {
             Ok(Response::new(grpc::CollectIdfStatisticsResponseInternal {
                 idf_stats: Some(query_idf_stats_to_proto(&stats)),
                 time: 0.0,
+                hardware_usage: Some(grpc::HardwareUsage {
+                    cpu: Some(7),
+                    ..Default::default()
+                }),
             }))
         }
     }
@@ -1035,6 +1178,7 @@ mod idf_consistency_tests {
             shard: Arc::clone(&remote_local_shard),
             search_runtime: search_runtime.clone(),
             collect_idf_calls: Arc::clone(&collect_idf_calls),
+            search_with_idf_calls: Arc::new(AtomicUsize::new(0)),
             reject_collect_idf_unimplemented: Arc::clone(&reject_unimplemented),
         };
 
@@ -1066,7 +1210,7 @@ mod idf_consistency_tests {
             Arc::new(|_, _, _| {}),
             Arc::new(|_, _| {}),
             local_dir.path(),
-            shared_config,
+            Arc::clone(&shared_config),
             optimizers_config,
             Arc::new(SharedStorageConfig::default()),
             local_payload_schema,
@@ -1178,6 +1322,19 @@ mod idf_consistency_tests {
         assert_eq!(query_ids, vec![1.into(), 3.into(), 2.into()]);
         assert_eq!(collect_idf_calls.load(Ordering::SeqCst), 1);
 
+        // Verify remote CollectIdfStatistics hardware usage is accumulated on the caller.
+        let hw_ctx = AmbientContext::new();
+        let _ = replica_set
+            .query_batch(Arc::clone(&shard_query), majority, None, false, None)
+            .measured(hw_ctx.clone())
+            .await
+            .unwrap();
+        assert!(
+            hw_ctx.hw_data()[common::ambient::hw::HwMetric::Cpu] >= 7,
+            "remote CollectIdfStatistics hardware usage must be accumulated: cpu={}",
+            hw_ctx.hw_data()[common::ambient::hw::HwMetric::Cpu]
+        );
+
         // 3. core_search with consistency=majority aligns IDF stats and matches query_batch scores.
         let search_res = replica_set
             .core_search(Arc::clone(&core_req), majority, None, false, None)
@@ -1218,6 +1375,327 @@ mod idf_consistency_tests {
             .await
             .expect("Unimplemented CollectIdfStatistics must fall back cleanly");
         assert!(fallback_res[0][0].is_empty());
+
+        // 6. Corpus-scoped sparse IDF with lossy proto Filter (GeoRadius f64 -> f32) aligns cleanly.
+        reject_unimplemented.store(false, Ordering::SeqCst);
+        let geo_payload = |id: u64| {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "loc".to_string(),
+                serde_json::json!({ "lat": 20.0, "lon": 10.0 }),
+            );
+            OperationWithClockTag::from(CollectionUpdateOperations::PayloadOperation(
+                crate::operations::payload_ops::PayloadOps::SetPayload(
+                    crate::operations::payload_ops::SetPayloadOp {
+                        payload: Payload(map),
+                        points: Some(vec![id.into()]),
+                        filter: None,
+                        key: None,
+                    },
+                ),
+            ))
+        };
+        for id in [1u64, 2, 3] {
+            replica_set
+                .update_local(geo_payload(id), WaitUntil::Visible, None, false)
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+            remote_local_shard
+                .update(geo_payload(id), WaitUntil::Visible, None)
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+        }
+        // Re-align point 1 on remote so all 3 points match again.
+        remote_local_shard
+            .update(
+                sparse_upsert(&[(1, &[0, 1], &[1.0, 2.0])]),
+                WaitUntil::Visible,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        let geo_corpus = Filter::new_must(Condition::Field(FieldCondition::new_geo_radius(
+            segment::json_path::JsonPath::new("loc"),
+            GeoRadius {
+                center: GeoPoint::new_unchecked(10.0, 20.0),
+                radius: 1000.1_f64.into(),
+            },
+        )));
+        let corpus_query = Arc::new(vec![ShardQueryRequest {
+            prefetches: vec![],
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery {
+                query: VectorInternal::Sparse(
+                    SparseVector::new(vec![0, 1], vec![1.0, 1.0]).unwrap(),
+                ),
+                using: Some(SPARSE_VEC.to_owned()),
+            }))),
+            filter: None,
+            score_threshold: None,
+            limit: 10,
+            offset: 0,
+            params: Some(SearchParams {
+                idf: Some(IdfParams::Corpus(IdfCorpusParams { corpus: geo_corpus })),
+                ..Default::default()
+            }),
+            with_vector: WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores:
+                segment::data_types::with_prefetch_scores::WithPrefetchScores::DISABLED,
+        }]);
+        let corpus_res = replica_set
+            .query_batch(
+                Arc::clone(&corpus_query),
+                Some(ReadConsistency::Type(ReadConsistencyType::All)),
+                None,
+                false,
+                None,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        let corpus_ids: Vec<_> = corpus_res[0][0].iter().map(|p| p.id).collect();
+        assert_eq!(
+            corpus_ids,
+            vec![1.into(), 2.into(), 3.into()],
+            "GeoRadius corpus filter must stay aligned across proto f64->f32 conversion"
+        );
+
+        // 7. Read-rate limit admission check runs before IDF collection and charges only once.
+        {
+            let mut cfg = shared_config.write().await;
+            cfg.strict_mode_config = Some(segment::types::StrictModeConfig {
+                enabled: Some(true),
+                read_rate_limit: Some(1),
+                ..Default::default()
+            });
+        }
+        let calls_before_admitted = collect_idf_calls.load(Ordering::SeqCst);
+        let admitted_res = replica_set
+            .query_batch(Arc::clone(&shard_query), majority, None, false, None)
+            .measured(AmbientContext::new())
+            .await
+            .expect("first read within budget=1 must succeed (only 1 charge)");
+        assert_eq!(admitted_res[0][0].len(), 3);
+        assert_eq!(
+            collect_idf_calls.load(Ordering::SeqCst),
+            calls_before_admitted + 1
+        );
+
+        let calls_before_rejected = collect_idf_calls.load(Ordering::SeqCst);
+        let rejected = replica_set
+            .query_batch(Arc::clone(&shard_query), majority, None, false, None)
+            .measured(AmbientContext::new())
+            .await;
+        assert!(
+            matches!(rejected, Err(CollectionError::RateLimitExceeded { .. })),
+            "second read with exhausted budget must be rejected: {rejected:?}"
+        );
+        assert_eq!(
+            collect_idf_calls.load(Ordering::SeqCst),
+            calls_before_rejected,
+            "exhausted read-rate limit must reject before remote CollectIdfStatistics"
+        );
+
+        replica_set.stop_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn factor_read_preserves_compatible_participants_during_rolling_upgrade() {
+        const PEER_A: u64 = 1;
+        const PEER_B: u64 = 2;
+        const PEER_C: u64 = 3;
+
+        let dir_a = Builder::new().prefix("idf_roll_a").tempdir().unwrap();
+        let dir_b = Builder::new().prefix("idf_roll_b").tempdir().unwrap();
+        let dir_c = Builder::new().prefix("idf_roll_c").tempdir().unwrap();
+
+        let (config, optimizers_config) = make_sparse_idf_config();
+        let shared_config = Arc::new(RwLock::new(config.clone()));
+        let search_runtime = AdaptiveSearchHandle::current_for_tests();
+
+        let build_remote_shard = |path: &std::path::Path| {
+            let config = config.clone();
+            let optimizers_config = optimizers_config.clone();
+            let search_runtime = search_runtime.clone();
+            let path = path.to_path_buf();
+            async move {
+                let schema: Arc<SaveOnDisk<PayloadIndexSchema>> = Arc::new(
+                    SaveOnDisk::load_or_init_default(path.join("payload-schema.json")).unwrap(),
+                );
+                Arc::new(
+                    LocalShard::build(
+                        TEST_SHARD_ID,
+                        TEST_COLLECTION.to_string(),
+                        &path,
+                        Arc::new(RwLock::new(config)),
+                        Arc::new(SharedStorageConfig::default()),
+                        schema,
+                        Handle::current(),
+                        search_runtime,
+                        ResourceBudget::default(),
+                        optimizers_config,
+                    )
+                    .await
+                    .unwrap(),
+                )
+            }
+        };
+
+        let shard_b = build_remote_shard(dir_b.path()).await;
+        let shard_c = build_remote_shard(dir_c.path()).await;
+
+        let shared_points: Vec<(u64, &[u32], &[f32])> = vec![
+            (1, &[0, 1], &[1.0, 2.0]),
+            (2, &[0, 2], &[1.5, 1.0]),
+            (3, &[1, 2], &[1.0, 1.0]),
+            (4, &[2, 3], &[1.0, 1.0]),
+            (5, &[3, 4], &[1.0, 1.0]),
+            (6, &[4, 5], &[1.0, 1.0]),
+        ];
+        for s in [shard_b.as_ref(), shard_c.as_ref()] {
+            s.update(sparse_upsert(&shared_points), WaitUntil::Visible, None)
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+        }
+        // Give upgraded remote B tombstoned deletes so B's local IDF differs from A and old peer C.
+        let ghost_points: Vec<(u64, &[u32], &[f32])> = (100..115)
+            .map(|id| (id, &[0u32, 1u32][..], &[1.0f32, 1.0f32][..]))
+            .collect();
+        shard_b
+            .update(sparse_upsert(&ghost_points), WaitUntil::Visible, None)
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+        let ghost_ids: Vec<u64> = (100..115).collect();
+        shard_b
+            .update(delete_points(&ghost_ids), WaitUntil::Visible, None)
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        let spawn_peer = |shard: Arc<LocalShard>, is_old_peer: bool| {
+            let search_runtime = search_runtime.clone();
+            async move {
+                let search_with_idf_calls = Arc::new(AtomicUsize::new(0));
+                let server = LocalShardGrpcServer {
+                    shard,
+                    search_runtime,
+                    collect_idf_calls: Arc::new(AtomicUsize::new(0)),
+                    search_with_idf_calls: Arc::clone(&search_with_idf_calls),
+                    reject_collect_idf_unimplemented: Arc::new(AtomicBool::new(is_old_peer)),
+                };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let handle = AbortOnDropHandle::new(tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(QdrantServer::new(server.clone()))
+                        .add_service(PointsInternalServer::new(server))
+                        .serve_with_incoming(TcpIncoming::from(listener)),
+                ));
+                let uri: tonic::transport::Uri = format!("http://{addr}").parse().unwrap();
+                (uri, handle, search_with_idf_calls)
+            }
+        };
+
+        let (uri_b, _handle_b, b_with_idf) = spawn_peer(Arc::clone(&shard_b), false).await;
+        let (uri_c, _handle_c, c_with_idf) = spawn_peer(Arc::clone(&shard_c), true).await;
+
+        let channel_service = ChannelService::default();
+        {
+            let mut addrs = channel_service.id_to_address.write();
+            addrs.insert(PEER_B, uri_b);
+            addrs.insert(PEER_C, uri_c);
+        }
+
+        let local_payload_schema: Arc<SaveOnDisk<PayloadIndexSchema>> = Arc::new(
+            SaveOnDisk::load_or_init_default(dir_a.path().join("payload-schema.json")).unwrap(),
+        );
+        let replica_set = ShardReplicaSet::build(
+            TEST_SHARD_ID,
+            None,
+            TEST_COLLECTION.to_string(),
+            PEER_A,
+            true,
+            HashSet::from([PEER_B, PEER_C]),
+            Arc::new(|_, _, _| {}),
+            Arc::new(|_, _| {}),
+            dir_a.path(),
+            shared_config,
+            optimizers_config,
+            Arc::new(SharedStorageConfig::default()),
+            local_payload_schema,
+            channel_service,
+            Handle::current(),
+            search_runtime,
+            ResourceBudget::default(),
+            Some(ReplicaState::Active),
+        )
+        .await
+        .unwrap();
+        replica_set
+            .set_replica_state(PEER_B, ReplicaState::Active)
+            .await
+            .unwrap();
+        replica_set
+            .set_replica_state(PEER_C, ReplicaState::Active)
+            .await
+            .unwrap();
+
+        replica_set
+            .update_local(
+                sparse_upsert(&shared_points),
+                WaitUntil::Visible,
+                None,
+                false,
+            )
+            .measured(AmbientContext::new())
+            .await
+            .unwrap();
+
+        let query_enum = QueryEnum::Nearest(NamedQuery {
+            query: VectorInternal::Sparse(SparseVector::new(vec![0, 1], vec![1.0, 1.0]).unwrap()),
+            using: Some(SPARSE_VEC.to_owned()),
+        });
+        let shard_query = Arc::new(vec![ShardQueryRequest {
+            prefetches: vec![],
+            query: Some(ScoringQuery::Vector(query_enum)),
+            filter: None,
+            score_threshold: None,
+            limit: 10,
+            offset: 0,
+            params: None,
+            with_vector: WithVector::Bool(false),
+            with_payload: WithPayloadInterface::Bool(false),
+            with_prefetch_scores:
+                segment::data_types::with_prefetch_scores::WithPrefetchScores::DISABLED,
+        }]);
+
+        let factor2 = Some(ReadConsistency::Factor(2));
+        for run in 0..20 {
+            let b_before = b_with_idf.load(Ordering::SeqCst);
+            let res = replica_set
+                .query_batch(Arc::clone(&shard_query), factor2, None, false, None)
+                .measured(AmbientContext::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                c_with_idf.load(Ordering::SeqCst),
+                0,
+                "run {run}: older peer C must never receive aligned idf_stats"
+            );
+            if b_with_idf.load(Ordering::SeqCst) > b_before {
+                let ids: Vec<_> = res[0][0].iter().map(|p| p.id).collect();
+                assert_eq!(
+                    ids,
+                    vec![1.into(), 2.into(), 3.into()],
+                    "run {run}: aligned A+B read must return all 3 points"
+                );
+            }
+        }
 
         replica_set.stop_gracefully().await;
     }

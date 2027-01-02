@@ -28,12 +28,8 @@ impl RateLimiter {
         }
     }
 
-    /// Attempt to consume a given number of tokens.
-    ///
-    /// Returns:
-    /// - `Ok(())` if allowed and consumes the tokens.
-    /// - `Err(RateLimitError)` if denied.
-    pub fn try_consume(&mut self, tokens: f64) -> Result<(), RateLimitError> {
+    /// Refill tokens up to `now` and check whether `tokens` are available without consuming them.
+    pub fn check_available(&mut self, tokens: f64) -> Result<(), RateLimitError> {
         // Consumer wants more than maximum capacity, that's impossible
         if tokens > self.capacity_per_minute as f64 {
             return Err(RateLimitError::AlwaysOverBudget(
@@ -52,8 +48,7 @@ impl RateLimiter {
         }
 
         if self.tokens >= tokens {
-            self.tokens -= tokens; // Consume `cost` tokens.
-            Ok(()) // Request allowed.
+            Ok(())
         } else {
             let missing_tokens = tokens - self.tokens;
             let retry_after = Duration::from_secs_f64(missing_tokens / self.tokens_per_sec);
@@ -64,6 +59,17 @@ impl RateLimiter {
             };
             Err(RateLimitError::Retry(retry_error))
         }
+    }
+
+    /// Attempt to consume a given number of tokens.
+    ///
+    /// Returns:
+    /// - `Ok(())` if allowed and consumes the tokens.
+    /// - `Err(RateLimitError)` if denied.
+    pub fn try_consume(&mut self, tokens: f64) -> Result<(), RateLimitError> {
+        self.check_available(tokens)?;
+        self.tokens -= tokens; // Consume `cost` tokens.
+        Ok(()) // Request allowed.
     }
 }
 

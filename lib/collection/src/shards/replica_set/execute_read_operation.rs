@@ -13,6 +13,7 @@ use crate::operations::routing::RoutingToken;
 use crate::operations::types::{CollectionError, CollectionResult};
 use crate::shards::remote_shard::RemoteShard;
 use crate::shards::resolve::{Resolve, ResolveCondition};
+use crate::shards::shard::PeerId;
 use crate::shards::shard_trait::ShardOperation;
 
 impl ShardReplicaSet {
@@ -69,7 +70,8 @@ impl ShardReplicaSet {
             required_successful_results,
             condition,
             routing_token,
-            remotes,
+            &remotes,
+            None,
         )
         .await
     }
@@ -80,20 +82,25 @@ impl ShardReplicaSet {
         required_successful_results: usize,
         condition: ResolveCondition,
         routing_token: Option<RoutingToken>,
-        remotes: tokio::sync::RwLockReadGuard<'_, Vec<RemoteShard>>,
+        remotes: &[RemoteShard],
+        allowed_peers: Option<&[PeerId]>,
     ) -> CollectionResult<Res>
     where
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
         Res: Resolve,
     {
-        let mut responses = self
-            .execute_cluster_read_operation(
+        let mut responses: Vec<Res> = self
+            .execute_cluster_read_operation_with_peers(
                 read_operation,
                 required_successful_results,
                 routing_token,
-                Some(&remotes),
+                Some(remotes),
+                allowed_peers,
             )
-            .await?;
+            .await?
+            .into_iter()
+            .map(|(_peer_id, response)| response)
+            .collect();
 
         if responses.is_empty() {
             Ok(Res::default())
@@ -208,6 +215,28 @@ impl ShardReplicaSet {
     where
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
+        self.execute_cluster_read_operation_with_peers(
+            read_operation,
+            required_successful_results,
+            routing_token,
+            remotes,
+            None,
+        )
+        .await
+        .map(|results| results.into_iter().map(|(_peer_id, res)| res).collect())
+    }
+
+    pub(super) async fn execute_cluster_read_operation_with_peers<Res, F>(
+        &self,
+        read_operation: F,
+        required_successful_results: usize,
+        routing_token: Option<RoutingToken>,
+        remotes: Option<&[RemoteShard]>,
+        allowed_peers: Option<&[PeerId]>,
+    ) -> CollectionResult<Vec<(PeerId, Res)>>
+    where
+        F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
+    {
         let remotes_guard;
         let remotes: &[RemoteShard] = match remotes {
             Some(remotes) => remotes,
@@ -236,7 +265,10 @@ impl ShardReplicaSet {
             None => (None, false, None),
         };
 
-        let local_is_readable = self.peer_is_readable(self.this_peer_id());
+        let peer_allowed =
+            |peer_id: PeerId| allowed_peers.is_none_or(|peers| peers.contains(&peer_id));
+        let local_is_readable =
+            self.peer_is_readable(self.this_peer_id()) && peer_allowed(self.this_peer_id());
 
         // With a routing token we route deterministically (see `RoutingToken`):
         // candidates are ordered by a stable hash of `(token, peer_id)` and the local
@@ -244,6 +276,7 @@ impl ShardReplicaSet {
         // replica regardless of which node received the request.
         let deterministic_routing = routing_token.is_some();
 
+        let local_peer_id = self.this_peer_id();
         let local_operation = if local_is_readable {
             let local_operation = async {
                 let Some(local) = local else {
@@ -257,8 +290,10 @@ impl ShardReplicaSet {
             };
 
             Some((
-                self.this_peer_id(),
-                local_operation.map(|result| (result, true)).left_future(),
+                local_peer_id,
+                local_operation
+                    .map(move |result| (local_peer_id, result, true))
+                    .left_future(),
             ))
         } else {
             None
@@ -269,12 +304,13 @@ impl ShardReplicaSet {
         // TODO(resharding): Handle resharded shard?
         let readable_remotes = remotes
             .iter()
-            .filter(|remote| self.peer_is_readable(remote.peer_id))
+            .filter(|remote| self.peer_is_readable(remote.peer_id) && peer_allowed(remote.peer_id))
             .map(|remote| {
+                let peer_id = remote.peer_id;
                 (
-                    remote.peer_id,
+                    peer_id,
                     read_operation(remote)
-                        .map(|result| (result, false))
+                        .map(move |result| (peer_id, result, false))
                         .right_future(),
                 )
             });
@@ -370,6 +406,7 @@ impl ShardReplicaSet {
         let mut is_fan_out_delay_resolved = false;
 
         loop {
+            let peer_id;
             let result;
 
             tokio::select! {
@@ -378,8 +415,9 @@ impl ShardReplicaSet {
                         break;
                     };
 
-                    let (operation_result, is_local_operation) = operation_result;
+                    let (op_peer_id, operation_result, is_local_operation) = operation_result;
 
+                    peer_id = op_peer_id;
                     result = operation_result;
 
                     if is_local_operation {
@@ -401,7 +439,7 @@ impl ShardReplicaSet {
 
             match result {
                 Ok(response) => {
-                    responses.push(response);
+                    responses.push((peer_id, response));
 
                     if responses.len() >= required_successful_results {
                         break;

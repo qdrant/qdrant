@@ -1747,9 +1747,17 @@ impl ShardOperation for RemoteShard {
             })
             .await?;
 
-        let Some(CollectIdfStatisticsResponseInternal { idf_stats, time: _ }) = response else {
+        let Some(CollectIdfStatisticsResponseInternal {
+            idf_stats,
+            hardware_usage,
+            time: _,
+        }) = response
+        else {
             return Ok(None);
         };
+        if let Some(hw_usage) = hardware_usage {
+            hw::accumulate_request(HardwareData::from(hw_usage));
+        }
         let Some(idf_stats) = idf_stats else {
             return Err(CollectionError::service_error(
                 "Missing idf_stats in CollectIdfStatisticsResponseInternal",

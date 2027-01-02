@@ -1095,6 +1095,7 @@ impl PointsInternal for PointsInternalService {
         Ok(Response::new(CollectIdfStatisticsResponseInternal {
             idf_stats: Some(query_idf_stats_to_proto(&stats)),
             time: timing.elapsed().as_secs_f64(),
+            hardware_usage: hw_data.to_grpc_api(),
         }))
     }
 

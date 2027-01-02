@@ -14633,6 +14633,8 @@ pub struct CollectIdfStatisticsResponseInternal {
     pub idf_stats: ::core::option::Option<QueryIdfStatsInternal>,
     #[prost(double, tag = "2")]
     pub time: f64,
+    #[prost(message, optional, tag = "3")]
+    pub hardware_usage: ::core::option::Option<HardwareUsage>,
 }
 /// Encoding of `RawPayload.payload_bytes`.
 #[allow(clippy::all)]

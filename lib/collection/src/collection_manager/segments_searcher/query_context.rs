@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::ambient::{self, hw};
@@ -26,7 +27,7 @@ impl SegmentsSearcher {
         timeout: Duration,
         search_runtime_handle: &AdaptiveSearchHandle,
         is_stopped_guard: &StoppingGuard,
-        precomputed_idf_stats: Option<&QueryIdfStats>,
+        precomputed_idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Option<QueryContext>> {
         let indexing_threshold_kb = collection_config
             .optimizer_config
@@ -48,7 +49,7 @@ impl SegmentsSearcher {
             },
         )?;
         if let Some(idf_stats) = precomputed_idf_stats {
-            query_context = query_context.with_precomputed_idf_stats(idf_stats.clone());
+            query_context = query_context.with_precomputed_idf_stats(idf_stats);
         }
         Self::fill_query_context(
             query_context,

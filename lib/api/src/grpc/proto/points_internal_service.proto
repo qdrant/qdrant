@@ -560,4 +560,5 @@ message CollectIdfStatisticsInternal {
 message CollectIdfStatisticsResponseInternal {
   QueryIdfStatsInternal idf_stats = 1;
   double time = 2;
+  optional HardwareUsage hardware_usage = 3;
 }

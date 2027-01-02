@@ -63,7 +63,7 @@ impl LocalShard {
                     search_runtime_handle,
                     timeout,
                     &is_stopped_guard,
-                    idf_stats.as_deref(),
+                    idf_stats.clone(),
                 )
                 .await;
         }
@@ -82,7 +82,7 @@ impl LocalShard {
                     search_runtime_handle,
                     timeout,
                     &is_stopped_guard,
-                    idf_stats.as_deref(),
+                    idf_stats.clone(),
                 )
             })
             .collect::<Vec<_>>();
@@ -119,7 +119,7 @@ impl LocalShard {
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
         is_stopped_guard: &StoppingGuard,
-        precomputed_idf_stats: Option<&QueryIdfStats>,
+        precomputed_idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let start = std::time::Instant::now();
         let (query_context, distances, rescoring_strategy) = {

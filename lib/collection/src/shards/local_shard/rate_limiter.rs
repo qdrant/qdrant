@@ -24,4 +24,21 @@ impl StrictModeRateLimiter {
         };
         limiter.try_consume(cost as f64)
     }
+
+    /// Check whether `cost` tokens are currently available without consuming them.
+    pub fn check_available(
+        &self,
+        limit_per_minute: usize,
+        cost: usize,
+    ) -> Result<(), RateLimitError> {
+        let mut limiter = self.limiter.lock();
+        let (_, limiter) = match &mut *limiter {
+            Some(current) if current.0 == limit_per_minute => current,
+            outdated => outdated.insert((
+                limit_per_minute,
+                RateLimiter::new_per_minute(limit_per_minute),
+            )),
+        };
+        limiter.check_available(cost as f64)
+    }
 }
