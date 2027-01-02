@@ -16,6 +16,7 @@ use collection::operations::point_ops::{
     PointInsertOperationsInternal, PointOperations, PointStructPersisted, VectorStructPersisted,
 };
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
+use collection::operations::snapshot_ops::SnapshotRecover;
 use collection::operations::types::{CollectionStatus, VectorParamsDiff, VectorsConfigDiff};
 use collection::operations::vector_params_builder::VectorParamsBuilder;
 use collection::operations::verification::new_unchecked_verification_pass;
@@ -36,12 +37,14 @@ use storage::content_manager::collection_meta_ops::{
 use storage::content_manager::consensus::operation_sender::OperationSender;
 use storage::content_manager::consensus_state_machine::{Action, CollectionConfigDiff};
 use storage::content_manager::errors::StorageError;
+use storage::content_manager::snapshots::recover::do_recover_from_snapshot;
 use storage::content_manager::toc::TableOfContent;
 use storage::dispatcher::Dispatcher;
 use storage::rbac::{Access, AccessRequirements, Auth};
 use storage::types::{LimitsConfig, PerformanceConfig, StorageConfig};
 use tempfile::{Builder, TempDir};
 use tokio::runtime::Handle;
+use url::Url;
 
 const FULL_ACCESS: Auth = Auth::new_internal(Access::full("For test"));
 
@@ -183,6 +186,116 @@ fn check_update_after_restart(send_update: impl FnOnce(&Handle, &Dispatcher)) {
     assert_eq!(status, CollectionStatus::Yellow);
 }
 
+/// Tuning a vector must not make the earlier snapshots of its collection unusable
+#[test]
+fn restore_snapshot_from_before_vector_tuning() {
+    let _scope = ambient::test_guard();
+    let storage_dir = Builder::new().prefix("storage").tempdir().unwrap();
+    let (handle, dispatcher) = dispatcher_with_proposals(storage_dir.path(), None);
+    create_collection(&handle, &dispatcher, "test", None);
+    upsert_points(&handle, &dispatcher, "test", 10);
+
+    let pass = new_unchecked_verification_pass();
+    let toc = dispatcher.toc(&FULL_ACCESS, &pass);
+    let collection_pass = FULL_ACCESS
+        .check_collection_access("test", AccessRequirements::new(), "test")
+        .unwrap();
+    let snapshot = handle
+        .block_on(toc.create_snapshot(&collection_pass))
+        .unwrap();
+
+    let update: UpdateCollection = serde_json::from_value(serde_json::json!({
+        "vectors": { "": {
+            "hnsw_config": { "m": 8 },
+            "quantization_config": { "scalar": { "type": "int8" } },
+            "on_disk": true,
+        } },
+    }))
+    .unwrap();
+    submit_update(&handle, &dispatcher, update);
+    let collection = get_collection(&handle, &dispatcher, "test");
+    let tuned_vectors = handle.block_on(collection.config()).params.vectors;
+
+    // These points are not in the snapshot
+    upsert_points(&handle, &dispatcher, "test", 20);
+
+    let restore = |collection_name: &str| {
+        let snapshot_path = storage_dir
+            .path()
+            .join("snapshots/test")
+            .join(&snapshot.name);
+        let source = SnapshotRecover {
+            location: Url::from_file_path(snapshot_path).unwrap(),
+            priority: None,
+            checksum: None,
+            api_key: None,
+        };
+        let client = reqwest::Client::new();
+        handle.block_on(do_recover_from_snapshot(
+            &dispatcher,
+            collection_name,
+            source,
+            FULL_ACCESS,
+            client,
+        ))
+    };
+
+    assert!(restore("test").unwrap());
+
+    // The points are restored, and the collection keeps its current config
+    let info = handle
+        .block_on(collection.info(&ShardSelectorInternal::All))
+        .unwrap();
+    assert_eq!(info.points_count, Some(10));
+    assert_eq!(info.config.params.vectors, tuned_vectors);
+
+    // Vectors that differ in more than tuning are still rejected
+    for (collection_name, vectors) in [
+        (
+            "size",
+            serde_json::json!({ "size": 4, "distance": "Cosine" }),
+        ),
+        (
+            "distance",
+            serde_json::json!({ "size": 10, "distance": "Dot" }),
+        ),
+        (
+            "datatype",
+            serde_json::json!({ "size": 10, "distance": "Cosine", "datatype": "uint8" }),
+        ),
+        (
+            "multivector",
+            serde_json::json!({
+                "size": 10,
+                "distance": "Cosine",
+                "multivector_config": { "comparator": "max_sim" },
+            }),
+        ),
+        (
+            "name",
+            serde_json::json!({ "other": { "size": 10, "distance": "Cosine" } }),
+        ),
+    ] {
+        let create: CreateCollection =
+            serde_json::from_value(serde_json::json!({ "vectors": vectors })).unwrap();
+        handle
+            .block_on(dispatcher.submit_collection_meta_op(
+                CollectionMetaOperations::CreateCollection(
+                    CreateCollectionOperation::new(collection_name.to_string(), create).unwrap(),
+                ),
+                FULL_ACCESS,
+                None,
+            ))
+            .unwrap();
+
+        let error = restore(collection_name).unwrap_err();
+        assert!(
+            matches!(error, StorageError::BadInput { .. }),
+            "{collection_name}: {error:?}",
+        );
+    }
+}
+
 /// A busy shard must not block a config update, because that would block consensus
 #[test]
 fn update_does_not_wait_for_busy_shard() {
@@ -273,6 +386,16 @@ fn new_dispatcher() -> (TempDir, Handle, Dispatcher) {
 
 /// A dispatcher over the storage at `storage_path`, loading the collections already there.
 fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
+    let (propose_sender, _propose_receiver) = std::sync::mpsc::channel();
+    dispatcher_with_proposals(storage_path, Some(OperationSender::new(propose_sender)))
+}
+
+/// As [`dispatcher_at`]. Without `proposal_sender` it's in standalone mode, so that what otherwise
+/// goes through consensus is applied directly.
+fn dispatcher_with_proposals(
+    storage_path: &Path,
+    proposal_sender: Option<OperationSender>,
+) -> (Handle, Dispatcher) {
     let config = StorageConfig {
         storage_path: storage_path.to_path_buf(),
         snapshots_path: storage_path.join("snapshots"),
@@ -327,16 +450,13 @@ fn dispatcher_at(storage_path: &Path) -> (Handle, Dispatcher) {
         quotas: Default::default(),
     };
 
-    let (propose_sender, _propose_receiver) = std::sync::mpsc::channel();
-    let propose_operation_sender = OperationSender::new(propose_sender);
-
     let toc = Arc::new(
         TableOfContent::new(
             &config,
             ResourceBudget::default(),
             ChannelService::new(6333, false, None, None),
             0,
-            Some(propose_operation_sender),
+            proposal_sender,
         )
         .unwrap(),
     );

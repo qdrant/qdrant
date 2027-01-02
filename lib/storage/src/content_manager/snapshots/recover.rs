@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
 
 use collection::collection::Collection;
 use collection::collection::payload_index_schema::PayloadIndexSchema;
 use collection::common::sha_256::hashes_equal;
 use collection::config::{CollectionConfigInternal, CollectionParams};
 use collection::operations::snapshot_ops::{SnapshotPriority, SnapshotRecover};
-use collection::operations::types::{Datatype, SparseIndexParams, SparseVectorParams};
+use collection::operations::types::{
+    Datatype, SparseIndexParams, SparseVectorParams, VectorParams, VectorsConfig,
+};
 use collection::operations::verification::new_unchecked_verification_pass;
 use collection::shards::check_shard_path;
 use collection::shards::replica_set::replica_set_state::{
@@ -16,7 +19,7 @@ use common::ambient::AmbientFutureExt;
 use common::save_on_disk::{self, SaveOnDisk};
 use fs_err::tokio as tokio_fs;
 use segment::data_types::modifier::Modifier;
-use segment::types::VectorNameBuf;
+use segment::types::{Distance, MultiVectorConfig, VectorNameBuf};
 use shard::files::PAYLOAD_INDEX_CONFIG_FILE;
 use shard::snapshots::snapshot_data::SnapshotData;
 use shard::snapshots::snapshot_manifest::RecoveryType;
@@ -183,7 +186,7 @@ fn check_params_compatible(
         id_tracker: _,
     } = snapshot;
 
-    if vectors != &collection.vectors {
+    if !dense_vectors_compatible(vectors, &collection.vectors) {
         return Err(StorageError::bad_input(format!(
             "Snapshot is not compatible with existing collection: Collection vectors: {:?} Snapshot Vectors: {vectors:?}",
             collection.vectors,
@@ -205,6 +208,44 @@ fn check_params_compatible(
     }
 
     Ok(())
+}
+
+/// Check that dense vectors have the same names, sizes, distances, datatypes and multivector configs.
+///
+/// Index, quantization and storage placement params are ignored, so that a snapshot taken before
+/// they were changed can still be restored. An omitted datatype is the same as its default.
+fn dense_vectors_compatible(snapshot: &VectorsConfig, collection: &VectorsConfig) -> bool {
+    let schema = |(name, params)| (name, dense_vector_schema(params));
+
+    // Both iterate in key order, so equal configs yield equal sequences
+    snapshot
+        .params_iter()
+        .map(schema)
+        .eq(collection.params_iter().map(schema))
+}
+
+/// The part of dense vector params that a snapshot must share with the collection.
+fn dense_vector_schema(
+    params: &VectorParams,
+) -> (NonZeroU64, Distance, Datatype, Option<MultiVectorConfig>) {
+    #[expect(deprecated, reason = "`on_disk` must be listed to match all fields")]
+    let VectorParams {
+        size,
+        distance,
+        hnsw_config: _,
+        quantization_config: _,
+        on_disk: _,
+        memory: _,
+        datatype,
+        multivector_config,
+    } = params;
+
+    (
+        *size,
+        *distance,
+        datatype.unwrap_or_default(),
+        *multivector_config,
+    )
 }
 
 /// Check that sparse vectors have the same names, modifiers and index datatypes.
