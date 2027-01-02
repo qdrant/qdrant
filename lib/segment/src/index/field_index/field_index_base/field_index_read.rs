@@ -10,6 +10,7 @@ use crate::index::field_index::facet_index::FacetIndex;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::nested_index::ElementConditionChecker;
 use crate::index::field_index::numeric_index::NumericFieldIndexRead;
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
@@ -51,6 +52,14 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     ///
     /// [`Memory::Cold`]: crate::types::Memory::Cold
     fn is_cold(&self) -> bool;
+
+    /// True if this index serves exact-match conditions of `kind` and currently
+    /// holds at most one indexed value per indexed point (`points_count > 0`
+    /// and `points_values_count == points_count`).
+    ///
+    /// Used by the cardinality estimator to recognize when distinct exact-match
+    /// values on the same field are mutually exclusive rather than independent.
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool>;
 
     /// Number of values for `point_id`.
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;

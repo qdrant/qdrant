@@ -1074,3 +1074,256 @@ fn bulk_build_keeps_existing_indexes_and_can_be_cancelled() {
         .unwrap();
     assert!(indexed(&index, &existing) && indexed(&index, &new));
 }
+
+#[test]
+fn same_field_cardinality_respects_single_vs_multi_valued() {
+    let dir = Builder::new().prefix("same_field_card").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Cosine).unwrap();
+    let colors = ["red", "blue", "green", "yellow"];
+    let cats = ["x", "y"];
+    let total = 400usize;
+    for i in 0..total {
+        let color = colors[i % colors.len()];
+        let cat = cats[i % cats.len()];
+        let tags = if i % 2 == 0 {
+            json!(["a-1", "b-1"])
+        } else {
+            json!(["a-2", "b-2"])
+        };
+        let flag = i % 4 == 0;
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": color,
+            "cat": cat,
+            "tags": tags,
+            "num": (i % 4) as i64,
+            "flag": flag,
+        }))
+        .unwrap();
+        segment
+            .upsert_point(0, (i as u64).into(), only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        segment
+            .set_full_payload(0, (i as u64).into(), &payload)
+            .unwrap();
+    }
+
+    for (name, schema) in [
+        ("kw", PayloadSchemaType::Keyword),
+        ("cat", PayloadSchemaType::Keyword),
+        ("tags", PayloadSchemaType::Keyword),
+        ("num", PayloadSchemaType::Integer),
+        ("flag", PayloadSchemaType::Bool),
+    ] {
+        segment
+            .create_field_index(
+                0,
+                &JsonPath::from_str(name).unwrap(),
+                Some(&PayloadFieldSchema::FieldType(schema)),
+            )
+            .unwrap();
+    }
+
+    segment.payload_index.borrow().with_view(|payload_index| {
+        // 1. Single-valued keyword: must(red) + must_not(blue) == count(red) == 100
+        let single_must_must_not = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("red".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("blue".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_must_must_not)
+            .unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "single-valued must+must_not should not double-count: {est:?}"
+        );
+        assert_eq!(est.min, 100);
+        assert_eq!(est.max, 100);
+
+        // 2. Single-valued keyword: multi-must mutually exclusive == 0
+        let single_contradiction = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_contradiction)
+            .unwrap();
+        assert_eq!(
+            est.exp, 0,
+            "single-valued disjoint must should be 0: {est:?}"
+        );
+        assert!(
+            !est.primary_clauses.is_empty(),
+            "should retain primary clause to avoid full scan"
+        );
+
+        // 3. Single-valued keyword: must_not(red) + must_not(blue) == 400 - 200 == 200
+        let single_multi_must_not = Filter {
+            must_not: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_multi_must_not)
+            .unwrap();
+        assert_eq!(
+            est.exp, 200,
+            "single-valued multi must_not should sum disjoint exclusions: {est:?}"
+        );
+
+        // 4. Single-valued keyword: should(red, blue) == 200
+        let single_should = Filter {
+            should: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&single_should).unwrap();
+        assert_eq!(
+            est.exp, 200,
+            "single-valued disjoint should should sum: {est:?}"
+        );
+
+        // 5. Multi-valued keyword array: preserves independence assumption (per maintainer constraint)
+        let multi_val_must = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("a-1".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("b-1".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&multi_val_must).unwrap();
+        // 200 * 200 / 400 = 100 (independence, NOT collapsed to 0!)
+        assert_eq!(
+            est.exp, 100,
+            "multi-valued same-field must must keep independence: {est:?}"
+        );
+
+        let multi_val_must_not = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("b-2".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&multi_val_must_not)
+            .unwrap();
+        // 200 * 200 / 400 = 100 (independence preserved for multi-valued arrays)
+        assert_eq!(
+            est.exp, 100,
+            "multi-valued must+must_not must keep independence: {est:?}"
+        );
+
+        // 6. Universal contradiction on multi-valued field: must(a-1) + must_not(a-1) == 0
+        let multi_val_contradiction = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&multi_val_contradiction)
+            .unwrap();
+        assert_eq!(
+            est.exp, 0,
+            "exact contradiction must be 0 even on multi-valued fields: {est:?}"
+        );
+
+        // 7. Single-valued integer map & bool fields
+        let int_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(1i64),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(2i64),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&int_filter).unwrap();
+        assert_eq!(est.exp, 100, "single-valued int must+must_not: {est:?}");
+
+        let bool_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("flag"),
+                Match::from(true),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("flag"),
+                Match::from(false),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&bool_filter).unwrap();
+        assert_eq!(est.exp, 100, "single-valued bool must+must_not: {est:?}");
+
+        // 8. Cross-field compound preserves independence: kw=red (100) AND cat=x (200) -> 50
+        let cross_field = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("cat"),
+                    Match::from("x".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&cross_field).unwrap();
+        assert_eq!(
+            est.exp, 50,
+            "cross-field must preserves independence: {est:?}"
+        );
+    });
+}

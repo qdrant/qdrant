@@ -21,6 +21,7 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -186,6 +187,32 @@ impl FieldIndexRead for FieldIndex {
             FieldIndex::NullIndex(index) => index.is_cold(),
             FieldIndex::Nested(index) => index.is_cold(),
         }
+    }
+
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
+        let telemetry = match (self, kind) {
+            (FieldIndex::KeywordIndex(index), ExactMatchKind::Keyword) => {
+                index.get_telemetry_data()
+            }
+            (FieldIndex::IntMapIndex(index), ExactMatchKind::Integer) => index.get_telemetry_data(),
+            (FieldIndex::BoolIndex(index), ExactMatchKind::Bool) => index.get_telemetry_data()?,
+            (
+                FieldIndex::KeywordIndex(_)
+                | FieldIndex::IntMapIndex(_)
+                | FieldIndex::BoolIndex(_)
+                | FieldIndex::IntIndex(_)
+                | FieldIndex::DatetimeIndex(_)
+                | FieldIndex::FloatIndex(_)
+                | FieldIndex::GeoIndex(_)
+                | FieldIndex::FullTextIndex(_)
+                | FieldIndex::UuidIndex(_)
+                | FieldIndex::UuidMapIndex(_)
+                | FieldIndex::NullIndex(_)
+                | FieldIndex::Nested(_),
+                ExactMatchKind::Keyword | ExactMatchKind::Integer | ExactMatchKind::Bool,
+            ) => return Ok(false),
+        };
+        Ok(telemetry.points_count > 0 && telemetry.points_values_count == telemetry.points_count)
     }
 
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {

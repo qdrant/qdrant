@@ -25,6 +25,7 @@ use crate::index::field_index::numeric_index::{
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition, PayloadFieldIndexRead,
 };
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
@@ -214,6 +215,36 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::is_cold(index),
             ReadOnlyFieldIndex::Nested(index) => index.is_cold(),
         }
+    }
+
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
+        let telemetry = match (self, kind) {
+            (ReadOnlyFieldIndex::KeywordIndex(idx), ExactMatchKind::Keyword) => {
+                idx.get_telemetry_data()
+            }
+            (ReadOnlyFieldIndex::IntMapIndex(idx), ExactMatchKind::Integer) => {
+                idx.get_telemetry_data()
+            }
+            (ReadOnlyFieldIndex::BoolIndex(idx), ExactMatchKind::Bool) => {
+                idx.get_telemetry_data()?
+            }
+            (
+                ReadOnlyFieldIndex::KeywordIndex(_)
+                | ReadOnlyFieldIndex::IntMapIndex(_)
+                | ReadOnlyFieldIndex::BoolIndex(_)
+                | ReadOnlyFieldIndex::IntIndex(_)
+                | ReadOnlyFieldIndex::DatetimeIndex(_)
+                | ReadOnlyFieldIndex::FloatIndex(_)
+                | ReadOnlyFieldIndex::GeoIndex(_)
+                | ReadOnlyFieldIndex::UuidIndex(_)
+                | ReadOnlyFieldIndex::FullTextIndex(_)
+                | ReadOnlyFieldIndex::UuidMapIndex(_)
+                | ReadOnlyFieldIndex::NullIndex(_)
+                | ReadOnlyFieldIndex::Nested(_),
+                ExactMatchKind::Keyword | ExactMatchKind::Integer | ExactMatchKind::Bool,
+            ) => return Ok(false),
+        };
+        Ok(telemetry.points_count > 0 && telemetry.points_values_count == telemetry.points_count)
     }
 
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {

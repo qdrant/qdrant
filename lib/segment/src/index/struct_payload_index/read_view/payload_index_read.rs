@@ -19,7 +19,9 @@ use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition,
 };
-use crate::index::query_estimator::estimate_filter;
+use crate::index::query_estimator::{
+    ExactMatchKind, estimate_filter, estimate_filter_with_single_valued,
+};
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
@@ -52,7 +54,18 @@ where
         let estimator = |condition: &Condition| {
             self.condition_cardinality(condition, None, DeferredBehavior::VisibleOnly)
         };
-        estimate_filter(&estimator, query, available_points)
+        let is_single_valued = |key: &JsonPath, kind: ExactMatchKind| -> OperationResult<bool> {
+            let Some(indexes) = self.field_indexes.get(key) else {
+                return Ok(false);
+            };
+            for index in indexes {
+                if index.is_single_valued_exact_match(kind)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        estimate_filter_with_single_valued(&estimator, &is_single_valued, query, available_points)
     }
 
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize> {
