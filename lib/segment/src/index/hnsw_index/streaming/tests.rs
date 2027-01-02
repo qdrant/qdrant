@@ -15,8 +15,8 @@ use crate::index::hnsw_index::graph_layers::{SearchAlgorithm, SearchEntry};
 use crate::index::hnsw_index::graph_links::{GraphLinksFormat, GraphLinksResidency};
 use crate::index::hnsw_index::point_scorer::FilteredScorer;
 use crate::index::hnsw_index::tests::{
-    assert_over_budget, create_graph_layer_builder_fixture, create_over_budget_graph_fixture,
-    odd_points_filters,
+    SecondHopFixture, assert_over_budget, create_graph_layer_builder_fixture,
+    create_over_budget_graph_fixture, create_second_hop_fixture, odd_points_filters,
 };
 use crate::types::Distance;
 use crate::vector_storage::{DEFAULT_STOPPED, RawScorerBuilder};
@@ -335,6 +335,69 @@ fn test_streaming_ignores_filter_order() {
             });
             assert_eq!(ordered, reversed, "{algorithm:?}");
         }
+    }
+}
+
+/// Same as [`test_streaming_ignores_filter_order`], for the second hop of ACORN.
+#[test]
+fn test_streaming_acorn_second_hop_ignores_filter_order() {
+    let _scope = ambient::test_guard();
+    let mut rng = StdRng::seed_from_u64(42);
+    let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+
+    let SecondHopFixture {
+        vector_holder,
+        graph_layers_builder,
+        entry,
+        expected,
+    } = create_second_hop_fixture(DIM, true, DISTANCE, &mut rng);
+    let graph_links_vectors = vector_holder.graph_links_vectors();
+    graph_layers_builder
+        .into_graph_layers(
+            dir.path(),
+            GraphLinksFormat::CompressedWithVectors
+                .with_param_for_tests(graph_links_vectors.as_ref()),
+            true,
+        )
+        .unwrap();
+    let graph = GraphLayersBatched::open(&MmapFs, dir.path(), GraphLinksResidency::Cold).unwrap();
+
+    let num_points = graph.num_points();
+    let none_deleted = BitVec::repeat(false, num_points);
+    let query = random_vector(&mut rng, DIM);
+    let query = DISTANCE.preprocess_vector::<VectorElementType>(query);
+    let base_scorer = vector_holder
+        .storage()
+        .build_raw_scorer(query.clone().into())
+        .unwrap();
+    for filter in odd_points_filters(num_points) {
+        let links_scorer = FilteredScorer::new(
+            query.clone().into(),
+            vector_holder.storage(),
+            vector_holder.quantized_vectors(),
+            Some(filter),
+            &none_deleted,
+        )
+        .unwrap();
+        let scorers = GraphWithVectorsScorers {
+            links: &links_scorer,
+            links_bytes: &links_scorer.scorer_bytes().unwrap(),
+            base: base_scorer.scorer_bytes().unwrap(),
+        };
+        let result = search_with_vectors(
+            &graph,
+            num_points,
+            num_points,
+            SearchAlgorithm::Acorn,
+            scorers,
+            &entry,
+            1,
+            &DEFAULT_STOPPED,
+        )
+        .unwrap();
+        let mut found: Vec<_> = result.into_iter().map(|point| point.idx).collect();
+        found.sort_unstable();
+        assert_eq!(found, expected);
     }
 }
 
