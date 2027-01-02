@@ -4,6 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::types::DeferredBehavior;
 use segment::data_types::facets::{FacetParams, FacetResponse};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::index::field_index::CardinalityEstimation;
 use segment::types::{
     ExtendedPointId, Filter, ScoredPoint, SizeStats, WithPayload, WithPayloadInterface, WithVector,
@@ -155,6 +156,7 @@ impl ShardOperation for DummyShard {
         _: Arc<CoreSearchRequestBatch>,
         _: &AdaptiveSearchHandle,
         _: Option<Duration>,
+        _idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         self.dummy("search")
     }
@@ -186,8 +188,18 @@ impl ShardOperation for DummyShard {
         _requests: Arc<Vec<ShardQueryRequest>>,
         _search_runtime_handle: &AdaptiveSearchHandle,
         _timeout: Option<Duration>,
+        _idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         self.dummy("query")
+    }
+
+    async fn collect_idf_statistics(
+        &self,
+        _query_idf: Arc<QueryIdfStats>,
+        _search_runtime_handle: &AdaptiveSearchHandle,
+        _timeout: Option<Duration>,
+    ) -> CollectionResult<Option<QueryIdfStats>> {
+        self.dummy("collect_idf_statistics")
     }
 
     async fn facet(

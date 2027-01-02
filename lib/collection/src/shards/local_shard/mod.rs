@@ -1562,6 +1562,32 @@ impl LocalShard {
         Ok(())
     }
 
+    /// Non-consuming read-rate admission check used before auxiliary pre-read work
+    /// (such as cross-replica IDF statistics collection) so rejected requests do not
+    /// perform corpus scans while preserving a single charge during the search itself.
+    pub(crate) async fn check_read_rate_limiter_available<F>(
+        &self,
+        context: &str,
+        cost_fn: F,
+    ) -> CollectionResult<()>
+    where
+        F: FnOnce() -> usize,
+    {
+        if !hw::is_measured() {
+            return Ok(());
+        }
+        if let Some(limit) = self.rate_limit(|config| config.read_rate_limit).await {
+            let cost = cost_fn();
+            self.read_rate_limiter
+                .check_available(limit, cost)
+                .map_err(|err| {
+                    log::debug!("Read rate limit error on {context} with {err:?}");
+                    CollectionError::rate_limit_error(err, cost, RateLimiterKind::Read)
+                })?;
+        }
+        Ok(())
+    }
+
     /// Check if the write rate limiter allows the operation to proceed.
     ///
     /// Mirrors `check_read_rate_limiter` but for writes; the cost is computed

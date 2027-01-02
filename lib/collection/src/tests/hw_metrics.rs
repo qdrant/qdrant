@@ -88,7 +88,7 @@ async fn test_hw_metrics_cancellation() {
     // See https://github.com/qdrant/qdrant/pull/9233
     let warmup_started = std::time::Instant::now();
     shard
-        .do_search(req.clone(), &current_runtime, Duration::from_secs(60))
+        .do_search(req.clone(), &current_runtime, Duration::from_secs(60), None)
         .measured(AmbientContext::new())
         .await
         .expect("warmup search should succeed");
@@ -105,7 +105,7 @@ async fn test_hw_metrics_cancellation() {
         {
             let ctx = AmbientContext::request("test", outer_hw.clone());
             let search_res = shard
-                .do_search(req.clone(), &current_runtime, timeout)
+                .do_search(req.clone(), &current_runtime, timeout, None)
                 .measured(ctx)
                 .await;
 

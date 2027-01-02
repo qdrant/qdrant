@@ -1,5 +1,6 @@
 //! Methods here are for distributed internal use only.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
@@ -7,6 +8,7 @@ use collection::operations::types::UpdateResult;
 use collection::operations::universal_query::shard_query::{ShardQueryRequest, ShardQueryResponse};
 use collection::shards::shard::ShardId;
 use segment::data_types::facets::{FacetParams, FacetResponse};
+use segment::data_types::query_context::QueryIdfStats;
 
 use super::TableOfContent;
 use crate::content_manager::errors::StorageResult;
@@ -19,13 +21,28 @@ impl TableOfContent {
         requests: Vec<ShardQueryRequest>,
         shard_selection: ShardSelectorInternal,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> StorageResult<Vec<ShardQueryResponse>> {
         let collection = self.get_collection_unchecked(collection_name).await?;
 
         let res = collection
-            .query_batch_internal(requests, &shard_selection, timeout)
+            .query_batch_internal(requests, &shard_selection, timeout, idf_stats)
             .await?;
 
+        Ok(res)
+    }
+
+    pub async fn collect_idf_statistics_internal(
+        &self,
+        collection_name: &str,
+        query_idf: QueryIdfStats,
+        shard_selection: ShardSelectorInternal,
+        timeout: Option<Duration>,
+    ) -> StorageResult<QueryIdfStats> {
+        let collection = self.get_collection_unchecked(collection_name).await?;
+        let res = collection
+            .collect_idf_statistics_internal(query_idf, &shard_selection, timeout)
+            .await?;
         Ok(res)
     }
 

@@ -44,6 +44,8 @@ service PointsInternal {
   rpc QueryBatch(QueryBatchPointsInternal)
       returns (QueryBatchResponseInternal) {}
   rpc Facet(FacetCountsInternal) returns (FacetResponseInternal) {}
+  rpc CollectIdfStatistics(CollectIdfStatisticsInternal)
+      returns (CollectIdfStatisticsResponseInternal) {}
 }
 
 message PointStructRaw {
@@ -323,6 +325,9 @@ message CoreSearchBatchPointsInternal {
   repeated CoreSearchPoints search_points = 2;
   optional uint32 shard_id = 3;
   optional uint64 timeout = 4;
+  // Precomputed IDF statistics aligned across replicas for consistent scoring.
+  // Absent for single-replica reads or older coordinators (backward compatible).
+  optional QueryIdfStatsInternal idf_stats = 5;
 }
 
 message ScrollPointsInternal {
@@ -475,6 +480,9 @@ message QueryBatchPointsInternal {
   repeated QueryShardPoints query_points = 2;
   optional uint32 shard_id = 3;
   optional uint64 timeout = 4;
+  // Precomputed IDF statistics aligned across replicas for consistent scoring.
+  // Absent for single-replica reads or older coordinators (backward compatible).
+  optional QueryIdfStatsInternal idf_stats = 5;
 }
 
 message IntermediateResult {
@@ -522,4 +530,35 @@ message FacetResponseInternal {
   // Time spent to process
   double time = 2;
   optional HardwareUsage usage = 3;
+}
+
+message SparseIdfVectorStatsInternal {
+  // Total number of indexed sparse vectors in the corpus scope.
+  uint64 indexed_vectors = 1;
+  // Document frequency per sparse dimension.
+  map<uint32, uint64> df = 2;
+}
+
+message IdfScopeStatsInternal {
+  // Optional corpus filter; absent means global collection scope.
+  optional Filter corpus = 1;
+  // Per sparse vector name statistics.
+  map<string, SparseIdfVectorStatsInternal> vectors = 2;
+}
+
+message QueryIdfStatsInternal {
+  repeated IdfScopeStatsInternal scopes = 1;
+}
+
+message CollectIdfStatisticsInternal {
+  string collection_name = 1;
+  optional uint32 shard_id = 2;
+  QueryIdfStatsInternal idf_stats = 3;
+  optional uint64 timeout = 4;
+}
+
+message CollectIdfStatisticsResponseInternal {
+  QueryIdfStatsInternal idf_stats = 1;
+  double time = 2;
+  optional HardwareUsage hardware_usage = 3;
 }

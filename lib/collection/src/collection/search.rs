@@ -5,6 +5,7 @@ use std::time::Duration;
 use ahash::{AHashMap, AHashSet};
 use futures::future;
 use itertools::{Either, Itertools};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::{
     ExtendedPointId, Filter, Order, ScoredPoint, WithPayloadInterface, WithVector,
 };
@@ -44,6 +45,7 @@ impl Collection {
                 routing_token,
                 shard_selection,
                 timeout,
+                None,
             )
             .await?;
         Ok(results.into_iter().next().unwrap())
@@ -56,6 +58,26 @@ impl Collection {
         routing_token: Option<RoutingToken>,
         shard_selection: ShardSelectorInternal,
         timeout: Option<Duration>,
+    ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
+        self.core_search_batch_with_idf(
+            request,
+            read_consistency,
+            routing_token,
+            shard_selection,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn core_search_batch_with_idf(
+        &self,
+        request: CoreSearchRequestBatch,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        shard_selection: ShardSelectorInternal,
+        timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let start = Instant::now();
         // shortcuts batch if all requests with limit=0
@@ -111,6 +133,7 @@ impl Collection {
                     routing_token,
                     &shard_selection,
                     timeout,
+                    idf_stats,
                 )
                 .await?;
             // update timeout
@@ -138,6 +161,7 @@ impl Collection {
                     routing_token,
                     &shard_selection,
                     timeout,
+                    idf_stats,
                 )
                 .await?;
             Ok(result)
@@ -151,6 +175,7 @@ impl Collection {
         routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let request = Arc::new(request);
 
@@ -165,14 +190,16 @@ impl Collection {
         // query all shards concurrently
         let all_searches = targets.into_iter().map(|(shard, shard_key)| {
             let request = request.clone();
+            let idf_stats = idf_stats.clone();
             async move {
                 let mut records = shard
-                    .core_search(
+                    .core_search_with_idf(
                         request,
                         read_consistency,
                         routing_token,
                         shard_selection.is_shard_id(),
                         timeout,
+                        idf_stats,
                     )
                     .await?;
                 if shard_key.is_some() {

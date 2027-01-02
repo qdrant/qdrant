@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::conversions::json::json_path_from_proto;
@@ -24,6 +25,7 @@ use collection::shards::shard::ShardId;
 use common::ambient::AmbientFutureExt;
 use segment::data_types::facets::FacetParams;
 use segment::data_types::order_by::{OrderBy, OrderByInterface};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::data_types::vectors::{DEFAULT_VECTOR_NAME, NamedQuery, VectorInternal};
 use segment::types::{ExtendedPointId, ScoredPoint};
 use shard::count::CountRequestInternal;
@@ -208,6 +210,7 @@ pub async fn core_search_list(
     routing_token: Option<RoutingToken>,
     timeout: Option<Duration>,
     request_hw_counter: RequestHwCounter,
+    idf_stats: Option<Arc<QueryIdfStats>>,
 ) -> Result<Response<SearchBatchResponse>, Status> {
     let searches: Result<Vec<_>, Status> = search_points
         .into_iter()
@@ -233,7 +236,7 @@ pub async fn core_search_list(
     let read_consistency = ReadConsistency::try_from_optional(read_consistency)?;
 
     let scored_points = toc
-        .core_search_batch(
+        .core_search_batch_with_idf(
             &collection_name,
             request,
             read_consistency,
@@ -241,6 +244,7 @@ pub async fn core_search_list(
             shard_selection,
             auth,
             timeout,
+            idf_stats,
         )
         .measured(request_hw_counter.get_counter())
         .await?;

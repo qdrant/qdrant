@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use api::rest::BatchErrorMode;
@@ -22,6 +23,7 @@ use collection::{discovery, recommendations};
 use futures::TryStreamExt as _;
 use futures::stream::FuturesUnordered;
 use segment::data_types::facets::{FacetParams, FacetResponse};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::{ScoredPoint, ShardKey};
 use shard::retrieve::record_internal::RecordInternal;
 use shard::scroll::ScrollRequestInternal;
@@ -133,12 +135,37 @@ impl TableOfContent {
     pub async fn core_search_batch(
         &self,
         collection_name: &str,
+        request: CoreSearchRequestBatch,
+        read_consistency: Option<ReadConsistency>,
+        routing_token: Option<RoutingToken>,
+        shard_selection: ShardSelectorInternal,
+        auth: Auth,
+        timeout: Option<Duration>,
+    ) -> StorageResult<Vec<Vec<ScoredPoint>>> {
+        self.core_search_batch_with_idf(
+            collection_name,
+            request,
+            read_consistency,
+            routing_token,
+            shard_selection,
+            auth,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn core_search_batch_with_idf(
+        &self,
+        collection_name: &str,
         mut request: CoreSearchRequestBatch,
         read_consistency: Option<ReadConsistency>,
         routing_token: Option<RoutingToken>,
         shard_selection: ShardSelectorInternal,
         auth: Auth,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> StorageResult<Vec<Vec<ScoredPoint>>> {
         let mut collection_pass = None;
         for request in &mut request.searches {
@@ -151,12 +178,13 @@ impl TableOfContent {
 
         let collection = self.get_collection(&collection_pass).await?;
         collection
-            .core_search_batch(
+            .core_search_batch_with_idf(
                 request,
                 read_consistency,
                 routing_token,
                 shard_selection,
                 timeout,
+                idf_stats,
             )
             .await
             .map_err(|err| err.into())

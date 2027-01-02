@@ -1,11 +1,12 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::ambient::hw;
+use common::ambient::{self, hw};
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
 use segment::common::operation_error::OperationError;
 use segment::data_types::modifier::Modifier;
-use segment::data_types::query_context::QueryContext;
+use segment::data_types::query_context::{QueryContext, QueryIdfStats};
 use shard::common::stopping_guard::StoppingGuard;
 use shard::optimizers::config::DEFAULT_INDEXING_THRESHOLD_KB;
 use shard::query::query_context::{fill_segment_query_context, init_query_context};
@@ -26,6 +27,7 @@ impl SegmentsSearcher {
         timeout: Duration,
         search_runtime_handle: &AdaptiveSearchHandle,
         is_stopped_guard: &StoppingGuard,
+        precomputed_idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Option<QueryContext>> {
         let indexing_threshold_kb = collection_config
             .optimizer_config
@@ -34,7 +36,7 @@ impl SegmentsSearcher {
         let full_scan_threshold_kb = collection_config.hnsw_config.full_scan_threshold;
         let search_optimized_threshold_kb = indexing_threshold_kb.max(full_scan_threshold_kb);
 
-        let query_context = init_query_context(
+        let mut query_context = init_query_context(
             &batch_request.searches,
             search_optimized_threshold_kb,
             is_stopped_guard,
@@ -46,6 +48,9 @@ impl SegmentsSearcher {
                     .unwrap_or(false)
             },
         )?;
+        if let Some(idf_stats) = precomputed_idf_stats {
+            query_context = query_context.with_precomputed_idf_stats(idf_stats);
+        }
         Self::fill_query_context(
             query_context,
             segments,
@@ -54,6 +59,35 @@ impl SegmentsSearcher {
             timeout,
         )
         .await
+    }
+
+    /// Collect local IDF statistics for the requested `(corpus, vector_name, dims)` template
+    /// across all segments of this shard.
+    pub async fn collect_idf_statistics(
+        segments: LockedSegmentHolder,
+        query_idf: QueryIdfStats,
+        timeout: Duration,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        is_stopped_guard: &StoppingGuard,
+    ) -> CollectionResult<QueryIdfStats> {
+        if query_idf.is_empty() {
+            return Ok(query_idf);
+        }
+        let query_context = QueryContext::new(usize::MAX, ambient::current())
+            .with_is_stopped(is_stopped_guard.get_is_stopped())
+            .with_idf_stats(query_idf.clone());
+        match Self::fill_query_context(
+            query_context,
+            segments,
+            search_runtime_handle,
+            is_stopped_guard,
+            timeout,
+        )
+        .await?
+        {
+            Some(filled) => Ok(filled.into_idf_stats()),
+            None => Ok(query_idf),
+        }
     }
 
     /// Fill `query_context` with the statistics of every segment, one blocking

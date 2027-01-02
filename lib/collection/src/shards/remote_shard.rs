@@ -10,6 +10,7 @@ use api::grpc::qdrant::qdrant_client::QdrantClient;
 use api::grpc::qdrant::shard_snapshot_location::Location;
 use api::grpc::qdrant::shard_snapshots_client::ShardSnapshotsClient;
 use api::grpc::qdrant::{
+    CollectIdfStatisticsInternal, CollectIdfStatisticsResponseInternal,
     CollectionOperationResponse, CoreSearchBatchPointsInternal, CountPoints, CountPointsInternal,
     CountResponse, FacetCountsInternal, GetCollectionInfoRequest, GetCollectionInfoRequestInternal,
     GetPoints, GetPointsInternal, GetShardOptimizationsRequest, GetShardOrphanPointsRequest,
@@ -32,6 +33,7 @@ use segment::common::operation_time_statistics::{
 };
 use segment::data_types::facets::{FacetParams, FacetResponse, FacetValueHit};
 use segment::data_types::order_by::OrderBy;
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::{
     ExtendedPointId, Filter, ScoredPoint, WithPayload, WithPayloadInterface, WithVector,
 };
@@ -53,7 +55,9 @@ use super::conversions::{
 };
 use super::local_shard::clock_map::RecoveryPoint;
 use crate::common::adaptive_handle::AdaptiveSearchHandle;
-use crate::operations::conversions::try_record_from_grpc;
+use crate::operations::conversions::{
+    query_idf_stats_from_proto, query_idf_stats_to_proto, try_record_from_grpc,
+};
 use crate::operations::payload_ops::PayloadOps;
 use crate::operations::point_ops::{PointOperations, WriteOrdering};
 use crate::operations::snapshot_ops::SnapshotPriority;
@@ -1459,6 +1463,7 @@ impl ShardOperation for RemoteShard {
         batch_request: Arc<CoreSearchRequestBatch>,
         _search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let processed_timeout = Self::process_read_timeout(timeout, "search")?;
         let mut timer = ScopeDurationMeasurer::new(&self.telemetry_search_durations);
@@ -1475,6 +1480,7 @@ impl ShardOperation for RemoteShard {
             search_points,
             shard_id: Some(self.id),
             timeout: processed_timeout.map(|t| t.as_secs()),
+            idf_stats: idf_stats.as_deref().map(query_idf_stats_to_proto),
         };
         let search_batch_response = self
             .with_points_client(|mut client| async move {
@@ -1634,34 +1640,40 @@ impl ShardOperation for RemoteShard {
         requests: Arc<Vec<ShardQueryRequest>>,
         _search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let processed_timeout = Self::process_read_timeout(timeout, "query_batch")?;
         let mut timer = ScopeDurationMeasurer::new(&self.telemetry_search_durations);
         timer.set_success(false);
 
         let requests = requests.as_ref();
+        let idf_stats_proto = idf_stats.as_deref().map(query_idf_stats_to_proto);
 
         let batch_response = self
-            .with_points_client(|mut client| async move {
-                let query_points = requests
-                    .iter()
-                    .map(|request| QueryShardPoints::from(request.clone()))
-                    .collect();
+            .with_points_client(|mut client| {
+                let idf_stats_proto = idf_stats_proto.clone();
+                async move {
+                    let query_points = requests
+                        .iter()
+                        .map(|request| QueryShardPoints::from(request.clone()))
+                        .collect();
 
-                let request = QueryBatchPointsInternal {
-                    collection_name: self.collection_id.clone(),
-                    query_points,
-                    shard_id: Some(self.id),
-                    timeout: processed_timeout.map(|t| t.as_secs()),
-                };
+                    let request = QueryBatchPointsInternal {
+                        collection_name: self.collection_id.clone(),
+                        query_points,
+                        shard_id: Some(self.id),
+                        timeout: processed_timeout.map(|t| t.as_secs()),
+                        idf_stats: idf_stats_proto,
+                    };
 
-                let mut request = tonic::Request::new(request);
+                    let mut request = tonic::Request::new(request);
 
-                if let Some(timeout) = processed_timeout {
-                    request.set_timeout(timeout);
+                    if let Some(timeout) = processed_timeout {
+                        request.set_timeout(timeout);
+                    }
+
+                    client.query_batch(request).await
                 }
-
-                client.query_batch(request).await
             })
             .await?
             .into_inner();
@@ -1700,6 +1712,59 @@ impl ShardOperation for RemoteShard {
         timer.set_success(true);
 
         Ok(result)
+    }
+
+    async fn collect_idf_statistics(
+        &self,
+        query_idf: Arc<QueryIdfStats>,
+        _search_runtime_handle: &AdaptiveSearchHandle,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<Option<QueryIdfStats>> {
+        let processed_timeout = Self::process_read_timeout(timeout, "collect_idf_statistics")?;
+        let idf_proto = query_idf_stats_to_proto(query_idf.as_ref());
+
+        let response = self
+            .with_points_client(|mut client| {
+                let idf_proto = idf_proto.clone();
+                async move {
+                    let request = CollectIdfStatisticsInternal {
+                        collection_name: self.collection_id.clone(),
+                        shard_id: Some(self.id),
+                        idf_stats: Some(idf_proto),
+                        timeout: processed_timeout.map(|t| t.as_secs()),
+                    };
+                    let mut request = tonic::Request::new(request);
+                    if let Some(timeout) = processed_timeout {
+                        request.set_timeout(timeout);
+                    }
+                    match client.collect_idf_statistics(request).await {
+                        Ok(response) => Ok(Some(response.into_inner())),
+                        // Rolling-upgrade compatibility: older peers don't serve this RPC.
+                        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+                        Err(status) => Err(status),
+                    }
+                }
+            })
+            .await?;
+
+        let Some(CollectIdfStatisticsResponseInternal {
+            idf_stats,
+            hardware_usage,
+            time: _,
+        }) = response
+        else {
+            return Ok(None);
+        };
+        if let Some(hw_usage) = hardware_usage {
+            hw::accumulate_request(HardwareData::from(hw_usage));
+        }
+        let Some(idf_stats) = idf_stats else {
+            return Err(CollectionError::service_error(
+                "Missing idf_stats in CollectIdfStatisticsResponseInternal",
+            ));
+        };
+        let stats = query_idf_stats_from_proto(idf_stats)?;
+        Ok(Some(stats))
     }
 
     async fn facet(
