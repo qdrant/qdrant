@@ -912,6 +912,7 @@ fn test_multilingual_tokenizer_matches_numbers() {
         "iPhone 15",
         "型号 2024",
         "これは 2024 のテストです",
+        "これは２０２４年のテストです",
     ]
     .into_iter()
     .enumerate()
@@ -924,7 +925,9 @@ fn test_multilingual_tokenizer_matches_numbers() {
     let cases = [
         (Match::new_text("iphone"), vec![0, 1]),
         (Match::new_text("iphone 15"), vec![1]),
-        (Match::new_text("2024"), vec![2, 3]),
+        (Match::new_text("2024"), vec![2, 3, 4]),
+        (Match::new_text("２０２４"), vec![2, 3, 4]),
+        (Match::new_text("テスト 2024"), vec![3, 4]),
         (
             Match::Phrase(MatchPhrase {
                 phrase: "iphone 14".into(),

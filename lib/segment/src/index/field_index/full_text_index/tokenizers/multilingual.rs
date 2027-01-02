@@ -60,7 +60,7 @@ impl MultilingualTokenizer {
 
 // Tokenize::tokenize() function from charabia unrolled due to lifetime issues
 // when using .tokenize() on a `str` directly.
-fn charabia_token_iter(inp: &str) -> NormalizedTokenIter<'_, '_, '_, '_> {
+pub(super) fn charabia_token_iter(inp: &str) -> NormalizedTokenIter<'_, '_, '_, '_> {
     inp.segment().normalize(&DEFAULT_NORMALIZER)
 }
 
@@ -184,6 +184,12 @@ mod test {
         // Japanese
         assert_tokenization("これは 2024 のテストです", "これ|は|2024|の|テスト|です");
         assert_tokenization("2024年10月のテスト2", "2024|年|10|月|の|テスト|2");
+        // Full-width digits are the same number, whichever branch tokenizes them
+        assert_tokenization("２０２４", "2024");
+        assert_tokenization(
+            "これは２０２４年のテストです",
+            "これ|は|2024|年|の|テスト|です",
+        );
         // Without any letters, and punctuation is still skipped
         assert_tokenization("- 2024 ... !", "2024");
     }

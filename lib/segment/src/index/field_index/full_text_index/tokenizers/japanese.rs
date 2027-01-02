@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use vaporetto::{Model, Predictor, Sentence};
 
 use super::TokensProcessor;
+use super::multilingual::charabia_token_iter;
 
 /// Vaporetto prediction model. Source: https://github.com/daac-tools/vaporetto/releases/tag/v0.7.0
 const MODEL: &[u8] = include_bytes!(concat!(
@@ -62,8 +63,18 @@ impl JapaneseTokenizer {
         };
 
         // The model splits numbers between digits, and not always in the same place. Join them
-        // back, so that a number is the same token here and in the charabia branch.
+        // back and normalize them (e.g. full-width digits), so that a number is the same token
+        // here and in the charabia branch, which a query with only a number takes.
         let mut number = String::new();
+        let emit_number = |number: &mut String, emit: &mut dyn FnMut(String)| {
+            if number.is_empty() {
+                return;
+            }
+            for token in charabia_token_iter(number) {
+                emit(token.lemma.into_owned());
+            }
+            number.clear();
+        };
 
         // TODO(multilingual): Implement similar method to `iter_tokens()` that allows returning borrowed Cows instead of needlessly cloning here.
         for i in s.iter_tokens() {
@@ -76,9 +87,7 @@ impl JapaneseTokenizer {
                 number.push_str(surface);
                 continue;
             }
-            if !number.is_empty() {
-                emit(std::mem::take(&mut number));
-            }
+            emit_number(&mut number, &mut emit);
 
             // Skip if all characters are not alphanumeric.
             if surface.chars().all(|char| !char.is_alphanumeric()) {
@@ -90,9 +99,7 @@ impl JapaneseTokenizer {
             emit(surface.to_string());
         }
 
-        if !number.is_empty() {
-            emit(number);
-        }
+        emit_number(&mut number, &mut emit);
     }
 }
 
