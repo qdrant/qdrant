@@ -1330,14 +1330,21 @@ fn same_field_cardinality_respects_single_vs_multi_valued() {
 
 #[test]
 fn on_disk_single_valued_certification_survives_deletions() {
+    use common::types::PointOffsetType;
+
     use crate::data_types::index::KeywordIndexParams;
+    use crate::id_tracker::IdTracker;
+    use crate::index::field_index::FieldIndex;
+    use crate::index::field_index::map_index::MapIndex;
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
     use crate::types::PayloadSchemaParams;
 
     let dir = Builder::new().prefix("on_disk_sv_del").tempdir().unwrap();
     let _scope = ambient::test_guard();
 
-    let mut segment = build_simple_segment(dir.path(), 2, Distance::Cosine).unwrap();
     let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
     for i in 0..400usize {
         let payload: Payload = serde_json::from_value(json!({
             "kw": colors[i % colors.len()],
@@ -1345,13 +1352,23 @@ fn on_disk_single_valued_certification_survives_deletions() {
             "tags": [format!("a-{}", i % 2), format!("b-{}", i % 2)],
         }))
         .unwrap();
-        segment
-            .upsert_point(0, (i as u64).into(), only_default_vector(&[1.0, 0.0]))
-            .unwrap();
-        segment
-            .set_full_payload(0, (i as u64).into(), &payload)
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
             .unwrap();
     }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    // Use a non-appendable index so `on_disk: true` actually builds `OnDiskMapIndex`.
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker.clone(),
+        HashMap::new(),
+        dir.path(),
+        StorageType::NonAppendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
 
     let on_disk_kw =
         PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
@@ -1365,21 +1382,47 @@ fn on_disk_single_valued_certification_survives_deletions() {
             on_disk: Some(true),
             ..Default::default()
         }));
-    segment
-        .create_field_index(0, &JsonPath::new("kw"), Some(&on_disk_kw))
-        .unwrap();
-    segment
-        .create_field_index(0, &JsonPath::new("num"), Some(&on_disk_int))
-        .unwrap();
-    segment
-        .create_field_index(0, &JsonPath::new("tags"), Some(&on_disk_kw))
-        .unwrap();
+    index.set_indexed(&JsonPath::new("kw"), on_disk_kw.clone()).unwrap();
+    index.set_indexed(&JsonPath::new("num"), on_disk_int).unwrap();
+    index.set_indexed(&JsonPath::new("tags"), on_disk_kw).unwrap();
+
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("kw"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "kw field must use OnDiskMapIndex",
+    );
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("num"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::IntMapIndex(MapIndex::OnDisk(_)))),
+        "num field must use OnDiskMapIndex",
+    );
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("tags"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "tags field must use OnDiskMapIndex",
+    );
 
     // Delete one green point (id = 2): on-disk `points_count` drops from 400 to 399 while
     // `total_key_value_pairs` stays 400. Single-value certification must remain valid.
-    segment.delete_point(1, 2u64.into()).unwrap();
+    index.clear_payload(2).unwrap();
+    id_tracker
+        .borrow_mut()
+        .drop(PointIdType::NumId(2), None)
+        .unwrap();
 
-    segment.payload_index.borrow().with_view(|payload_index| {
+    index.with_view(|payload_index| {
         let kw_filter = Filter {
             must: Some(vec![Condition::Field(FieldCondition::new_match(
                 JsonPath::new("kw"),
@@ -1433,5 +1476,42 @@ fn on_disk_single_valued_certification_survives_deletions() {
             est.exp > 0,
             "multi-valued on-disk index must keep independence: {est:?}"
         );
+    });
+
+    // Delete all remaining red and blue points (plus the already-deleted green point ->
+    // 199 live points remain: 99 green + 100 yellow). Raw on-disk postings for red+blue still
+    // sum to 200, so `must_not: [red, blue]` must return deletion-aware bounds rather than
+    // collapsing to `min = exp = max = 0`.
+    for i in 0..400usize {
+        if i % colors.len() == 0 || i % colors.len() == 1 {
+            index.clear_payload(i as PointOffsetType).unwrap();
+            id_tracker
+                .borrow_mut()
+                .drop(PointIdType::NumId(i as u64), None)
+                .unwrap();
+        }
+    }
+
+    index.with_view(|payload_index| {
+        let must_not_deleted = Filter {
+            must_not: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&must_not_deleted).unwrap();
+        assert_eq!(est.min, 0, "deletion-aware lower bound: {est:?}");
+        assert!(
+            est.exp > 0 && est.exp < 199,
+            "must_not on deleted on-disk values must not collapse to zero: {est:?}"
+        );
+        assert_eq!(est.max, 199, "deletion-aware upper bound: {est:?}");
     });
 }

@@ -65,14 +65,15 @@ where
             }
             Ok(false)
         };
-        let sum_exact_values =
-            |key: &JsonPath, values: &AnyVariants| -> OperationResult<Option<usize>> {
+        let estimate_exact_values = |key: &JsonPath,
+                                     values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
                 let Some(indexes) = self.field_indexes.get(key) else {
                     return Ok(None);
                 };
                 for index in indexes {
-                    if let Some(sum) = index.sum_exact_match_values(values)? {
-                        return Ok(Some(sum));
+                    if let Some(estimation) = index.estimate_exact_match_values(values)? {
+                        return Ok(Some(estimation));
                     }
                 }
                 Ok(None)
@@ -80,7 +81,7 @@ where
         estimate_filter_with_single_valued(
             &estimator,
             &is_single_valued,
-            &sum_exact_values,
+            &estimate_exact_values,
             query,
             available_points,
         )

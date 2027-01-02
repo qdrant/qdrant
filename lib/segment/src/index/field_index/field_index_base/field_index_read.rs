@@ -6,6 +6,7 @@ use common::types::{PointOffsetType, ScoredPointOffset};
 use super::payload_field_index::PayloadFieldIndexRead;
 use crate::common::operation_error::OperationResult;
 use crate::data_types::query_context::{TextFieldStats, TextQueryContext};
+use crate::index::field_index::CardinalityEstimation;
 use crate::index::field_index::facet_index::FacetIndex;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::index::field_index::nested_index::ElementConditionChecker;
@@ -60,9 +61,12 @@ pub trait FieldIndexRead: PayloadFieldIndexRead {
     /// values on the same field are mutually exclusive rather than independent.
     fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool>;
 
-    /// Sum posting counts for `values` in one batched lookup when this index
-    /// serves exact matches for that variant type, or `Ok(None)` otherwise.
-    fn sum_exact_match_values(&self, values: &AnyVariants) -> OperationResult<Option<usize>>;
+    /// Estimate cardinality of pairwise-disjoint `values` in one batched lookup when this
+    /// index serves exact matches for that variant type, or `Ok(None)` otherwise.
+    fn estimate_exact_match_values(
+        &self,
+        values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>>;
 
     /// Number of values for `point_id`.
     fn values_count(&self, point_id: PointOffsetType) -> OperationResult<usize>;

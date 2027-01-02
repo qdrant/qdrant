@@ -283,15 +283,20 @@ fn min_should_primary_clauses(
 /// before falling back to an approximation (see `combine_min_should_estimations`).
 const MIN_SHOULD_MAX_COMBINATIONS: u128 = 100_000;
 
-/// Returns `true` if `C(n, k) <= limit`, computed without overflowing.
+/// Maximum value-set work (`C(n, min_count) * total_certified_values`) allowed in
+/// the certified same-field `min_should` enumerator before falling back to
+/// `combine_min_should_estimations`.
+const MIN_SHOULD_MAX_VALUE_WORK: u128 = 100_000;
+
+/// Returns `Some(C(n, k))` when `C(n, k) <= limit`, or `None` if it exceeds `limit`.
 ///
 /// The binomial coefficient is built up incrementally
 /// (`C(n, i + 1) = C(n, i) * (n - i) / (i + 1)`), which stays exact at every
 /// step, and short-circuits as soon as the running value exceeds `limit`.
-fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
+fn bounded_combinations(n: usize, k: usize, limit: u128) -> Option<u128> {
     if k > n {
         // C(n, k) == 0, which is within any limit.
-        return true;
+        return Some(0);
     }
     // C(n, k) == C(n, n - k); iterate over the smaller exponent.
     let k = k.min(n - k);
@@ -299,10 +304,15 @@ fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
     for i in 0..k as u128 {
         combinations = combinations.saturating_mul(n as u128 - i) / (i + 1);
         if combinations > limit {
-            return false;
+            return None;
         }
     }
-    true
+    Some(combinations)
+}
+
+/// Returns `true` if `C(n, k) <= limit`, computed without overflowing.
+fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
+    bounded_combinations(n, k, limit).is_some()
 }
 
 /// Conservative cardinality approximation for `min_should`, used when enumerating
@@ -537,10 +547,37 @@ fn sum_disjoint_values<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     if values.is_empty() {
         return Ok(CardinalityEstimation::exact(0));
+    }
+
+    if let Some(any_variants) = exact_set_to_any_variants(kind, &values)
+        && let Some(estimation) = sum_exact_values(key, &any_variants)?
+    {
+        let mut estimation = estimation.bounded_by(total);
+        if collect_primary_clauses {
+            let r#match = if values.len() == 1 {
+                match values.into_iter().next().unwrap() {
+                    ExactValue::Keyword(s) => Match::new_value(ValueVariants::String(s)),
+                    ExactValue::Integer(i) => Match::new_value(ValueVariants::Integer(i)),
+                    ExactValue::Bool(b) => Match::new_value(ValueVariants::Bool(b)),
+                }
+            } else {
+                Match::Any(MatchAny { any: any_variants })
+            };
+            estimation.primary_clauses = vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
+                    key.clone(),
+                    r#match,
+                ))),
+                exp: estimation.exp,
+            }];
+        } else {
+            estimation.primary_clauses.clear();
+        }
+        return Ok(estimation);
     }
 
     if values.len() == 1 {
@@ -557,29 +594,6 @@ where
             estimation.primary_clauses.clear();
         }
         return Ok(estimation);
-    }
-
-    if let Some(any_variants) = exact_set_to_any_variants(kind, &values)
-        && let Some(raw_sum) = sum_exact_values(key, &any_variants)?
-    {
-        let bounded = raw_sum.min(total);
-        let primary_clauses = if collect_primary_clauses {
-            vec![PrimaryClause {
-                condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
-                    key.clone(),
-                    Match::Any(MatchAny { any: any_variants }),
-                ))),
-                exp: bounded,
-            }]
-        } else {
-            Vec::new()
-        };
-        return Ok(CardinalityEstimation {
-            primary_clauses,
-            min: bounded,
-            exp: bounded,
-            max: bounded,
-        });
     }
 
     let merged_any = collect_primary_clauses
@@ -703,7 +717,7 @@ fn estimate_condition<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     match condition {
         Condition::Filter(filter) => estimate_filter_with_single_valued(
@@ -762,7 +776,7 @@ pub fn estimate_filter_with_single_valued<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     let mut must_conditions = Vec::new();
     let mut must_not_conditions = Vec::new();
@@ -820,7 +834,7 @@ fn estimate_conjunction<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     let mut groups: IndexMap<(&JsonPath, ExactMatchKind), ExactFieldGroup<'_>> = IndexMap::new();
 
@@ -978,7 +992,7 @@ fn most_selective_primary_clauses<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     let mut best: Option<(usize, Vec<PrimaryClause>)> = None;
     for (condition, _) in group.must_in.iter().chain(group.must_except.iter()) {
@@ -1017,7 +1031,7 @@ fn estimate_single_valued_group<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     let mut all_excluded = must_not_values;
     for (_, values) in &group.must_except {
@@ -1106,7 +1120,7 @@ fn estimate_should<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     let mut exact_groups: IndexMap<(&JsonPath, ExactMatchKind), Vec<ExactMatchEntry<'_>>> =
         IndexMap::new();
@@ -1176,7 +1190,7 @@ fn estimate_min_should<F, S, B>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
     S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
-    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<usize>>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     if min_count > conditions.len() {
         return Ok(CardinalityEstimation::exact(0));
@@ -1221,9 +1235,31 @@ where
         }
     }
 
-    if certified_shared_fields.is_empty()
-        || !combinations_at_most(conditions.len(), min_count, MIN_SHOULD_MAX_COMBINATIONS)
-    {
+    if certified_shared_fields.is_empty() {
+        return Ok(combine_min_should_estimations(
+            &individual,
+            min_count,
+            total,
+        ));
+    }
+
+    let total_certified_values: u128 = parsed_clauses
+        .iter()
+        .flatten()
+        .filter(|(key, kind, _)| certified_shared_fields.contains(&(*key, *kind)))
+        .map(|(_, _, clause)| match clause {
+            ExactClause::In(values) | ExactClause::Except(values) => values.len() as u128,
+        })
+        .sum();
+
+    let within_budget =
+        bounded_combinations(conditions.len(), min_count, MIN_SHOULD_MAX_COMBINATIONS).is_some_and(
+            |combinations| {
+                combinations.saturating_mul(total_certified_values) <= MIN_SHOULD_MAX_VALUE_WORK
+            },
+        );
+
+    if !within_budget {
         return Ok(combine_min_should_estimations(
             &individual,
             min_count,
@@ -2177,7 +2213,10 @@ mod tests {
         clippy::unnecessary_wraps,
         reason = "estimate_filter_with_single_valued expects an OperationResult"
     )]
-    fn no_batch_sum(_key: &JsonPath, _values: &AnyVariants) -> OperationResult<Option<usize>> {
+    fn no_batch_sum(
+        _key: &JsonPath,
+        _values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
         Ok(None)
     }
 
@@ -2445,7 +2484,9 @@ mod tests {
             leaf_calls.set(leaf_calls.get() + 1);
             exact_match_test_estimator(condition)
         };
-        let batch_sum = |key: &JsonPath, values: &AnyVariants| -> OperationResult<Option<usize>> {
+        let batch_sum = |key: &JsonPath,
+                         values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
             batch_calls.set(batch_calls.get() + 1);
             if key.to_string() != "kw" {
                 return Ok(None);
@@ -2460,7 +2501,7 @@ mod tests {
                     _ => 0,
                 })
                 .sum();
-            Ok(Some(sum))
+            Ok(Some(CardinalityEstimation::exact(sum)))
         };
 
         let filter = Filter {
@@ -2587,5 +2628,77 @@ mod tests {
             10,
             "certified min_should must reuse leaf estimates across combinations"
         );
+    }
+
+    #[test]
+    fn min_should_value_work_budget_falls_back_for_large_multi_value_clauses() {
+        use std::cell::Cell;
+
+        let make_any_conditions = |count: usize, values_per_clause: usize| -> Vec<Condition> {
+            (0..count)
+                .map(|_| {
+                    let values = (0..values_per_clause).map(|v| format!("v{v}")).collect();
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new("kw"),
+                        Match::new_any(AnyVariants::Strings(values)),
+                    ))
+                })
+                .collect()
+        };
+
+        let make_except_conditions = |count: usize, values_per_clause: usize| -> Vec<Condition> {
+            (0..count)
+                .map(|c| {
+                    let values = (0..values_per_clause)
+                        .map(|v| format!("c{c}_v{v}"))
+                        .collect();
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new("kw"),
+                        Match::new_except(AnyVariants::Strings(values)),
+                    ))
+                })
+                .collect()
+        };
+
+        // 12 clauses * 200 values = 2,400 values; C(12, 4) = 495 -> work = 1,188,000 > budget,
+        // even though 495 << MIN_SHOULD_MAX_COMBINATIONS (100,000).
+        for (label, conditions) in [
+            ("large Any", make_any_conditions(12, 200)),
+            ("large disjoint Except", make_except_conditions(12, 200)),
+        ] {
+            let calls = Cell::new(0usize);
+            let estimator = |_condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                calls.set(calls.get() + 1);
+                Ok(CardinalityEstimation::exact(200))
+            };
+            let filter = Filter {
+                min_should: Some(MinShould {
+                    conditions,
+                    min_count: 4,
+                }),
+                ..Default::default()
+            };
+            let est = estimate_filter_with_single_valued(
+                &estimator,
+                &single_valued_kw,
+                &no_batch_sum,
+                &filter,
+                TOTAL,
+            )
+            .unwrap();
+            let expected = combine_min_should_estimations(
+                &vec![CardinalityEstimation::exact(200); 12],
+                4,
+                TOTAL,
+            );
+            assert_eq!(
+                calls.get(),
+                12,
+                "{label}: fallback must only estimate each leaf once"
+            );
+            assert_eq!(est.min, expected.min, "{label}: min mismatch");
+            assert_eq!(est.exp, expected.exp, "{label}: exp mismatch");
+            assert_eq!(est.max, expected.max, "{label}: max mismatch");
+        }
     }
 }

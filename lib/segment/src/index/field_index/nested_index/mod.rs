@@ -565,7 +565,10 @@ impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex
         Ok(false)
     }
 
-    fn sum_exact_match_values(&self, _values: &AnyVariants) -> OperationResult<Option<usize>> {
+    fn estimate_exact_match_values(
+        &self,
+        _values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
         Ok(None)
     }
 

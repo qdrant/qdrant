@@ -220,13 +220,16 @@ impl FieldIndexRead for FieldIndex {
         }
     }
 
-    fn sum_exact_match_values(&self, values: &AnyVariants) -> OperationResult<Option<usize>> {
+    fn estimate_exact_match_values(
+        &self,
+        values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
         match (self, values) {
             (FieldIndex::KeywordIndex(index), AnyVariants::Strings(strings)) => index
-                .sum_counts_for_values(strings.iter().map(String::as_str))
+                .estimate_disjoint_values(strings.iter().map(String::as_str))
                 .map(Some),
             (FieldIndex::IntMapIndex(index), AnyVariants::Integers(integers)) => {
-                index.sum_counts_for_values(integers.iter()).map(Some)
+                index.estimate_disjoint_values(integers.iter()).map(Some)
             }
             (
                 FieldIndex::KeywordIndex(_)

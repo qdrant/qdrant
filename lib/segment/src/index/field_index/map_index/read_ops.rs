@@ -158,16 +158,41 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         points_count > 0 && self.get_values_count() == points_count
     }
 
-    /// Sum posting counts across `values` using a single batched lookup.
-    fn sum_counts_for_values<'v>(
+    /// Estimate the cardinality of pairwise-disjoint exact values on a single-valued
+    /// map index using a single batched lookup.
+    ///
+    /// For on-disk indexes whose stored posting counts include runtime deletions
+    /// (`get_values_count() > get_indexed_points()` while certified single-valued),
+    /// converts the build-time posting sum into deletion-aware live bounds rather than
+    /// treating it as an exact live count.
+    fn estimate_disjoint_values<'v>(
         &self,
         values: impl Iterator<Item = &'v N>,
-    ) -> OperationResult<usize> {
-        let mut total = 0usize;
+    ) -> OperationResult<CardinalityEstimation> {
+        let mut raw_sum = 0usize;
         self.count_for_values_batch(values, |count| {
-            total = total.saturating_add(count.unwrap_or(0));
+            raw_sum = raw_sum.saturating_add(count.unwrap_or(0));
         })?;
-        Ok(total)
+        let live_points = self.get_indexed_points();
+        if live_points == 0 || raw_sum == 0 {
+            return Ok(CardinalityEstimation::exact(0));
+        }
+        let build_points = self.get_values_count();
+        if self.is_single_valued() && build_points > live_points {
+            let deleted = build_points - live_points;
+            let min = raw_sum.saturating_sub(deleted).min(live_points);
+            let max = raw_sum.min(live_points);
+            let exp = ((raw_sum as f64 * (live_points as f64 / build_points as f64)).round()
+                as usize)
+                .clamp(min, max);
+            return Ok(CardinalityEstimation {
+                primary_clauses: vec![],
+                min,
+                exp,
+                max,
+            });
+        }
+        Ok(CardinalityEstimation::exact(raw_sum.min(live_points)))
     }
 
     fn get_telemetry_data(&self) -> PayloadIndexTelemetry {
@@ -631,12 +656,12 @@ where
         <Self as MapIndexRead<'_, N>>::is_single_valued(self)
     }
 
-    /// Convenience wrapper around [`MapIndexRead::sum_counts_for_values`].
-    pub fn sum_counts_for_values<'v>(
+    /// Convenience wrapper around [`MapIndexRead::estimate_disjoint_values`].
+    pub fn estimate_disjoint_values<'v>(
         &self,
         values: impl Iterator<Item = &'v N>,
-    ) -> OperationResult<usize> {
-        <Self as MapIndexRead<'_, N>>::sum_counts_for_values(self, values)
+    ) -> OperationResult<CardinalityEstimation> {
+        <Self as MapIndexRead<'_, N>>::estimate_disjoint_values(self, values)
     }
 
     /// Convenience wrapper around [`MapIndexRead::values_count`] for callers

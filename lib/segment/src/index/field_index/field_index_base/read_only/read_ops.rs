@@ -248,13 +248,16 @@ impl<S: UniversalReadExt> FieldIndexRead for ReadOnlyFieldIndex<S> {
         }
     }
 
-    fn sum_exact_match_values(&self, values: &AnyVariants) -> OperationResult<Option<usize>> {
+    fn estimate_exact_match_values(
+        &self,
+        values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
         match (self, values) {
             (ReadOnlyFieldIndex::KeywordIndex(idx), AnyVariants::Strings(strings)) => idx
-                .sum_counts_for_values(strings.iter().map(String::as_str))
+                .estimate_disjoint_values(strings.iter().map(String::as_str))
                 .map(Some),
             (ReadOnlyFieldIndex::IntMapIndex(idx), AnyVariants::Integers(integers)) => {
-                idx.sum_counts_for_values(integers.iter()).map(Some)
+                idx.estimate_disjoint_values(integers.iter()).map(Some)
             }
             (
                 ReadOnlyFieldIndex::KeywordIndex(_)
