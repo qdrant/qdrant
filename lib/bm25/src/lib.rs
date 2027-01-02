@@ -5,7 +5,7 @@
 //! / [`Bm25::embed_document`] to get a [`SparseEmbedding`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use murmur3_32::Murmur3;
@@ -142,22 +142,22 @@ impl Bm25 {
     fn term_frequency(&self, tokens: &[Cow<'_, str>]) -> BTreeMap<u32, f32> {
         let doc_len = tokens.len() as f64;
 
-        let mut counter: HashMap<&str, u32> = HashMap::new();
+        let mut counter: BTreeMap<u32, u32> = BTreeMap::new();
         for token in tokens {
-            *counter.entry(token.as_ref()).or_insert(0) += 1;
+            *counter.entry(token_id(token)).or_insert(0) += 1;
         }
 
         let Bm25Params { k1, b, avg_doc_len } = self.params;
 
-        let mut tf_map = BTreeMap::new();
-        for (token, count) in &counter {
-            let id = token_id(token);
-            let n = f64::from(*count);
-            let mut tf = n * (k1 + 1.0);
-            tf /= k1.mul_add(1.0 - b + b * doc_len / avg_doc_len, n);
-            tf_map.insert(id, tf as f32);
-        }
-        tf_map
+        counter
+            .into_iter()
+            .map(|(id, count)| {
+                let n = f64::from(count);
+                let mut tf = n * (k1 + 1.0);
+                tf /= k1.mul_add(1.0 - b + b * doc_len / avg_doc_len, n);
+                (id, tf as f32)
+            })
+            .collect()
     }
 }
 
@@ -293,5 +293,26 @@ mod tests {
                 "expected validation failure for {params:?}",
             );
         }
+    }
+
+    #[test]
+    fn colliding_token_ids_accumulate_counts() {
+        // Two distinct tokens that hash to the same 31-bit token_id.
+        let a = "t24266";
+        let b = "t120296";
+        assert_eq!(token_id(a), token_id(b));
+
+        let params = Bm25Params {
+            k1: 1.2,
+            b: 0.75,
+            avg_doc_len: 4.0,
+        };
+        let bm = Bm25::new(params).unwrap();
+
+        // 3 occurrences of `a` + 1 occurrence of `b` should have the same TF weight
+        // as 4 occurrences of `a` (total count = 4, doc_len = 4).
+        let mixed = bm.embed_document(&ws(&format!("{a} {a} {a} {b}")));
+        let same = bm.embed_document(&ws(&format!("{a} {a} {a} {a}")));
+        assert_eq!(mixed, same);
     }
 }
