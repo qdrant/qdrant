@@ -4922,7 +4922,7 @@ impl PayloadSelector {
                 selector
                     .exclude
                     .iter()
-                    .all(|pattern| !pattern.check_exclude_pattern(key))
+                    .all(|pattern| !key.check_exclude_pattern(pattern))
             })
             .into(),
         }
