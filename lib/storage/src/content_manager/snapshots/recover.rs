@@ -23,6 +23,7 @@ use shard::snapshots::snapshot_manifest::RecoveryType;
 
 use crate::content_manager::collection_meta_ops::{
     CollectionMetaOperations, CreateCollectionOperation, CreatePayloadIndex,
+    DeleteCollectionOperation,
 };
 use crate::content_manager::snapshots::download::download_snapshot;
 use crate::content_manager::snapshots::download_result::DownloadResult;
@@ -312,247 +313,537 @@ pub(super) async fn recover_from_snapshot_data(
 
     let schema = payload_schema.read().schema.clone();
 
-    let collection = match toc.get_collection(collection_pass).await.ok() {
-        Some(collection) => collection,
-        None => {
-            log::debug!("Collection {collection_pass} does not exist, creating it");
-            let operation = CollectionMetaOperations::CreateCollection(
-                CreateCollectionOperation::for_existing_collection(
-                    collection_pass.to_string(),
-                    snapshot_config.clone().into(),
-                )?,
-            );
-            dispatcher
-                .submit_collection_meta_op(operation, auth.clone(), None)
-                .await?;
-
-            // Since we not just copy files into a collection dir,
-            // but create collection in consensus and then copy data into recreated collection,
-            // we also need to register all associated payload indexes in consensus.
-            for (field_name, field_schema) in schema.iter() {
-                let consensus_op =
-                    CollectionMetaOperations::CreatePayloadIndex(CreatePayloadIndex {
-                        collection_name: collection_pass.to_string(),
-                        field_name: field_name.clone(),
-                        field_schema: field_schema.clone(),
-                    });
-
+    let mut created_collection = false;
+    let result: Result<bool, StorageError> = async {
+        let collection = match toc.get_collection(collection_pass).await.ok() {
+            Some(collection) => collection,
+            None => {
+                log::debug!("Collection {collection_pass} does not exist, creating it");
+                let operation = CollectionMetaOperations::CreateCollection(
+                    CreateCollectionOperation::for_existing_collection(
+                        collection_pass.to_string(),
+                        snapshot_config.clone().into(),
+                    )?,
+                );
                 dispatcher
-                    .submit_collection_meta_op(consensus_op, auth.clone(), None)
+                    .submit_collection_meta_op(operation, auth.clone(), None)
                     .await?;
+                created_collection = true;
+
+                // Since we not just copy files into a collection dir,
+                // but create collection in consensus and then copy data into recreated collection,
+                // we also need to register all associated payload indexes in consensus.
+                for (field_name, field_schema) in schema.iter() {
+                    let consensus_op =
+                        CollectionMetaOperations::CreatePayloadIndex(CreatePayloadIndex {
+                            collection_name: collection_pass.to_string(),
+                            field_name: field_name.clone(),
+                            field_schema: field_schema.clone(),
+                        });
+
+                    dispatcher
+                        .submit_collection_meta_op(consensus_op, auth.clone(), None)
+                        .await?;
+                }
+
+                toc.get_collection(collection_pass).await?
             }
+        };
 
-            toc.get_collection(collection_pass).await?
-        }
-    };
+        let state = collection.state().await;
 
-    let state = collection.state().await;
+        check_params_compatible(&snapshot_config.params, &state.config.params)?;
 
-    check_params_compatible(&snapshot_config.params, &state.config.params)?;
+        let is_manual_recovery_state_supported = toc
+            .get_channel_service()
+            .all_peers_at_version(&MANUAL_RECOVERY_SHARD_STATE_VERSION);
 
-    let is_manual_recovery_state_supported = toc
-        .get_channel_service()
-        .all_peers_at_version(&MANUAL_RECOVERY_SHARD_STATE_VERSION);
+        let recovery_state = if is_manual_recovery_state_supported {
+            ReplicaState::ManualRecovery
+        } else {
+            ReplicaState::Partial
+        };
 
-    let recovery_state = if is_manual_recovery_state_supported {
-        ReplicaState::ManualRecovery
-    } else {
-        ReplicaState::Partial
-    };
+        let local_states_before_recovery: HashMap<_, _> = state
+            .shards
+            .iter()
+            .filter_map(|(&shard_id, shard_info)| {
+                shard_info
+                    .replicas
+                    .get(&this_peer_id)
+                    .copied()
+                    .map(|replica_state| (shard_id, replica_state))
+            })
+            .collect();
 
-    let local_states_before_recovery: HashMap<_, _> = state
-        .shards
-        .iter()
-        .filter_map(|(&shard_id, shard_info)| {
-            shard_info
-                .replicas
-                .get(&this_peer_id)
-                .copied()
-                .map(|replica_state| (shard_id, replica_state))
-        })
-        .collect();
-
-    // Deactivate collection local shards during recovery
-    for (shard_id, shard_info) in &state.shards {
-        let local_shard_state = shard_info.replicas.get(&this_peer_id);
-        match local_shard_state {
-            Some(state) if state != &recovery_state => {
-                toc.send_set_replica_state_proposal(
-                    collection_pass.to_string(),
-                    this_peer_id,
-                    *shard_id,
-                    recovery_state,
-                    None,
-                )?;
-            }
-            Some(_) | None => {} // Shard is not on this node, skip
-        }
-    }
-
-    let priority = priority.unwrap_or_default();
-
-    // Recover shards from the snapshot
-    for (shard_id, shard_info) in &state.shards {
-        let snapshot_shard_path = check_shard_path(tmp_collection_dir.path(), *shard_id).await?;
-        log::debug!(
-            "Recovering shard {} from {}",
-            shard_id,
-            snapshot_shard_path.display(),
-        );
-
-        // Restoring the shard also triggers its optimizers, so an unoptimized snapshot does not
-        // remain in grey state (see `ShardReplicaSet::restore_local_replica_from`).
-        // See: <https://github.com/qdrant/qdrant/issues/5139>
-        //
-        // TODO:
-        //   `_do_recover_from_snapshot` is not *yet* analyzed/organized for cancel safety,
-        //   but `recover_local_shard_from` requires `cancel::CancellationToken` argument *now*,
-        //   so we provide a token that is never triggered (in this case `recover_local_shard_from`
-        //   works *exactly* as before the `cancel::CancellationToken` parameter was added to it)
-        let recovered = collection
-            .recover_local_shard_from(
-                &snapshot_shard_path,
-                RecoveryType::Full,
-                *shard_id,
-                cancel::CancellationToken::new(),
-            )
-            .await?;
-
-        if !recovered {
-            log::debug!("Shard {shard_id} is not in snapshot");
-
-            // This peer may have been switched into recovery state before restore. If the snapshot
-            // does not contain local data for this shard, revert to previous state so the replica
-            // is not left stuck in `Partial`/`ManualRecovery`.
-            if let Some(previous_state) = local_states_before_recovery.get(shard_id).copied()
-                && previous_state != recovery_state
-            {
-                if toc.is_distributed() {
+        // Deactivate collection local shards during recovery
+        for (shard_id, shard_info) in &state.shards {
+            let local_shard_state = shard_info.replicas.get(&this_peer_id);
+            match local_shard_state {
+                Some(state) if state != &recovery_state => {
                     toc.send_set_replica_state_proposal(
                         collection_pass.to_string(),
                         this_peer_id,
                         *shard_id,
-                        previous_state,
-                        Some(recovery_state),
-                    )?;
-                } else {
-                    collection
-                        .set_shard_replica_state(
-                            *shard_id,
-                            this_peer_id,
-                            previous_state,
-                            Some(recovery_state),
-                        )
-                        .await?;
-                }
-            }
-
-            continue;
-        }
-
-        // Staging delay: Allow observing Partial state before activation
-        #[cfg(feature = "staging")]
-        {
-            let delay_secs: f64 = std::env::var("QDRANT__STAGING__SNAPSHOT_RECOVERY_DELAY")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            if delay_secs > 0.0 {
-                log::debug!(
-                    "Staging: Delaying shard {shard_id} activation for {delay_secs}s (shard is in Partial state)"
-                );
-                tokio::time::sleep(std::time::Duration::from_secs_f64(delay_secs)).await;
-                log::debug!("Staging: Delay complete, proceeding with activation");
-            }
-        }
-
-        // If this is the only replica, we can activate it
-        // If not - de-sync is possible, so we need to run synchronization
-        let other_active_replicas: Vec<_> = shard_info
-            .replicas
-            .iter()
-            .filter(|&(&peer_id, &state)| {
-                // Check if there are *other* active replicas, after recovering collection snapshot.
-                // This should include `ReshardingScaleDown` replicas.
-
-                let is_active = matches!(
-                    state,
-                    ReplicaState::Active | ReplicaState::ReshardingScaleDown
-                );
-
-                peer_id != this_peer_id && is_active
-            })
-            .collect();
-
-        if other_active_replicas.is_empty() {
-            // No other active replicas, we can activate this shard
-            // as there is no de-sync possible
-            activate_shard(toc, &collection, this_peer_id, shard_id).await?;
-        } else {
-            match priority {
-                SnapshotPriority::NoSync => {
-                    activate_shard(toc, &collection, this_peer_id, shard_id).await?;
-                }
-
-                SnapshotPriority::Snapshot => {
-                    // Snapshot is the source of truth, we need to remove all other replicas
-                    activate_shard(toc, &collection, this_peer_id, shard_id).await?;
-
-                    let replicas_to_keep = state.config.params.replication_factor.get() - 1;
-                    let mut replicas_to_remove = other_active_replicas
-                        .len()
-                        .saturating_sub(replicas_to_keep as usize);
-
-                    for (peer_id, _) in other_active_replicas {
-                        if replicas_to_remove > 0 {
-                            // Don't need more replicas, remove this one
-                            replicas_to_remove -= 1;
-
-                            toc.request_remove_replica(
-                                collection_pass.to_string(),
-                                *shard_id,
-                                *peer_id,
-                            )?;
-                        } else {
-                            toc.send_set_replica_state_proposal(
-                                collection_pass.to_string(),
-                                *peer_id,
-                                *shard_id,
-                                ReplicaState::Dead,
-                                None,
-                            )?;
-                        }
-                    }
-                }
-
-                SnapshotPriority::Replica => {
-                    // Replica is the source of truth, we need to sync recovered data with this replica
-                    let (replica_peer_id, _state) =
-                        other_active_replicas.into_iter().next().unwrap();
-                    log::debug!(
-                        "Running synchronization for shard {shard_id} of collection {collection_pass} from {replica_peer_id}",
-                    );
-
-                    // assume that if there is another peers, the server is distributed
-                    toc.request_shard_transfer(
-                        collection_pass.to_string(),
-                        *shard_id,
-                        *replica_peer_id,
-                        this_peer_id,
-                        true,
+                        recovery_state,
                         None,
                     )?;
                 }
-
-                // `ShardTransfer` is only used during snapshot *shard transfer*.
-                // It is only exposed in internal gRPC API and only used for *shard* snapshot recovery.
-                SnapshotPriority::ShardTransfer => unreachable!(),
+                Some(_) | None => {} // Shard is not on this node, skip
             }
+        }
+
+        let priority = priority.unwrap_or_default();
+
+        // Recover shards from the snapshot
+        for (shard_id, shard_info) in &state.shards {
+            let snapshot_shard_path = check_shard_path(tmp_collection_dir.path(), *shard_id).await?;
+            log::debug!(
+                "Recovering shard {} from {}",
+                shard_id,
+                snapshot_shard_path.display(),
+            );
+
+            // Restoring the shard also triggers its optimizers, so an unoptimized snapshot does not
+            // remain in grey state (see `ShardReplicaSet::restore_local_replica_from`).
+            // See: <https://github.com/qdrant/qdrant/issues/5139>
+            //
+            // TODO:
+            //   `_do_recover_from_snapshot` is not *yet* analyzed/organized for cancel safety,
+            //   but `recover_local_shard_from` requires `cancel::CancellationToken` argument *now*,
+            //   so we provide a token that is never triggered (in this case `recover_local_shard_from`
+            //   works *exactly* as before the `cancel::CancellationToken` parameter was added to it)
+            let recovered = collection
+                .recover_local_shard_from(
+                    &snapshot_shard_path,
+                    RecoveryType::Full,
+                    *shard_id,
+                    cancel::CancellationToken::new(),
+                )
+                .await?;
+
+            if !recovered {
+                log::debug!("Shard {shard_id} is not in snapshot");
+
+                // This peer may have been switched into recovery state before restore. If the snapshot
+                // does not contain local data for this shard, revert to previous state so the replica
+                // is not left stuck in `Partial`/`ManualRecovery`.
+                if let Some(previous_state) = local_states_before_recovery.get(shard_id).copied()
+                    && previous_state != recovery_state
+                {
+                    if toc.is_distributed() {
+                        toc.send_set_replica_state_proposal(
+                            collection_pass.to_string(),
+                            this_peer_id,
+                            *shard_id,
+                            previous_state,
+                            Some(recovery_state),
+                        )?;
+                    } else {
+                        collection
+                            .set_shard_replica_state(
+                                *shard_id,
+                                this_peer_id,
+                                previous_state,
+                                Some(recovery_state),
+                            )
+                            .await?;
+                    }
+                }
+
+                continue;
+            }
+
+            // Staging delay: Allow observing Partial state before activation
+            #[cfg(feature = "staging")]
+            {
+                let delay_secs: f64 = std::env::var("QDRANT__STAGING__SNAPSHOT_RECOVERY_DELAY")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                if delay_secs > 0.0 {
+                    log::debug!(
+                        "Staging: Delaying shard {shard_id} activation for {delay_secs}s (shard is in Partial state)"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(delay_secs)).await;
+                    log::debug!("Staging: Delay complete, proceeding with activation");
+                }
+            }
+
+            // If this is the only replica, we can activate it
+            // If not - de-sync is possible, so we need to run synchronization
+            let other_active_replicas: Vec<_> = shard_info
+                .replicas
+                .iter()
+                .filter(|&(&peer_id, &state)| {
+                    // Check if there are *other* active replicas, after recovering collection snapshot.
+                    // This should include `ReshardingScaleDown` replicas.
+
+                    let is_active = matches!(
+                        state,
+                        ReplicaState::Active | ReplicaState::ReshardingScaleDown
+                    );
+
+                    peer_id != this_peer_id && is_active
+                })
+                .collect();
+
+            if other_active_replicas.is_empty() {
+                // No other active replicas, we can activate this shard
+                // as there is no de-sync possible
+                activate_shard(toc, &collection, this_peer_id, shard_id).await?;
+            } else {
+                match priority {
+                    SnapshotPriority::NoSync => {
+                        activate_shard(toc, &collection, this_peer_id, shard_id).await?;
+                    }
+
+                    SnapshotPriority::Snapshot => {
+                        // Snapshot is the source of truth, we need to remove all other replicas
+                        activate_shard(toc, &collection, this_peer_id, shard_id).await?;
+
+                        let replicas_to_keep = state.config.params.replication_factor.get() - 1;
+                        let mut replicas_to_remove = other_active_replicas
+                            .len()
+                            .saturating_sub(replicas_to_keep as usize);
+
+                        for (peer_id, _) in other_active_replicas {
+                            if replicas_to_remove > 0 {
+                                // Don't need more replicas, remove this one
+                                replicas_to_remove -= 1;
+
+                                toc.request_remove_replica(
+                                    collection_pass.to_string(),
+                                    *shard_id,
+                                    *peer_id,
+                                )?;
+                            } else {
+                                toc.send_set_replica_state_proposal(
+                                    collection_pass.to_string(),
+                                    *peer_id,
+                                    *shard_id,
+                                    ReplicaState::Dead,
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+
+                    SnapshotPriority::Replica => {
+                        // Replica is the source of truth, we need to sync recovered data with this replica
+                        let (replica_peer_id, _state) =
+                            other_active_replicas.into_iter().next().unwrap();
+                        log::debug!(
+                            "Running synchronization for shard {shard_id} of collection {collection_pass} from {replica_peer_id}",
+                        );
+
+                        // assume that if there is another peers, the server is distributed
+                        toc.request_shard_transfer(
+                            collection_pass.to_string(),
+                            *shard_id,
+                            *replica_peer_id,
+                            this_peer_id,
+                            true,
+                            None,
+                        )?;
+                    }
+
+                    // `ShardTransfer` is only used during snapshot *shard transfer*.
+                    // It is only exposed in internal gRPC API and only used for *shard* snapshot recovery.
+                    SnapshotPriority::ShardTransfer => unreachable!(),
+                }
+            }
+        }
+
+        // Remove tmp collection dir
+        tokio_fs::remove_dir_all(&tmp_collection_dir).await?;
+
+        Ok(true)
+    }
+    .await;
+
+    if result.is_err() && created_collection {
+        let cleanup = CollectionMetaOperations::DeleteCollection(DeleteCollectionOperation(
+            collection_pass.to_string(),
+        ));
+        if let Err(err) = dispatcher
+            .submit_collection_meta_op(cleanup, auth.clone(), None)
+            .await
+        {
+            log::error!(
+                "Failed to delete collection {collection_pass} after failed snapshot recovery: {err}",
+            );
         }
     }
 
-    // Remove tmp collection dir
-    tokio_fs::remove_dir_all(&tmp_collection_dir).await?;
+    result
+}
 
-    Ok(true)
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use collection::optimizers_builder::OptimizersConfig;
+    use collection::shards::channel_service::ChannelService;
+    use common::ambient::{AmbientContext, AmbientFutureExt};
+    use common::budget::ResourceBudget;
+    use common::load_concurrency::LoadConcurrencyConfig;
+    use common::mmap;
+    use common::tar_unpack::tar_unpack_file;
+    use fs_err as fs;
+    use tempfile::{Builder, TempDir};
+
+    use super::*;
+    use crate::content_manager::collection_meta_ops::CreateCollection;
+    use crate::content_manager::toc::TableOfContent;
+    use crate::rbac::{Access, CollectionMultipass};
+    use crate::types::{LimitsConfig, PerformanceConfig, StorageConfig};
+
+    const SOURCE: &str = "source";
+    const RECOVERED: &str = "recovered";
+
+    fn new_test_dispatcher() -> (TempDir, tokio::runtime::Handle, Dispatcher) {
+        let storage_dir = Builder::new().prefix("storage").tempdir().unwrap();
+        let config = StorageConfig {
+            storage_path: storage_dir.path().to_path_buf(),
+            snapshots_path: storage_dir.path().join("snapshots"),
+            snapshots_config: Default::default(),
+            temp_path: None,
+            #[expect(deprecated)]
+            on_disk_payload: false,
+            payload: None,
+            optimizers: OptimizersConfig {
+                deleted_threshold: 0.5,
+                vacuum_min_vector_number: 100,
+                default_segment_number: 1,
+                max_segment_size: None,
+                #[expect(deprecated)]
+                memmap_threshold: None,
+                indexing_threshold: Some(100),
+                flush_interval_sec: 2,
+                max_optimization_threads: Some(1),
+                prevent_unoptimized: None,
+            },
+            optimizers_overwrite: None,
+            wal: Default::default(),
+            performance: PerformanceConfig {
+                max_search_threads: 1,
+                max_optimization_runtime_threads: 1,
+                optimizer_cpu_budget: 0,
+                optimizer_io_budget: 0,
+                update_rate_limit: None,
+                search_timeout_sec: None,
+                incoming_shard_transfers_limit: Some(1),
+                outgoing_shard_transfers_limit: Some(1),
+                async_scorer: None,
+                io_uring: None,
+                load_concurrency: LoadConcurrencyConfig::default(),
+                temp_segment_absorb_max_points: None,
+            },
+            hnsw_index: Default::default(),
+            hnsw_global_config: Default::default(),
+            mmap_advice: mmap::Advice::Random,
+            low_memory_mode: Default::default(),
+            node_type: Default::default(),
+            update_queue_size: Default::default(),
+            handle_collection_load_errors: false,
+            recovery_mode: None,
+            update_concurrency: Some(NonZeroUsize::new(1).unwrap()),
+            shard_transfer_method: None,
+            collection: None,
+            max_collections: None,
+            limits: LimitsConfig {
+                max_shard_number: None,
+                max_named_vectors: None,
+            },
+            quotas: Default::default(),
+        };
+
+        let toc = Arc::new(
+            TableOfContent::new(
+                &config,
+                ResourceBudget::default(),
+                ChannelService::new(6333, false, None, None),
+                0,
+                None,
+            )
+            .unwrap(),
+        );
+        let handle = toc.general_runtime_handle().clone();
+        (storage_dir, handle, Dispatcher::new(toc))
+    }
+
+    fn create_source_collection(
+        handle: &tokio::runtime::Handle,
+        dispatcher: &Dispatcher,
+        auth: &Auth,
+    ) {
+        let create: CreateCollection = serde_json::from_value(serde_json::json!({
+            "vectors": {"size": 4, "distance": "Dot"},
+            "shard_number": 1,
+        }))
+        .unwrap();
+        handle
+            .block_on(dispatcher.submit_collection_meta_op(
+                CollectionMetaOperations::CreateCollection(
+                    CreateCollectionOperation::new(SOURCE.to_string(), create).unwrap(),
+                ),
+                auth.clone(),
+                None,
+            ))
+            .unwrap();
+    }
+
+    /// Unpack a collection snapshot and corrupt every segment's payload index config.
+    ///
+    /// The snapshot passes restore validation, but loading the restored shard fails after the
+    /// collection has already been created.
+    fn unpack_corrupted_snapshot(
+        archive: &std::path::Path,
+        temp_parent: &std::path::Path,
+    ) -> TempDir {
+        let snapshot_dir = Builder::new()
+            .prefix("unpacked-snapshot")
+            .tempdir_in(temp_parent)
+            .unwrap();
+        tar_unpack_file(archive, snapshot_dir.path()).unwrap();
+
+        let mut segment_tars = Vec::new();
+        for shard in fs::read_dir(snapshot_dir.path()).unwrap() {
+            let shard_path = shard.unwrap().path();
+            let segments_dir = shard_path.join("segments");
+            if !segments_dir.is_dir() {
+                continue;
+            }
+            for segment in fs::read_dir(&segments_dir).unwrap() {
+                let path = segment.unwrap().path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("tar") {
+                    segment_tars.push(path);
+                }
+            }
+        }
+        assert!(!segment_tars.is_empty(), "snapshot has no segments");
+
+        for segment_tar in segment_tars {
+            let segments_dir = segment_tar.parent().unwrap();
+            let segment_dir = segments_dir.join(segment_tar.file_stem().unwrap());
+            tar_unpack_file(&segment_tar, &segment_dir).unwrap();
+            fs::remove_file(&segment_tar).unwrap();
+
+            // Lay out the segment as `restore_snapshot_in_place` would before validation
+            let inner = segment_dir.join("snapshot");
+            if inner.is_dir() {
+                let files = inner.join("files");
+                if files.is_dir() {
+                    move_entries(&files, &inner);
+                    fs::remove_dir(&files).unwrap();
+                }
+                move_entries(&inner, &segment_dir);
+                fs::remove_dir(&inner).unwrap();
+            }
+
+            let payload_config = find_file(&segment_dir, "config.json")
+                .into_iter()
+                .find(|path| path.parent().unwrap().ends_with("payload_index"))
+                .expect("segment snapshot has a payload index config");
+            fs::write(payload_config, "corrupted").unwrap();
+        }
+
+        snapshot_dir
+    }
+
+    fn move_entries(from: &std::path::Path, to: &std::path::Path) {
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            fs::rename(&path, to.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+
+    fn find_file(dir: &std::path::Path, file_name: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(find_file(&path, file_name));
+            } else if path.file_name().and_then(|name| name.to_str()) == Some(file_name) {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn failed_snapshot_recovery_removes_newly_created_collection() {
+        let (storage_dir, handle, dispatcher) = new_test_dispatcher();
+        let auth = Auth::new_internal(Access::full("snapshot recovery test"));
+        create_source_collection(&handle, &dispatcher, &auth);
+
+        let source_pass = CollectionMultipass.issue_pass(SOURCE);
+        let snapshot = handle
+            .block_on(
+                dispatcher
+                    .toc(&auth, &new_unchecked_verification_pass())
+                    .create_snapshot(&source_pass),
+            )
+            .unwrap();
+        let archive = dispatcher
+            .toc(&auth, &new_unchecked_verification_pass())
+            .snapshots_path_for_collection(SOURCE)
+            .join(&snapshot.name);
+
+        let recovered_pass = CollectionMultipass.issue_pass(RECOVERED);
+        let corrupt_snapshot = unpack_corrupted_snapshot(&archive, storage_dir.path());
+        let error = handle
+            .block_on(
+                recover_from_snapshot_data(
+                    &dispatcher,
+                    &auth,
+                    &recovered_pass,
+                    SnapshotData::Unpacked(corrupt_snapshot),
+                    None,
+                )
+                .measured(AmbientContext::new()),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to deserialize"),
+            "unexpected recovery error: {error}"
+        );
+
+        let toc = dispatcher.toc(&auth, &new_unchecked_verification_pass());
+        assert!(
+            handle
+                .block_on(toc.get_collection(&recovered_pass))
+                .is_err()
+        );
+        assert!(
+            !storage_dir
+                .path()
+                .join("collections")
+                .join(RECOVERED)
+                .exists()
+        );
+
+        // A failed recovery into an existing collection must keep it
+        let corrupt_snapshot = unpack_corrupted_snapshot(&archive, storage_dir.path());
+        let error = handle
+            .block_on(
+                recover_from_snapshot_data(
+                    &dispatcher,
+                    &auth,
+                    &source_pass,
+                    SnapshotData::Unpacked(corrupt_snapshot),
+                    None,
+                )
+                .measured(AmbientContext::new()),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to deserialize"),
+            "unexpected recovery error: {error}"
+        );
+        assert!(handle.block_on(toc.get_collection(&source_pass)).is_ok());
+        assert!(storage_dir.path().join("collections").join(SOURCE).exists());
+    }
 }
