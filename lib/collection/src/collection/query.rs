@@ -8,6 +8,7 @@ use itertools::{Either, Itertools};
 use rand::RngExt;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::data_types::vectors::VectorStructInternal;
 use segment::types::{Order, ScoredPoint, WithPayloadInterface, WithVector};
 use segment::utils::scored_point_ties::ScoredPointTies;
@@ -150,6 +151,7 @@ impl Collection {
         routing_token: Option<RoutingToken>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ShardQueryResponse>>> {
         let target_shards = self
             .select_shards(shard_selection, |shard, shard_key| {
@@ -176,14 +178,16 @@ impl Collection {
         // query all shards concurrently
         let all_searches = target_shards.into_iter().map(|(shard, shard_key)| {
             let request_clone = Arc::clone(&batch_request);
+            let idf_stats = idf_stats.clone();
             async move {
                 let mut shard_responses = shard
-                    .query_batch(
+                    .query_batch_with_idf(
                         request_clone,
                         read_consistency,
                         routing_token,
                         shard_selection.is_shard_id(),
                         timeout,
+                        idf_stats,
                     )
                     .await?;
                 if shard_key.is_some() {
@@ -310,6 +314,7 @@ impl Collection {
                 routing_token,
                 shard_selection,
                 timeout,
+                None,
             )
             .await?;
 
@@ -678,6 +683,7 @@ impl Collection {
         requests: Vec<ShardQueryRequest>,
         shard_selection: &ShardSelectorInternal,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let requests_arc = Arc::new(requests);
 
@@ -691,6 +697,7 @@ impl Collection {
                 None,
                 shard_selection,
                 timeout,
+                idf_stats,
             )
             .await?;
 
@@ -703,6 +710,23 @@ impl Collection {
             });
         let merged = futures::future::try_join_all(merged_f).await?;
         Ok(merged)
+    }
+
+    pub async fn collect_idf_statistics_internal(
+        &self,
+        query_idf: QueryIdfStats,
+        shard_selection: &ShardSelectorInternal,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<QueryIdfStats> {
+        let target_shards = self
+            .select_shards(shard_selection, |shard, _shard_key| Arc::clone(shard))
+            .await?;
+        let Some(shard) = target_shards.into_iter().next() else {
+            return Ok(query_idf);
+        };
+        shard
+            .collect_idf_statistics_local(Arc::new(query_idf), timeout)
+            .await
     }
 
     /// Find best result across last results of all shards.

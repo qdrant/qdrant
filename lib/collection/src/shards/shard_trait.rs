@@ -4,6 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::types::DeferredBehavior;
 use segment::data_types::facets::{FacetParams, FacetResponse};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::*;
 use shard::count::CountRequestInternal;
 use shard::retrieve::record_internal::RecordInternal;
@@ -122,6 +123,7 @@ pub trait ShardOperation {
         request: Arc<CoreSearchRequestBatch>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>>;
 
     async fn count(
@@ -148,7 +150,19 @@ pub trait ShardOperation {
         requests: Arc<Vec<ShardQueryRequest>>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>>;
+
+    /// Collect local IDF statistics for the given template.
+    ///
+    /// Returns `Ok(None)` when a remote peer does not yet support IDF alignment
+    /// (rolling upgrade compatibility).
+    async fn collect_idf_statistics(
+        &self,
+        query_idf: Arc<QueryIdfStats>,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<Option<QueryIdfStats>>;
 
     async fn facet(
         &self,

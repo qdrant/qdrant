@@ -382,6 +382,12 @@ impl PointsInternal for RecordingRemote {
     ) -> Result<Response<grpc::FacetResponseInternal>, Status> {
         Err(Status::unimplemented("not used by this test"))
     }
+    async fn collect_idf_statistics(
+        &self,
+        _request: Request<grpc::CollectIdfStatisticsInternal>,
+    ) -> Result<Response<grpc::CollectIdfStatisticsResponseInternal>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
 
     async fn scroll(
         &self,

@@ -2144,3 +2144,85 @@ impl TryFrom<grpc::FeedbackStrategy> for FeedbackStrategy {
         Ok(strategy)
     }
 }
+
+pub fn query_idf_stats_to_proto(
+    stats: &segment::data_types::query_context::QueryIdfStats,
+) -> grpc::QueryIdfStatsInternal {
+    let scopes = stats
+        .scopes
+        .iter()
+        .map(|scope| {
+            let mut vectors = std::collections::HashMap::with_capacity(
+                scope.indexed_vectors.len().max(scope.idf.len()),
+            );
+            for (vector_name, indexed_vectors) in scope.indexed_vectors.iter() {
+                let df = scope
+                    .idf
+                    .get(vector_name)
+                    .map(|dims| {
+                        dims.iter()
+                            .map(|(&dim, &count)| (dim, count as u64))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vectors.insert(
+                    vector_name.clone(),
+                    grpc::SparseIdfVectorStatsInternal {
+                        indexed_vectors: *indexed_vectors as u64,
+                        df,
+                    },
+                );
+            }
+            for (vector_name, dims) in scope.idf.iter() {
+                vectors.entry(vector_name.clone()).or_insert_with(|| {
+                    grpc::SparseIdfVectorStatsInternal {
+                        indexed_vectors: 0,
+                        df: dims
+                            .iter()
+                            .map(|(&dim, &count)| (dim, count as u64))
+                            .collect(),
+                    }
+                });
+            }
+            grpc::IdfScopeStatsInternal {
+                corpus: scope.corpus.clone().map(grpc::Filter::from),
+                vectors,
+            }
+        })
+        .collect();
+    grpc::QueryIdfStatsInternal { scopes }
+}
+
+pub fn query_idf_stats_from_proto(
+    proto: grpc::QueryIdfStatsInternal,
+) -> Result<segment::data_types::query_context::QueryIdfStats, Status> {
+    let mut scopes = Vec::with_capacity(proto.scopes.len());
+    for scope_proto in proto.scopes {
+        let grpc::IdfScopeStatsInternal { corpus, vectors } = scope_proto;
+        let corpus = corpus.map(segment::types::Filter::try_from).transpose()?;
+        let mut idf = segment::data_types::tiny_map::TinyMap::new();
+        let mut indexed_vectors = segment::data_types::tiny_map::TinyMap::new();
+        for (vector_name, vector_stats) in vectors {
+            let grpc::SparseIdfVectorStatsInternal {
+                indexed_vectors: doc_count,
+                df,
+            } = vector_stats;
+            let doc_count = usize::try_from(doc_count)
+                .map_err(|_| Status::invalid_argument("indexed_vectors count overflows usize"))?;
+            let mut dims = std::collections::HashMap::with_capacity(df.len());
+            for (dim, count) in df {
+                let count = usize::try_from(count)
+                    .map_err(|_| Status::invalid_argument("df count overflows usize"))?;
+                dims.insert(dim, count);
+            }
+            indexed_vectors.insert(vector_name.clone(), doc_count);
+            idf.insert(vector_name, dims);
+        }
+        scopes.push(segment::data_types::query_context::IdfScopeStats {
+            corpus,
+            idf,
+            indexed_vectors,
+        });
+    }
+    Ok(segment::data_types::query_context::QueryIdfStats { scopes })
+}

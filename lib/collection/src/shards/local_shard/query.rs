@@ -10,6 +10,7 @@ use ordered_float::OrderedFloat;
 use parking_lot::Mutex;
 use segment::common::reciprocal_rank_fusion::rrf_scoring;
 use segment::common::score_fusion::{ScoreFusion, score_fusion};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::data_types::with_prefetch_scores::WithPrefetchScores;
 use segment::types::{Filter, HasIdCondition, ScoredPoint, WithPayloadInterface, WithVector};
 use shard::query::planned_query::RescoreStages;
@@ -72,6 +73,7 @@ impl LocalShard {
         request: PlannedQuery,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let start_time = std::time::Instant::now();
         let searches_f = self.do_search(
@@ -80,6 +82,7 @@ impl LocalShard {
             }),
             search_runtime_handle,
             timeout,
+            idf_stats.clone(),
         );
 
         let scrolls_f =
@@ -96,7 +99,13 @@ impl LocalShard {
         let timeout = timeout.saturating_sub(start_time.elapsed());
 
         let plans_futures = request.root_plans.into_iter().map(|root_plan| {
-            self.resolve_plan(root_plan, &prefetch_holder, search_runtime_handle, timeout)
+            self.resolve_plan(
+                root_plan,
+                &prefetch_holder,
+                search_runtime_handle,
+                timeout,
+                idf_stats.clone(),
+            )
         });
 
         let batched_scored_points = futures::future::try_join_all(plans_futures).await?;
@@ -174,6 +183,7 @@ impl LocalShard {
         prefetch_holder: &PrefetchResults,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let RootPlan {
             merge_plan,
@@ -191,6 +201,7 @@ impl LocalShard {
                 timeout,
                 0,
                 with_prefetch_scores,
+                idf_stats,
             )
             .await?;
 
@@ -199,6 +210,7 @@ impl LocalShard {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn recurse_prefetch<'a>(
         &'a self,
         merge_plan: MergePlan,
@@ -207,6 +219,7 @@ impl LocalShard {
         timeout: Duration,
         depth: usize,
         with_prefetch_scores: WithPrefetchScores,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> BoxFuture<'a, CollectionResult<Vec<Vec<ScoredPoint>>>> {
         async move {
             let MergePlan {
@@ -245,6 +258,7 @@ impl LocalShard {
                                 timeout,
                                 depth + 1,
                                 with_prefetch_scores.clone(),
+                                idf_stats.clone(),
                             )
                             .await?
                             .into_iter();
@@ -269,7 +283,13 @@ impl LocalShard {
                         .then(|| PrefetchResultsCollector::collect(&mut sources, &sources_score));
 
                     let mut rescored = self
-                        .rescore(sources, rescore_params, search_runtime_handle, timeout)
+                        .rescore(
+                            sources,
+                            rescore_params,
+                            search_runtime_handle,
+                            timeout,
+                            idf_stats.clone(),
+                        )
                         .await?;
 
                     if let Some(prefetch_results) = prefetch_results {
@@ -303,6 +323,7 @@ impl LocalShard {
         rescore_params: RescoreParams,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ScoredPoint>> {
         let RescoreParams {
             rescore,
@@ -367,6 +388,7 @@ impl LocalShard {
                     Arc::new(rescoring_core_search_request),
                     search_runtime_handle,
                     timeout,
+                    idf_stats,
                 )
                 .await?
                 // One search request is sent. We expect only one result

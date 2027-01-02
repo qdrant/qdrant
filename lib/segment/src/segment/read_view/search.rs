@@ -554,27 +554,29 @@ where
         let _scope = handoff.enter_guard();
         let is_stopped = query_context.is_stopped_handle();
 
-        let QueryIdfStats { scopes } = query_context.mut_idf_stats();
+        if query_context.has_idf_to_collect() {
+            let QueryIdfStats { scopes } = query_context.mut_idf_stats();
 
-        for scope in scopes.iter_mut() {
-            let IdfScopeStats {
-                corpus,
-                idf,
-                indexed_vectors,
-            } = scope;
+            for scope in scopes.iter_mut() {
+                let IdfScopeStats {
+                    corpus,
+                    idf,
+                    indexed_vectors,
+                } = scope;
 
-            for (vector_name, idf) in idf.iter_mut() {
-                if let Some(vector_data) = self.vector_data.get(vector_name) {
-                    let document_count = vector_data.vector_index().fill_idf_statistics(
-                        idf,
-                        corpus.as_ref(),
-                        &is_stopped,
-                    )?;
+                for (vector_name, idf) in idf.iter_mut() {
+                    if let Some(vector_data) = self.vector_data.get(vector_name) {
+                        let document_count = vector_data.vector_index().fill_idf_statistics(
+                            idf,
+                            corpus.as_ref(),
+                            &is_stopped,
+                        )?;
 
-                    if let Some(count) = indexed_vectors.get_mut(vector_name) {
-                        *count += document_count;
-                    } else {
-                        indexed_vectors.insert(vector_name.clone(), document_count);
+                        if let Some(count) = indexed_vectors.get_mut(vector_name) {
+                            *count += document_count;
+                        } else {
+                            indexed_vectors.insert(vector_name.clone(), document_count);
+                        }
                     }
                 }
             }

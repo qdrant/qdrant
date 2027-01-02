@@ -292,6 +292,7 @@ fn run_batch(
                     }),
                     search_handle,
                     None,
+                    None,
                 )
                 .measured(AmbientContext::new())
                 .await

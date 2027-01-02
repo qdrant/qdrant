@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::ScoredPoint;
 use shard::common::stopping_guard::StoppingGuard;
 use shard::query::query_enum::QueryEnum;
@@ -31,6 +32,7 @@ impl LocalShard {
         core_request: Arc<CoreSearchRequestBatch>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         if core_request.searches.is_empty() {
             return Ok(vec![]);
@@ -61,6 +63,7 @@ impl LocalShard {
                     search_runtime_handle,
                     timeout,
                     &is_stopped_guard,
+                    idf_stats.as_deref(),
                 )
                 .await;
         }
@@ -79,6 +82,7 @@ impl LocalShard {
                     search_runtime_handle,
                     timeout,
                     &is_stopped_guard,
+                    idf_stats.as_deref(),
                 )
             })
             .collect::<Vec<_>>();
@@ -92,12 +96,30 @@ impl LocalShard {
         Ok(results)
     }
 
+    pub async fn collect_local_idf_statistics(
+        &self,
+        query_idf: QueryIdfStats,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        timeout: Duration,
+    ) -> CollectionResult<QueryIdfStats> {
+        let is_stopped_guard = StoppingGuard::new();
+        SegmentsSearcher::collect_idf_statistics(
+            self.segments.clone(),
+            query_idf,
+            timeout,
+            search_runtime_handle,
+            &is_stopped_guard,
+        )
+        .await
+    }
+
     async fn do_search_impl(
         &self,
         core_request: Arc<CoreSearchRequestBatch>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Duration,
         is_stopped_guard: &StoppingGuard,
+        precomputed_idf_stats: Option<&QueryIdfStats>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         let start = std::time::Instant::now();
         let (query_context, distances, rescoring_strategy) = {
@@ -109,6 +131,7 @@ impl LocalShard {
                 timeout,
                 search_runtime_handle,
                 is_stopped_guard,
+                precomputed_idf_stats,
             )
             .await?;
 

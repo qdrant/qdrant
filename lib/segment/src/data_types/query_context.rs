@@ -26,10 +26,165 @@ pub struct QueryIdfStats {
 }
 
 impl QueryIdfStats {
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
     pub fn scope(&self, corpus: Option<&Filter>) -> Option<&IdfScopeStats> {
         self.scopes
             .iter()
             .find(|scope| scope.corpus.as_ref() == corpus)
+    }
+
+    /// Seed sparse dimensions for `(vector_name, corpus)` with zero counts so
+    /// segments or replicas know which document frequencies to collect.
+    pub fn init_idf(
+        &mut self,
+        vector_name: &VectorName,
+        corpus: Option<&Filter>,
+        indices: &[DimId],
+    ) {
+        let scope_index = self
+            .scopes
+            .iter()
+            .position(|scope| scope.corpus.as_ref() == corpus)
+            .unwrap_or_else(|| {
+                self.scopes.push(IdfScopeStats {
+                    corpus: corpus.cloned(),
+                    idf: tiny_map::TinyMap::new(),
+                    indexed_vectors: tiny_map::TinyMap::new(),
+                });
+                self.scopes.len() - 1
+            });
+        let scope = &mut self.scopes[scope_index];
+
+        if scope.indexed_vectors.get(vector_name).is_none() {
+            scope.indexed_vectors.insert(vector_name.to_owned(), 0);
+        }
+
+        let idf = if let Some(idf) = scope.idf.get_mut(vector_name) {
+            idf
+        } else {
+            scope.idf.insert(vector_name.to_owned(), HashMap::default());
+            scope.idf.get_mut(vector_name).unwrap()
+        };
+
+        for index in indices {
+            idf.insert(*index, 0);
+        }
+    }
+
+    /// Combine IDF statistics collected independently from multiple replicas of
+    /// the same shard into one deterministic set using the element-wise median.
+    ///
+    /// Because the median is monotone and order-independent, every participating
+    /// replica receives identical `(N, df)` values with `df <= N` preserved and
+    /// single-replica scale intact (unlike summing across replicas, which would
+    /// multiply `N` by the replica count).
+    pub fn merge_replica_stats(replicas: &[QueryIdfStats]) -> QueryIdfStats {
+        if replicas.is_empty() {
+            return QueryIdfStats::default();
+        }
+        if replicas.len() == 1 {
+            return replicas[0].clone();
+        }
+
+        // Collect the union of corpus scopes across all replicas so the merge does
+        // not depend on which replica appears first.
+        let mut corpora: Vec<Option<&Filter>> = Vec::new();
+        for replica in replicas {
+            for scope in &replica.scopes {
+                let corpus = scope.corpus.as_ref();
+                if !corpora.contains(&corpus) {
+                    corpora.push(corpus);
+                }
+            }
+        }
+
+        let mut merged_scopes = Vec::with_capacity(corpora.len());
+        let mut scratch = Vec::with_capacity(replicas.len());
+
+        for corpus in corpora {
+            let mut vector_names: Vec<&VectorName> = Vec::new();
+            for replica in replicas {
+                if let Some(scope) = replica.scope(corpus) {
+                    for (name, _) in scope.indexed_vectors.iter() {
+                        if !vector_names.contains(&name.as_str()) {
+                            vector_names.push(name.as_str());
+                        }
+                    }
+                    for (name, _) in scope.idf.iter() {
+                        if !vector_names.contains(&name.as_str()) {
+                            vector_names.push(name.as_str());
+                        }
+                    }
+                }
+            }
+            vector_names.sort_unstable();
+
+            let mut indexed_vectors = tiny_map::TinyMap::new();
+            let mut idf = tiny_map::TinyMap::new();
+
+            for vector_name in vector_names {
+                scratch.clear();
+                let mut dims: Vec<DimId> = Vec::new();
+                for replica in replicas {
+                    let scope = replica.scope(corpus);
+                    let count = scope
+                        .and_then(|s| s.indexed_vectors.get(vector_name))
+                        .copied()
+                        .unwrap_or(0);
+                    scratch.push(count);
+                    if let Some(vec_dims) = scope.and_then(|s| s.idf.get(vector_name)) {
+                        dims.extend(vec_dims.keys().copied());
+                    }
+                }
+                indexed_vectors.insert(vector_name.to_owned(), median_usize(&mut scratch));
+
+                dims.sort_unstable();
+                dims.dedup();
+                let mut merged_dims = HashMap::with_capacity(dims.len());
+                for dim in dims {
+                    scratch.clear();
+                    for replica in replicas {
+                        let df = replica
+                            .scope(corpus)
+                            .and_then(|s| s.idf.get(vector_name))
+                            .and_then(|vec_dims| vec_dims.get(&dim))
+                            .copied()
+                            .unwrap_or(0);
+                        scratch.push(df);
+                    }
+                    merged_dims.insert(dim, median_usize(&mut scratch));
+                }
+                idf.insert(vector_name.to_owned(), merged_dims);
+            }
+
+            merged_scopes.push(IdfScopeStats {
+                corpus: corpus.cloned(),
+                idf,
+                indexed_vectors,
+            });
+        }
+
+        QueryIdfStats {
+            scopes: merged_scopes,
+        }
+    }
+}
+
+fn median_usize(values: &mut [usize]) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        let low = values[mid - 1];
+        let high = values[mid];
+        low + (high - low) / 2
     }
 }
 
@@ -120,6 +275,11 @@ pub struct QueryContext {
     /// Required for processing sparse vector search with `idf-dot` similarity.
     idf_stats: QueryIdfStats,
 
+    /// When `true`, `idf_stats` were supplied up-front (e.g. aligned across
+    /// replicas for consistent multi-replica reads) and must not be overwritten
+    /// or summed with local segment statistics.
+    idf_stats_precomputed: bool,
+
     /// Corpus statistics per text field, collected over all segments.
     /// Required for scoring a text query against a payload index.
     text_stats: AHashMap<PayloadKeyType, TextFieldStats>,
@@ -135,6 +295,7 @@ impl QueryContext {
             search_optimized_threshold_kb,
             is_stopped: Arc::new(AtomicBool::new(false)),
             idf_stats: QueryIdfStats::default(),
+            idf_stats_precomputed: false,
             text_stats: AHashMap::new(),
             handoff,
         }
@@ -180,36 +341,33 @@ impl QueryContext {
         corpus: Option<&Filter>,
         indices: &[DimId],
     ) {
-        let scope_index = self
-            .idf_stats
-            .scopes
-            .iter()
-            .position(|scope| scope.corpus.as_ref() == corpus)
-            .unwrap_or_else(|| {
-                self.idf_stats.scopes.push(IdfScopeStats {
-                    corpus: corpus.cloned(),
-                    idf: tiny_map::TinyMap::new(),
-                    indexed_vectors: tiny_map::TinyMap::new(),
-                });
-                self.idf_stats.scopes.len() - 1
-            });
-        let scope = &mut self.idf_stats.scopes[scope_index];
-
-        if scope.indexed_vectors.get(vector_name).is_none() {
-            scope.indexed_vectors.insert(vector_name.to_owned(), 0);
+        if self.idf_stats_precomputed {
+            return;
         }
+        self.idf_stats.init_idf(vector_name, corpus, indices);
+    }
 
-        // ToDo: Would be nice to have an implementation of `entry` for `TinyMap`.
-        let idf = if let Some(idf) = scope.idf.get_mut(vector_name) {
-            idf
-        } else {
-            scope.idf.insert(vector_name.to_owned(), HashMap::default());
-            scope.idf.get_mut(vector_name).unwrap()
-        };
+    /// Seed an unfilled IDF statistics template to be populated across segments.
+    pub fn with_idf_stats(mut self, idf_stats: QueryIdfStats) -> Self {
+        self.idf_stats = idf_stats;
+        self.idf_stats_precomputed = false;
+        self
+    }
 
-        for index in indices {
-            idf.insert(*index, 0);
-        }
+    /// Attach precomputed IDF statistics (e.g. aligned across replicas) so
+    /// segments reuse them instead of accumulating replica-local counts.
+    pub fn with_precomputed_idf_stats(mut self, idf_stats: QueryIdfStats) -> Self {
+        self.idf_stats = idf_stats;
+        self.idf_stats_precomputed = true;
+        self
+    }
+
+    pub fn into_idf_stats(self) -> QueryIdfStats {
+        self.idf_stats
+    }
+
+    pub fn has_idf_to_collect(&self) -> bool {
+        !self.idf_stats_precomputed && !self.idf_stats.scopes.is_empty()
     }
 
     /// Seed the terms a scored text query needs on `field`, so that every
@@ -259,10 +417,11 @@ impl QueryContext {
             search_optimized_threshold_kb: _,
             is_stopped: _,
             idf_stats: QueryIdfStats { scopes },
+            idf_stats_precomputed,
             text_stats,
             handoff: _,
         } = self;
-        !scopes.is_empty() || !text_stats.is_empty()
+        (!*idf_stats_precomputed && !scopes.is_empty()) || !text_stats.is_empty()
     }
 
     /// Sum the statistics of a filled clone of this unfilled context into it.
@@ -272,23 +431,26 @@ impl QueryContext {
             search_optimized_threshold_kb: _,
             is_stopped: _,
             idf_stats,
+            idf_stats_precomputed: _,
             text_stats,
             handoff: _,
         } = fork;
 
         self.available_point_count += available_point_count;
 
-        debug_assert_eq!(self.idf_stats.scopes.len(), idf_stats.scopes.len());
-        for (scope, fork_scope) in self.idf_stats.scopes.iter_mut().zip(idf_stats.scopes) {
-            debug_assert_eq!(scope.corpus, fork_scope.corpus);
-            for (vector_name, fork_idf) in fork_scope.idf {
-                let idf = scope.idf.get_or_insert_default(&vector_name);
-                for (dim, df) in fork_idf {
-                    *idf.entry(dim).or_insert(0) += df;
+        if !self.idf_stats_precomputed {
+            debug_assert_eq!(self.idf_stats.scopes.len(), idf_stats.scopes.len());
+            for (scope, fork_scope) in self.idf_stats.scopes.iter_mut().zip(idf_stats.scopes) {
+                debug_assert_eq!(scope.corpus, fork_scope.corpus);
+                for (vector_name, fork_idf) in fork_scope.idf {
+                    let idf = scope.idf.get_or_insert_default(&vector_name);
+                    for (dim, df) in fork_idf {
+                        *idf.entry(dim).or_insert(0) += df;
+                    }
                 }
-            }
-            for (vector_name, count) in fork_scope.indexed_vectors {
-                *scope.indexed_vectors.get_or_insert_default(&vector_name) += count;
+                for (vector_name, count) in fork_scope.indexed_vectors {
+                    *scope.indexed_vectors.get_or_insert_default(&vector_name) += count;
+                }
             }
         }
 
@@ -571,5 +733,90 @@ mod tests {
         // One segment without document lengths drops `avgdl` for the shard.
         context.merge_statistics(without_lengths);
         assert_eq!(context.mut_text_stats()[&field].total_tokens, None);
+    }
+
+    #[test]
+    fn merge_replica_stats_is_order_independent_and_preserves_bounds() {
+        let mut r1 = QueryIdfStats::default();
+        r1.init_idf("sparse", None, &[1, 2]);
+        {
+            let scope = &mut r1.scopes[0];
+            *scope.indexed_vectors.get_mut("sparse").unwrap() = 100;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&1).unwrap() = 10;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&2).unwrap() = 100;
+        }
+
+        let mut r2 = QueryIdfStats::default();
+        r2.init_idf("sparse", None, &[1, 2]);
+        {
+            let scope = &mut r2.scopes[0];
+            *scope.indexed_vectors.get_mut("sparse").unwrap() = 106;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&1).unwrap() = 12;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&2).unwrap() = 100;
+        }
+
+        let mut r3_outlier = QueryIdfStats::default();
+        r3_outlier.init_idf("sparse", None, &[1, 2]);
+        {
+            let scope = &mut r3_outlier.scopes[0];
+            *scope.indexed_vectors.get_mut("sparse").unwrap() = 0;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&1).unwrap() = 0;
+            *scope.idf.get_mut("sparse").unwrap().get_mut(&2).unwrap() = 0;
+        }
+
+        // Two replicas: even median = (100 + 106)/2 = 103, (10 + 12)/2 = 11, (100 + 100)/2 = 100
+        let m12 = QueryIdfStats::merge_replica_stats(&[r1.clone(), r2.clone()]);
+        let m21 = QueryIdfStats::merge_replica_stats(&[r2.clone(), r1.clone()]);
+        let s12 = m12.scope(None).unwrap();
+        let s21 = m21.scope(None).unwrap();
+        assert_eq!(s12.indexed_vectors.get("sparse"), Some(&103));
+        assert_eq!(s21.indexed_vectors.get("sparse"), Some(&103));
+        assert_eq!(s12.idf.get("sparse").unwrap().get(&1), Some(&11));
+        assert_eq!(s21.idf.get("sparse").unwrap().get(&1), Some(&11));
+        assert_eq!(s12.idf.get("sparse").unwrap().get(&2), Some(&100));
+
+        // Three replicas with one empty outlier: median ignores the outlier!
+        let m3 = QueryIdfStats::merge_replica_stats(&[r3_outlier, r1.clone(), r2.clone()]);
+        let s3 = m3.scope(None).unwrap();
+        assert_eq!(s3.indexed_vectors.get("sparse"), Some(&100));
+        assert_eq!(s3.idf.get("sparse").unwrap().get(&1), Some(&10));
+        assert_eq!(s3.idf.get("sparse").unwrap().get(&2), Some(&100));
+
+        // Even when the first replica omits a scope entirely, union-based merge retains it.
+        let m_missing_first =
+            QueryIdfStats::merge_replica_stats(&[QueryIdfStats::default(), r1, r2]);
+        let s_mf = m_missing_first.scope(None).unwrap();
+        assert_eq!(s_mf.indexed_vectors.get("sparse"), Some(&100));
+        assert_eq!(s_mf.idf.get("sparse").unwrap().get(&1), Some(&10));
+    }
+
+    #[test]
+    fn precomputed_idf_stats_are_not_collected_or_double_merged() {
+        let mut precomputed = QueryIdfStats::default();
+        precomputed.init_idf("sparse", None, &[1]);
+        *precomputed.scopes[0]
+            .indexed_vectors
+            .get_mut("sparse")
+            .unwrap() = 42;
+        *precomputed.scopes[0]
+            .idf
+            .get_mut("sparse")
+            .unwrap()
+            .get_mut(&1)
+            .unwrap() = 7;
+
+        let mut ctx = QueryContext::default().with_precomputed_idf_stats(precomputed);
+        // Calling init_idf on a precomputed context must not zero out existing DF counts.
+        ctx.init_idf("sparse", None, &[1]);
+        assert!(!ctx.has_idf_to_collect());
+        assert!(!ctx.has_statistics_to_collect());
+
+        let mut fork = ctx.clone();
+        fork.add_available_point_count(10);
+        ctx.merge_statistics(fork);
+        assert_eq!(ctx.available_point_count(), 10);
+        let scope = ctx.idf_stats().scope(None).unwrap();
+        assert_eq!(scope.indexed_vectors.get("sparse"), Some(&42));
+        assert_eq!(scope.idf.get("sparse").unwrap().get(&1), Some(&7));
     }
 }

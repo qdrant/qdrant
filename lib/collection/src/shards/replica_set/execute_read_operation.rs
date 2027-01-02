@@ -60,13 +60,60 @@ impl ShardReplicaSet {
             return self.execute_local_read_operation(read_operation).await;
         }
 
+        let remotes = self.remotes.read().await;
+        let (required_successful_results, condition) =
+            self.resolve_read_consistency_plan(read_consistency, &remotes)?;
+
+        self.execute_and_resolve_with_plan(
+            read_operation,
+            required_successful_results,
+            condition,
+            routing_token,
+            remotes,
+        )
+        .await
+    }
+
+    pub(super) async fn execute_and_resolve_with_plan<Res, F>(
+        &self,
+        read_operation: F,
+        required_successful_results: usize,
+        condition: ResolveCondition,
+        routing_token: Option<RoutingToken>,
+        remotes: tokio::sync::RwLockReadGuard<'_, Vec<RemoteShard>>,
+    ) -> CollectionResult<Res>
+    where
+        F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
+        Res: Resolve,
+    {
+        let mut responses = self
+            .execute_cluster_read_operation(
+                read_operation,
+                required_successful_results,
+                routing_token,
+                Some(&remotes),
+            )
+            .await?;
+
+        if responses.is_empty() {
+            Ok(Res::default())
+        } else if responses.len() == 1 {
+            Ok(responses.pop().unwrap())
+        } else {
+            Ok(Res::resolve(responses, condition))
+        }
+    }
+
+    pub(super) fn resolve_read_consistency_plan(
+        &self,
+        read_consistency: Option<ReadConsistency>,
+        remotes: &[RemoteShard],
+    ) -> CollectionResult<(usize, ResolveCondition)> {
         let read_consistency = read_consistency.unwrap_or_default();
 
         let local_count = usize::from(self.peer_state(self.this_peer_id()).is_some());
         let active_local_count = usize::from(self.peer_is_readable(self.this_peer_id()));
         let initializing_local_count = usize::from(self.peer_is_initializing(self.this_peer_id()));
-
-        let remotes = self.remotes.read().await;
 
         let remotes_count = remotes.len();
 
@@ -115,25 +162,13 @@ impl ShardReplicaSet {
             );
         }
 
-        let mut responses = self
-            .execute_cluster_read_operation(
-                read_operation,
-                required_successful_results,
-                routing_token,
-                Some(remotes),
-            )
-            .await?;
-
-        if responses.is_empty() {
-            Ok(Res::default())
-        } else if responses.len() == 1 {
-            Ok(responses.pop().unwrap())
-        } else {
-            Ok(Res::resolve(responses, condition))
-        }
+        Ok((required_successful_results, condition))
     }
 
-    async fn execute_local_read_operation<Res, F>(&self, read_operation: F) -> CollectionResult<Res>
+    pub(super) async fn execute_local_read_operation<Res, F>(
+        &self,
+        read_operation: F,
+    ) -> CollectionResult<Res>
     where
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
@@ -163,19 +198,23 @@ impl ShardReplicaSet {
     ///   preference and the local-update fan-out are disabled, and the default
     ///   fan-out is forced to 0, so the read sticks to the token's primary replica
     ///   and only falls back (in hash order) on failure. See [`RoutingToken`].
-    async fn execute_cluster_read_operation<Res, F>(
+    pub(super) async fn execute_cluster_read_operation<Res, F>(
         &self,
         read_operation: F,
         required_successful_results: usize,
         routing_token: Option<RoutingToken>,
-        remotes: Option<tokio::sync::RwLockReadGuard<'_, Vec<RemoteShard>>>,
+        remotes: Option<&[RemoteShard]>,
     ) -> CollectionResult<Vec<Res>>
     where
         F: Fn(&(dyn ShardOperation + Send + Sync)) -> BoxFuture<'_, CollectionResult<Res>>,
     {
-        let remotes = match remotes {
+        let remotes_guard;
+        let remotes: &[RemoteShard] = match remotes {
             Some(remotes) => remotes,
-            None => self.remotes.read().await,
+            None => {
+                remotes_guard = self.remotes.read().await;
+                &remotes_guard
+            }
         };
 
         // We don't need to explicitly check partial snapshot recovery lock, because

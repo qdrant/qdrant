@@ -81,7 +81,7 @@ async fn test_shard_query_rrf_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await;
     let expected_error = CollectionError::bad_input(
@@ -122,7 +122,7 @@ async fn test_shard_query_rrf_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -174,7 +174,7 @@ async fn test_shard_query_rrf_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -223,7 +223,7 @@ async fn test_shard_query_rrf_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -309,7 +309,7 @@ async fn test_shard_query_vector_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -338,7 +338,7 @@ async fn test_shard_query_vector_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -370,7 +370,7 @@ async fn test_shard_query_vector_rescoring() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -445,7 +445,7 @@ async fn test_shard_query_payload_vector() {
 
     let ctx = AmbientContext::new();
     let sources_scores = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(ctx)
         .await
         .unwrap()
@@ -563,7 +563,7 @@ async fn test_repeated_points_all_get_payload_and_vector() {
         with_prefetch_scores: WithPrefetchScores::DISABLED,
     };
     let sources = shard
-        .query_batch(Arc::new(vec![query]), &current_runtime, None)
+        .query_batch(Arc::new(vec![query]), &current_runtime, None, None)
         .measured(AmbientContext::new())
         .await
         .unwrap()

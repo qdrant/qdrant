@@ -7,6 +7,7 @@ use common::ambient::hw;
 use common::types::DeferredBehavior;
 use segment::data_types::facets::{FacetParams, FacetResponse};
 use segment::data_types::order_by::OrderBy;
+use segment::data_types::query_context::QueryIdfStats;
 use segment::types::{
     ExtendedPointId, Filter, ScoredPoint, WithPayload, WithPayloadInterface, WithVector,
 };
@@ -382,6 +383,7 @@ impl ShardOperation for LocalShard {
         request: Arc<CoreSearchRequestBatch>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<Vec<ScoredPoint>>> {
         // Check read rate limiter before proceeding
         self.check_read_rate_limiter("core_search", || {
@@ -389,7 +391,7 @@ impl ShardOperation for LocalShard {
         })
         .await?;
         let timeout = self.timeout_or_default_search_timeout(timeout);
-        self.do_search(request, search_runtime_handle, timeout)
+        self.do_search(request, search_runtime_handle, timeout, idf_stats)
             .await
     }
 
@@ -515,6 +517,7 @@ impl ShardOperation for LocalShard {
         requests: Arc<Vec<ShardQueryRequest>>,
         search_runtime_handle: &AdaptiveSearchHandle,
         timeout: Option<Duration>,
+        idf_stats: Option<Arc<QueryIdfStats>>,
     ) -> CollectionResult<Vec<ShardQueryResponse>> {
         let start_time = Instant::now();
         let planned_query = PlannedQuery::try_from(requests.as_ref().to_owned())?;
@@ -533,7 +536,7 @@ impl ShardOperation for LocalShard {
         let timeout = self.timeout_or_default_search_timeout(timeout);
         let cpu_utilization = hw::cpu_utilization();
         let result = self
-            .do_planned_query(planned_query, search_runtime_handle, timeout)
+            .do_planned_query(planned_query, search_runtime_handle, timeout, idf_stats)
             .await;
 
         let elapsed = start_time.elapsed();
@@ -548,6 +551,23 @@ impl ShardOperation for LocalShard {
         });
 
         result
+    }
+
+    async fn collect_idf_statistics(
+        &self,
+        query_idf: Arc<QueryIdfStats>,
+        search_runtime_handle: &AdaptiveSearchHandle,
+        timeout: Option<Duration>,
+    ) -> CollectionResult<Option<QueryIdfStats>> {
+        let timeout = self.timeout_or_default_search_timeout(timeout);
+        let stats = self
+            .collect_local_idf_statistics(
+                query_idf.as_ref().clone(),
+                search_runtime_handle,
+                timeout,
+            )
+            .await?;
+        Ok(Some(stats))
     }
 
     /// This call is rate limited by the read rate limiter.

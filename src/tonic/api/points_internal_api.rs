@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use api::grpc::HardwareUsage;
 use api::grpc::qdrant::points_internal_server::PointsInternal;
 use api::grpc::qdrant::{
-    ClearPayloadPointsInternal, CoreSearchBatchPointsInternal, CountPointsInternal, CountResponse,
+    ClearPayloadPointsInternal, CollectIdfStatisticsInternal, CollectIdfStatisticsResponseInternal,
+    CoreSearchBatchPointsInternal, CountPointsInternal, CountResponse,
     CreateFieldIndexCollectionInternal, CreateVectorNameInternal,
     DeleteFieldIndexCollectionInternal, DeletePayloadPointsInternal, DeletePointsInternal,
     DeleteVectorNameInternal, DeleteVectorsInternal, FacetCountsInternal, FacetResponseInternal,
@@ -17,12 +18,14 @@ use api::grpc::qdrant::{
     UpdateVectorsInternal, UpsertPointsInternal,
 };
 use api::grpc::update_operation::Update;
+use collection::operations::conversions::{query_idf_stats_from_proto, query_idf_stats_to_proto};
 use collection::operations::shard_selector_internal::ShardSelectorInternal;
 use collection::operations::universal_query::shard_query::ShardQueryRequest;
 use collection::shards::shard::ShardId;
 use common::ambient::{AmbientContext, AmbientFutureExt};
 use itertools::Itertools;
 use segment::data_types::facets::{FacetParams, FacetResponse};
+use segment::data_types::query_context::QueryIdfStats;
 use segment::json_path::JsonPath;
 use segment::types::Filter;
 use storage::content_manager::toc::TableOfContent;
@@ -430,6 +433,7 @@ pub async fn query_batch_internal(
     shard_selection: Option<ShardId>,
     timeout: Option<Duration>,
     request_hw_data: RequestHwCounter,
+    idf_stats: Option<Arc<QueryIdfStats>>,
 ) -> Result<Response<QueryBatchResponseInternal>, Status> {
     let batch_requests: Vec<_> = query_points
         .into_iter()
@@ -449,7 +453,13 @@ pub async fn query_batch_internal(
     };
 
     let batch_response = toc
-        .query_batch_internal(&collection_name, batch_requests, shard_selection, timeout)
+        .query_batch_internal(
+            &collection_name,
+            batch_requests,
+            shard_selection,
+            timeout,
+            idf_stats,
+        )
         .measured(request_hw_data.get_counter())
         .await?;
 
@@ -829,8 +839,13 @@ impl PointsInternal for PointsInternalService {
             search_points,
             shard_id,
             timeout,
+            idf_stats,
         } = request.into_inner();
 
+        let idf_stats = idf_stats
+            .map(query_idf_stats_from_proto)
+            .transpose()?
+            .map(Arc::new);
         let timeout = timeout.map(Duration::from_secs);
 
         // Individual `read_consistency` values are ignored by `core_search_batch`...
@@ -852,6 +867,7 @@ impl PointsInternal for PointsInternalService {
             None,
             timeout,
             hw_data,
+            idf_stats,
         )
         .await?;
 
@@ -1014,8 +1030,13 @@ impl PointsInternal for PointsInternalService {
             shard_id,
             query_points,
             timeout,
+            idf_stats,
         } = request.into_inner();
 
+        let idf_stats = idf_stats
+            .map(query_idf_stats_from_proto)
+            .transpose()?
+            .map(Arc::new);
         let timeout = timeout.map(Duration::from_secs);
 
         let hw_data =
@@ -1028,8 +1049,53 @@ impl PointsInternal for PointsInternalService {
             shard_id,
             timeout,
             hw_data,
+            idf_stats,
         )
         .await
+    }
+
+    async fn collect_idf_statistics(
+        &self,
+        request: Request<CollectIdfStatisticsInternal>,
+    ) -> Result<Response<CollectIdfStatisticsResponseInternal>, Status> {
+        validate_and_log(request.get_ref());
+        let timing = Instant::now();
+
+        let CollectIdfStatisticsInternal {
+            collection_name,
+            shard_id,
+            idf_stats,
+            timeout,
+        } = request.into_inner();
+
+        let query_idf = idf_stats
+            .map(query_idf_stats_from_proto)
+            .transpose()?
+            .unwrap_or_default();
+
+        let shard_id = shard_id.ok_or_else(|| {
+            Status::invalid_argument("Missing shard_id in CollectIdfStatisticsInternal")
+        })?;
+        let shard_selection = ShardSelectorInternal::ShardId(shard_id);
+
+        let hw_data =
+            self.get_request_collection_hw_usage_counter_for_internal(collection_name.clone());
+
+        let stats = self
+            .toc
+            .collect_idf_statistics_internal(
+                &collection_name,
+                query_idf,
+                shard_selection,
+                timeout.map(Duration::from_secs),
+            )
+            .measured(hw_data.get_counter())
+            .await?;
+
+        Ok(Response::new(CollectIdfStatisticsResponseInternal {
+            idf_stats: Some(query_idf_stats_to_proto(&stats)),
+            time: timing.elapsed().as_secs_f64(),
+        }))
     }
 
     async fn facet(

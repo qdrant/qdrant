@@ -179,7 +179,7 @@ fn batch_search_bench(c: &mut Criterion) {
 
                     let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None, None)
                         .measured(ctx)
                         .await
                         .unwrap();
@@ -211,7 +211,7 @@ fn batch_search_bench(c: &mut Criterion) {
                     let ctx = AmbientContext::new();
                     let search_query = CoreSearchRequestBatch { searches };
                     let result = shard
-                        .core_search(Arc::new(search_query), &search_runtime_handle, None)
+                        .core_search(Arc::new(search_query), &search_runtime_handle, None, None)
                         .measured(ctx)
                         .await
                         .unwrap();
@@ -283,7 +283,7 @@ fn batch_rrf_query_bench(c: &mut Criterion) {
 
                     let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None, None)
                         .measured(ctx)
                         .await
                         .unwrap();
@@ -342,7 +342,7 @@ fn batch_rescore_bench(c: &mut Criterion) {
 
                     let ctx = AmbientContext::new();
                     let result = shard
-                        .query_batch(Arc::new(searches), &search_runtime_handle, None)
+                        .query_batch(Arc::new(searches), &search_runtime_handle, None, None)
                         .measured(ctx)
                         .await
                         .unwrap();

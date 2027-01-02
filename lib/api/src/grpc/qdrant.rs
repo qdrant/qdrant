@@ -14171,6 +14171,10 @@ pub struct CoreSearchBatchPointsInternal {
     pub shard_id: ::core::option::Option<u32>,
     #[prost(uint64, optional, tag = "4")]
     pub timeout: ::core::option::Option<u64>,
+    /// Precomputed IDF statistics aligned across replicas for consistent scoring.
+    /// Absent for single-replica reads or older coordinators (backward compatible).
+    #[prost(message, optional, tag = "5")]
+    pub idf_stats: ::core::option::Option<QueryIdfStatsInternal>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -14468,6 +14472,10 @@ pub struct QueryBatchPointsInternal {
     #[prost(uint64, optional, tag = "4")]
     #[validate(range(min = 1))]
     pub timeout: ::core::option::Option<u64>,
+    /// Precomputed IDF statistics aligned across replicas for consistent scoring.
+    /// Absent for single-replica reads or older coordinators (backward compatible).
+    #[prost(message, optional, tag = "5")]
+    pub idf_stats: ::core::option::Option<QueryIdfStatsInternal>,
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize)]
@@ -14565,6 +14573,66 @@ pub struct FacetResponseInternal {
     pub time: f64,
     #[prost(message, optional, tag = "3")]
     pub usage: ::core::option::Option<HardwareUsage>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SparseIdfVectorStatsInternal {
+    /// Total number of indexed sparse vectors in the corpus scope.
+    #[prost(uint64, tag = "1")]
+    pub indexed_vectors: u64,
+    /// Document frequency per sparse dimension.
+    #[prost(map = "uint32, uint64", tag = "2")]
+    pub df: ::std::collections::HashMap<u32, u64>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IdfScopeStatsInternal {
+    /// Optional corpus filter; absent means global collection scope.
+    #[prost(message, optional, tag = "1")]
+    pub corpus: ::core::option::Option<Filter>,
+    /// Per sparse vector name statistics.
+    #[prost(map = "string, message", tag = "2")]
+    pub vectors: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        SparseIdfVectorStatsInternal,
+    >,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueryIdfStatsInternal {
+    #[prost(message, repeated, tag = "1")]
+    pub scopes: ::prost::alloc::vec::Vec<IdfScopeStatsInternal>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(validator::Validate)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CollectIdfStatisticsInternal {
+    #[prost(string, tag = "1")]
+    #[validate(
+        length(min = 1, max = 255),
+        custom(function = "common::validation::validate_collection_name_legacy")
+    )]
+    pub collection_name: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "2")]
+    pub shard_id: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "3")]
+    pub idf_stats: ::core::option::Option<QueryIdfStatsInternal>,
+    #[prost(uint64, optional, tag = "4")]
+    #[validate(range(min = 1))]
+    pub timeout: ::core::option::Option<u64>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CollectIdfStatisticsResponseInternal {
+    #[prost(message, optional, tag = "1")]
+    pub idf_stats: ::core::option::Option<QueryIdfStatsInternal>,
+    #[prost(double, tag = "2")]
+    pub time: f64,
 }
 /// Encoding of `RawPayload.payload_bytes`.
 #[allow(clippy::all)]
@@ -15216,6 +15284,32 @@ pub mod points_internal_client {
                 .insert(GrpcMethod::new("qdrant.PointsInternal", "Facet"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn collect_idf_statistics(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CollectIdfStatisticsInternal>,
+        ) -> std::result::Result<
+            tonic::Response<super::CollectIdfStatisticsResponseInternal>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/qdrant.PointsInternal/CollectIdfStatistics",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("qdrant.PointsInternal", "CollectIdfStatistics"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -15367,6 +15461,13 @@ pub mod points_internal_server {
             request: tonic::Request<super::FacetCountsInternal>,
         ) -> std::result::Result<
             tonic::Response<super::FacetResponseInternal>,
+            tonic::Status,
+        >;
+        async fn collect_idf_statistics(
+            &self,
+            request: tonic::Request<super::CollectIdfStatisticsInternal>,
+        ) -> std::result::Result<
+            tonic::Response<super::CollectIdfStatisticsResponseInternal>,
             tonic::Status,
         >;
     }
@@ -16388,6 +16489,55 @@ pub mod points_internal_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = FacetSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/qdrant.PointsInternal/CollectIdfStatistics" => {
+                    #[allow(non_camel_case_types)]
+                    struct CollectIdfStatisticsSvc<T: PointsInternal>(pub Arc<T>);
+                    impl<
+                        T: PointsInternal,
+                    > tonic::server::UnaryService<super::CollectIdfStatisticsInternal>
+                    for CollectIdfStatisticsSvc<T> {
+                        type Response = super::CollectIdfStatisticsResponseInternal;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CollectIdfStatisticsInternal>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as PointsInternal>::collect_idf_statistics(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CollectIdfStatisticsSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
