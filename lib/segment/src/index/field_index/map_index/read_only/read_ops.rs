@@ -94,6 +94,14 @@ where
         }
     }
 
+    fn is_single_valued(&self) -> bool {
+        match self {
+            ReadOnlyMapIndex::Appendable(index) => index.is_single_valued(),
+            ReadOnlyMapIndex::Immutable(index) => index.is_single_valued(),
+            ReadOnlyMapIndex::OnDisk(index) => index.is_single_valued(),
+        }
+    }
+
     fn get_unique_values_count(&self) -> usize {
         match self {
             ReadOnlyMapIndex::Appendable(index) => index.get_unique_values_count(),

@@ -55,11 +55,12 @@ use crate::index::FilterCandidates;
 use crate::index::condition_checker::ConditionCheckerEnum;
 use crate::index::field_index::full_text_index::{Bm25Accept, Bm25Params, ListFilteredPoints};
 use crate::index::payload_config::{FullPayloadIndexType, PayloadIndexType};
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::{PointSink, push_filtered};
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{FieldCondition, PayloadKeyType};
+use crate::types::{AnyVariants, FieldCondition, PayloadKeyType};
 
 /// What a per-element index needs from the index it wraps, besides reading it.
 ///
@@ -558,6 +559,17 @@ impl PayloadFieldIndex for NestedFieldIndex {
 impl<I: NestedInnerIndex, M: ElementMapRead> FieldIndexRead for NestedFieldIndex<I, M> {
     fn is_cold(&self) -> bool {
         self.inner.is_cold()
+    }
+
+    fn is_single_valued_exact_match(&self, _kind: ExactMatchKind) -> OperationResult<bool> {
+        Ok(false)
+    }
+
+    fn estimate_exact_match_values(
+        &self,
+        _values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        Ok(None)
     }
 
     fn get_telemetry_data(&self) -> OperationResult<PayloadIndexTelemetry> {

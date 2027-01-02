@@ -152,6 +152,49 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
     // that every `MapIndexRead<N>` impl — `MapIndex<N>`, `ReadOnlyMapIndex<N, S>`,
     // and the leaf variants — exposes them via the same call syntax.
 
+    /// True if every currently indexed point holds exactly one indexed value.
+    fn is_single_valued(&self) -> bool {
+        let points_count = self.get_indexed_points();
+        points_count > 0 && self.get_values_count() == points_count
+    }
+
+    /// Estimate the cardinality of pairwise-disjoint exact values on a single-valued
+    /// map index using a single batched lookup.
+    ///
+    /// For on-disk indexes whose stored posting counts include runtime deletions
+    /// (`get_values_count() > get_indexed_points()` while certified single-valued),
+    /// converts the build-time posting sum into deletion-aware live bounds rather than
+    /// treating it as an exact live count.
+    fn estimate_disjoint_values<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+    ) -> OperationResult<CardinalityEstimation> {
+        let mut raw_sum = 0usize;
+        self.count_for_values_batch(values, |count| {
+            raw_sum = raw_sum.saturating_add(count.unwrap_or(0));
+        })?;
+        let live_points = self.get_indexed_points();
+        if live_points == 0 || raw_sum == 0 {
+            return Ok(CardinalityEstimation::exact(0));
+        }
+        let build_points = self.get_values_count();
+        if self.is_single_valued() && build_points > live_points {
+            let deleted = build_points - live_points;
+            let min = raw_sum.saturating_sub(deleted).min(live_points);
+            let max = raw_sum.min(live_points);
+            let exp = ((raw_sum as f64 * (live_points as f64 / build_points as f64)).round()
+                as usize)
+                .clamp(min, max);
+            return Ok(CardinalityEstimation {
+                primary_clauses: vec![],
+                min,
+                exp,
+                max,
+            });
+        }
+        Ok(CardinalityEstimation::exact(raw_sum.min(live_points)))
+    }
+
     fn get_telemetry_data(&self) -> PayloadIndexTelemetry {
         PayloadIndexTelemetry {
             field_name: None,
@@ -227,28 +270,48 @@ pub trait MapIndexRead<'a, N: MapIndexKey + ?Sized + 'a>: Sized {
         debug_assert!(total_excluded_value_count <= self.get_values_count());
         debug_assert!(excluded_unique_values_count <= self.get_unique_values_count());
 
-        let non_excluded_values_count = self
-            .get_values_count()
-            .saturating_sub(total_excluded_value_count);
+        let live_points = self.get_indexed_points();
+        let build_points = self.get_values_count();
+        let non_excluded_values_count = build_points.saturating_sub(total_excluded_value_count);
         let max_values_per_point = self
             .get_unique_values_count()
             .saturating_sub(excluded_unique_values_count);
 
-        if non_excluded_values_count == 0 || max_values_per_point == 0 {
-            debug_assert_eq!(non_excluded_values_count, 0);
+        if live_points == 0 || non_excluded_values_count == 0 || max_values_per_point == 0 {
+            debug_assert!(live_points == 0 || non_excluded_values_count == 0);
             return Ok(CardinalityEstimation::exact(0));
+        }
+
+        // For single-valued on-disk indexes whose stored posting counts include runtime
+        // deletions (`build_points > live_points`), derive deletion-aware bounds directly
+        // from the surviving build-time count instead of mixing build-time values with live
+        // points via `div_ceil`.
+        if self.is_single_valued() && build_points > live_points {
+            let deleted = build_points - live_points;
+            let min = non_excluded_values_count
+                .saturating_sub(deleted)
+                .min(live_points);
+            let max = non_excluded_values_count.min(live_points);
+            let exp = ((non_excluded_values_count as f64
+                * (live_points as f64 / build_points as f64))
+                .round() as usize)
+                .clamp(min, max);
+            return Ok(CardinalityEstimation {
+                primary_clauses: vec![],
+                min,
+                exp,
+                max,
+            });
         }
 
         let min_not_excluded_by_values = non_excluded_values_count.div_ceil(max_values_per_point);
 
-        let min = min_not_excluded_by_values.max(
-            self.get_indexed_points()
-                .saturating_sub(total_excluded_value_count),
-        );
+        let min =
+            min_not_excluded_by_values.max(live_points.saturating_sub(total_excluded_value_count));
 
-        let max = self.get_indexed_points().min(non_excluded_values_count);
+        let max = live_points.min(non_excluded_values_count);
 
-        let exp = number_of_selected_points(self.get_indexed_points(), non_excluded_values_count)
+        let exp = number_of_selected_points(live_points, non_excluded_values_count)
             .max(min)
             .min(max);
 
@@ -452,6 +515,14 @@ where
         }
     }
 
+    fn is_single_valued(&self) -> bool {
+        match self {
+            MapIndex::Mutable(index) => index.is_single_valued(),
+            MapIndex::Immutable(index) => index.is_single_valued(),
+            MapIndex::OnDisk(index) => index.is_single_valued(),
+        }
+    }
+
     fn get_unique_values_count(&self) -> usize {
         match self {
             MapIndex::Mutable(index) => index.get_unique_values_count(),
@@ -598,6 +669,19 @@ where
                 MapIndex::OnDisk(_) => "mmap_map",
             },
         }
+    }
+
+    /// Convenience wrapper around [`MapIndexRead::is_single_valued`].
+    pub fn is_single_valued(&self) -> bool {
+        <Self as MapIndexRead<'_, N>>::is_single_valued(self)
+    }
+
+    /// Convenience wrapper around [`MapIndexRead::estimate_disjoint_values`].
+    pub fn estimate_disjoint_values<'v>(
+        &self,
+        values: impl Iterator<Item = &'v N>,
+    ) -> OperationResult<CardinalityEstimation> {
+        <Self as MapIndexRead<'_, N>>::estimate_disjoint_values(self, values)
     }
 
     /// Convenience wrapper around [`MapIndexRead::values_count`] for callers

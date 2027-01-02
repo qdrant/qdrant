@@ -4,12 +4,18 @@
 //! - use vector index or payload index first
 
 use std::cmp::{max, min};
+use std::collections::HashMap;
 
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 
 use crate::common::operation_error::OperationResult;
-use crate::index::field_index::{CardinalityEstimation, PrimaryClause};
-use crate::types::{Condition, Filter, MinShould};
+use crate::index::field_index::{CardinalityEstimation, PrimaryClause, PrimaryCondition};
+use crate::json_path::JsonPath;
+use crate::types::{
+    AnyVariants, Condition, FieldCondition, Filter, IntPayloadType, Match, MatchAny, MatchExcept,
+    MatchValue, MinShould, ValueVariants,
+};
 
 /// Re-estimate cardinality based on number of available vectors
 /// Assuming that deleted vectors are not correlated with the filter
@@ -277,15 +283,20 @@ fn min_should_primary_clauses(
 /// before falling back to an approximation (see `combine_min_should_estimations`).
 const MIN_SHOULD_MAX_COMBINATIONS: u128 = 100_000;
 
-/// Returns `true` if `C(n, k) <= limit`, computed without overflowing.
+/// Maximum value-set work (`C(n, min_count) * total_certified_values`) allowed in
+/// the certified same-field `min_should` enumerator before falling back to
+/// `combine_min_should_estimations`.
+const MIN_SHOULD_MAX_VALUE_WORK: u128 = 100_000;
+
+/// Returns `Some(C(n, k))` when `C(n, k) <= limit`, or `None` if it exceeds `limit`.
 ///
 /// The binomial coefficient is built up incrementally
 /// (`C(n, i + 1) = C(n, i) * (n - i) / (i + 1)`), which stays exact at every
 /// step, and short-circuits as soon as the running value exceeds `limit`.
-fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
+fn bounded_combinations(n: usize, k: usize, limit: u128) -> Option<u128> {
     if k > n {
         // C(n, k) == 0, which is within any limit.
-        return true;
+        return Some(0);
     }
     // C(n, k) == C(n, n - k); iterate over the smaller exponent.
     let k = k.min(n - k);
@@ -293,10 +304,15 @@ fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
     for i in 0..k as u128 {
         combinations = combinations.saturating_mul(n as u128 - i) / (i + 1);
         if combinations > limit {
-            return false;
+            return None;
         }
     }
-    true
+    Some(combinations)
+}
+
+/// Returns `true` if `C(n, k) <= limit`, computed without overflowing.
+fn combinations_at_most(n: usize, k: usize, limit: u128) -> bool {
+    bounded_combinations(n, k, limit).is_some()
 }
 
 /// Conservative cardinality approximation for `min_should`, used when enumerating
@@ -359,22 +375,410 @@ pub fn combine_must_estimations(
     }
 }
 
+/// Value domain for exact-match payload conditions whose per-point multiplicity
+/// can be certified by a payload field index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExactMatchKind {
+    Keyword,
+    Integer,
+    Bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ExactValue {
+    Keyword(String),
+    Integer(IntPayloadType),
+    Bool(bool),
+}
+
+impl ExactValue {
+    fn into_match_condition(self, key: &JsonPath) -> Condition {
+        let value = match self {
+            ExactValue::Keyword(value) => ValueVariants::String(value),
+            ExactValue::Integer(value) => ValueVariants::Integer(value),
+            ExactValue::Bool(value) => ValueVariants::Bool(value),
+        };
+        Condition::Field(FieldCondition::new_match(
+            key.clone(),
+            Match::new_value(value),
+        ))
+    }
+}
+
+type ExactMatchEntry<'a> = (&'a Condition, IndexSet<ExactValue>);
+
+enum ExactClause {
+    In(IndexSet<ExactValue>),
+    Except(IndexSet<ExactValue>),
+}
+
+/// Extract a pure exact-match clause (`Match::Value`, `Match::Any`, or `Match::Except`)
+/// when no other constraint is set on the same `FieldCondition`.
+fn extract_exact_match_clause(
+    condition: &Condition,
+) -> Option<(&JsonPath, ExactMatchKind, ExactClause)> {
+    let field_condition = match condition {
+        Condition::Field(field_condition) => field_condition,
+        Condition::IsEmpty(_)
+        | Condition::IsNull(_)
+        | Condition::HasId(_)
+        | Condition::HasVector(_)
+        | Condition::Slice(_)
+        | Condition::Nested(_)
+        | Condition::Filter(_)
+        | Condition::CustomIdChecker(_)
+        | Condition::ResolvedPoints(_) => return None,
+    };
+    extract_exact_match_field_clause(field_condition)
+}
+
+fn extract_exact_match_field_clause(
+    field_condition: &FieldCondition,
+) -> Option<(&JsonPath, ExactMatchKind, ExactClause)> {
+    let FieldCondition {
+        key,
+        r#match,
+        range,
+        geo_bounding_box,
+        geo_radius,
+        geo_polygon,
+        values_count,
+        is_empty,
+        is_null,
+    } = field_condition;
+    if range.is_some()
+        || geo_bounding_box.is_some()
+        || geo_radius.is_some()
+        || geo_polygon.is_some()
+        || values_count.is_some()
+        || is_empty.is_some()
+        || is_null.is_some()
+    {
+        return None;
+    }
+    let r#match = r#match.as_ref()?;
+    match r#match {
+        Match::Value(MatchValue { value }) => {
+            let (kind, exact) = match value {
+                ValueVariants::String(s) => {
+                    (ExactMatchKind::Keyword, ExactValue::Keyword(s.clone()))
+                }
+                ValueVariants::Integer(i) => (ExactMatchKind::Integer, ExactValue::Integer(*i)),
+                ValueVariants::Bool(b) => (ExactMatchKind::Bool, ExactValue::Bool(*b)),
+            };
+            let mut values = IndexSet::with_capacity(1);
+            values.insert(exact);
+            Some((key, kind, ExactClause::In(values)))
+        }
+        Match::Any(MatchAny { any }) => {
+            let (kind, values) = any_variants_to_exact_set(any);
+            Some((key, kind, ExactClause::In(values)))
+        }
+        Match::Except(MatchExcept { except }) => {
+            let (kind, values) = any_variants_to_exact_set(except);
+            Some((key, kind, ExactClause::Except(values)))
+        }
+        Match::Text(_)
+        | Match::TextAny(_)
+        | Match::Phrase(_)
+        | Match::Prefix(_)
+        | Match::Substring(_) => None,
+    }
+}
+
+/// Checks whether every condition in `uncovered` (from a pure `should` or
+/// `min_should(min_count = 1)` group `should_conditions`) is exactly covered by a
+/// merged exact-match primary clause in `estimation`.
+///
+/// `estimate_should` merges same-field `Value`/`Any` clauses on certified single-valued
+/// fields into one `Match::Any` primary clause for batched posting reads. A `(key, kind)`
+/// group is covered when the union of all its `Value`/`Any` clauses in `should_conditions`
+/// equals the value set of a single `Value`/`Any` primary clause.
+pub(crate) fn merged_should_primary_clauses_cover(
+    should_conditions: &[Condition],
+    uncovered: &[&Condition],
+    estimation: &CardinalityEstimation,
+) -> bool {
+    let mut needed_groups: IndexSet<(&JsonPath, ExactMatchKind)> = IndexSet::new();
+    for &condition in uncovered {
+        let Some((key, kind, ExactClause::In(_))) = extract_exact_match_clause(condition) else {
+            return false;
+        };
+        needed_groups.insert((key, kind));
+    }
+
+    let mut group_unions: IndexMap<(&JsonPath, ExactMatchKind), IndexSet<ExactValue>> =
+        IndexMap::with_capacity(needed_groups.len());
+    for condition in should_conditions {
+        if let Some((key, kind, ExactClause::In(values))) = extract_exact_match_clause(condition)
+            && needed_groups.contains(&(key, kind))
+        {
+            group_unions.entry((key, kind)).or_default().extend(values);
+        }
+    }
+
+    group_unions.into_iter().all(|((key, kind), union_values)| {
+        estimation.primary_clauses.iter().any(|clause| {
+            let PrimaryCondition::Condition(primary_field) = &clause.condition else {
+                return false;
+            };
+            match extract_exact_match_field_clause(primary_field) {
+                Some((primary_key, primary_kind, ExactClause::In(primary_values))) => {
+                    primary_key == key && primary_kind == kind && primary_values == union_values
+                }
+                Some((_, _, ExactClause::Except(_))) | None => false,
+            }
+        })
+    })
+}
+
+fn any_variants_to_exact_set(variants: &AnyVariants) -> (ExactMatchKind, IndexSet<ExactValue>) {
+    match variants {
+        AnyVariants::Strings(strings) => (
+            ExactMatchKind::Keyword,
+            strings.iter().cloned().map(ExactValue::Keyword).collect(),
+        ),
+        AnyVariants::Integers(integers) => (
+            ExactMatchKind::Integer,
+            integers.iter().copied().map(ExactValue::Integer).collect(),
+        ),
+    }
+}
+
+fn exact_set_to_any_variants(
+    kind: ExactMatchKind,
+    values: &IndexSet<ExactValue>,
+) -> Option<AnyVariants> {
+    match kind {
+        ExactMatchKind::Keyword => {
+            let strings = values
+                .iter()
+                .map(|value| match value {
+                    ExactValue::Keyword(s) => s.clone(),
+                    ExactValue::Integer(_) | ExactValue::Bool(_) => unreachable!(),
+                })
+                .collect();
+            Some(AnyVariants::Strings(strings))
+        }
+        ExactMatchKind::Integer => {
+            let integers = values
+                .iter()
+                .map(|value| match value {
+                    ExactValue::Integer(i) => *i,
+                    ExactValue::Keyword(_) | ExactValue::Bool(_) => unreachable!(),
+                })
+                .collect();
+            Some(AnyVariants::Integers(integers))
+        }
+        ExactMatchKind::Bool => None,
+    }
+}
+
+fn sorted_exact_values(values: &IndexSet<ExactValue>) -> Vec<ExactValue> {
+    let mut key: Vec<ExactValue> = values.iter().cloned().collect();
+    key.sort();
+    key
+}
+
+/// Sum cardinalities of pairwise-disjoint exact values on a single-valued field.
+///
+/// For multi-value keyword/integer sets, uses the batched `sum_exact_values` path
+/// when available and emits a single merged `Match::Any` primary clause so both
+/// estimation and candidate iteration stay batched.
+#[allow(clippy::too_many_arguments)]
+fn sum_disjoint_values<F, S, B>(
+    estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
+    key: &JsonPath,
+    kind: ExactMatchKind,
+    values: IndexSet<ExactValue>,
+    total: usize,
+    collect_primary_clauses: bool,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    if values.is_empty() {
+        return Ok(CardinalityEstimation::exact(0));
+    }
+
+    if let Some(any_variants) = exact_set_to_any_variants(kind, &values)
+        && let Some(estimation) = sum_exact_values(key, &any_variants)?
+    {
+        let mut estimation = estimation.bounded_by(total);
+        if collect_primary_clauses {
+            let r#match = if values.len() == 1 {
+                match values.into_iter().next().unwrap() {
+                    ExactValue::Keyword(s) => Match::new_value(ValueVariants::String(s)),
+                    ExactValue::Integer(i) => Match::new_value(ValueVariants::Integer(i)),
+                    ExactValue::Bool(b) => Match::new_value(ValueVariants::Bool(b)),
+                }
+            } else {
+                Match::Any(MatchAny { any: any_variants })
+            };
+            estimation.primary_clauses = vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
+                    key.clone(),
+                    r#match,
+                ))),
+                exp: estimation.exp,
+            }];
+        } else {
+            estimation.primary_clauses.clear();
+        }
+        return Ok(estimation);
+    }
+
+    if values.len() == 1 {
+        let value = values.into_iter().next().unwrap();
+        let condition = value.into_match_condition(key);
+        let mut estimation = estimate_condition(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            &condition,
+            total,
+        )?;
+        if !collect_primary_clauses {
+            estimation.primary_clauses.clear();
+        }
+        return Ok(estimation);
+    }
+
+    let merged_any = collect_primary_clauses
+        .then(|| exact_set_to_any_variants(kind, &values))
+        .flatten();
+
+    let mut min_sum = 0usize;
+    let mut exp_sum = 0usize;
+    let mut max_sum = 0usize;
+    let mut primary_clauses = Vec::new();
+    let mut all_indexed = collect_primary_clauses;
+
+    for value in values {
+        let condition = value.into_match_condition(key);
+        let estimation = estimate_condition(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            &condition,
+            total,
+        )?;
+        min_sum = min_sum.saturating_add(estimation.min);
+        exp_sum = exp_sum.saturating_add(estimation.exp);
+        max_sum = max_sum.saturating_add(estimation.max);
+        if all_indexed {
+            if estimation.primary_clauses.is_empty() {
+                primary_clauses.clear();
+                all_indexed = false;
+            } else if merged_any.is_none() {
+                primary_clauses.extend(estimation.primary_clauses);
+            }
+        }
+    }
+
+    let exp = exp_sum.min(total);
+    if all_indexed && let Some(any_variants) = merged_any {
+        primary_clauses = vec![PrimaryClause {
+            condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
+                key.clone(),
+                Match::Any(MatchAny { any: any_variants }),
+            ))),
+            exp,
+        }];
+    }
+
+    Ok(CardinalityEstimation {
+        primary_clauses,
+        min: min_sum.min(total),
+        exp,
+        max: max_sum.min(total),
+    })
+}
+
+struct ExactFieldGroup<'a> {
+    must_in: Vec<(&'a Condition, IndexSet<ExactValue>)>,
+    must_except: Vec<(&'a Condition, IndexSet<ExactValue>)>,
+    must_not_in: Vec<(&'a Condition, IndexSet<ExactValue>)>,
+}
+
+impl<'a> ExactFieldGroup<'a> {
+    fn new() -> Self {
+        Self {
+            must_in: Vec::new(),
+            must_except: Vec::new(),
+            must_not_in: Vec::new(),
+        }
+    }
+
+    fn total_conditions(&self) -> usize {
+        self.must_in.len() + self.must_except.len() + self.must_not_in.len()
+    }
+}
+
+/// Flatten pure conjunction sub-filters (`must` + `must_not` without `should` / `min_should`)
+/// so same-field clauses nested inside `must` are combined together.
+fn collect_conjuncts<'a>(
+    filter: &'a Filter,
+    must_out: &mut Vec<&'a Condition>,
+    must_not_out: &mut Vec<&'a Condition>,
+) {
+    if let Some(conditions) = &filter.must {
+        for condition in conditions {
+            match condition {
+                Condition::Filter(inner)
+                    if inner.should.as_ref().is_none_or(Vec::is_empty)
+                        && inner.min_should.is_none() =>
+                {
+                    collect_conjuncts(inner, must_out, must_not_out);
+                }
+                Condition::Filter(_)
+                | Condition::Field(_)
+                | Condition::IsEmpty(_)
+                | Condition::IsNull(_)
+                | Condition::HasId(_)
+                | Condition::HasVector(_)
+                | Condition::Slice(_)
+                | Condition::Nested(_)
+                | Condition::CustomIdChecker(_)
+                | Condition::ResolvedPoints(_) => must_out.push(condition),
+            }
+        }
+    }
+    if let Some(conditions) = &filter.must_not {
+        must_not_out.extend(conditions.iter());
+    }
+}
+
 /// Estimate a single condition, bounded by `total`.
 ///
 /// The combinators below treat `estimation / total` as a probability, so they only keep
 /// `min <= exp <= max` when every input is within `total`. A field index can estimate above
 /// `total`: under append-only deletion it still counts tombstoned points until the segment is
 /// rebuilt, while `total` only counts available points.
-fn estimate_condition<F>(
+fn estimate_condition<F, S, B>(
     estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
     condition: &Condition,
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
     match condition {
-        Condition::Filter(filter) => estimate_filter(estimator, filter, total),
+        Condition::Filter(filter) => estimate_filter_with_single_valued(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            filter,
+            total,
+        ),
         Condition::Field(_)
         | Condition::IsEmpty(_)
         | Condition::IsNull(_)
@@ -397,17 +801,49 @@ pub fn estimate_filter<F>(
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
 {
-    let mut filter_estimations: Vec<CardinalityEstimation> = vec![];
+    let never_single_valued = |_: &JsonPath, _: ExactMatchKind| Ok(false);
+    let no_batch_sum = |_: &JsonPath, _: &AnyVariants| Ok(None);
+    estimate_filter_with_single_valued(
+        estimator,
+        &never_single_valued,
+        &no_batch_sum,
+        filter,
+        total,
+    )
+}
 
-    match &filter.must {
-        Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_must(estimator, conditions, total)?);
-        }
-        Some(_) | None => {}
-    }
+/// Estimate filter cardinality while accounting for exact-match dependencies on fields
+/// certified as single-valued by `is_single_valued`.
+///
+/// Multi-valued fields (`is_single_valued` returning `false`) continue to use the
+/// independence assumption, except for exact contradictions (`must ⊆ must_not`) which
+/// hold regardless of field multiplicity.
+pub fn estimate_filter_with_single_valued<F, S, B>(
+    estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
+    filter: &Filter,
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    let mut must_conditions = Vec::new();
+    let mut must_not_conditions = Vec::new();
+    collect_conjuncts(filter, &mut must_conditions, &mut must_not_conditions);
+
+    let mut extra_estimations = Vec::new();
     match &filter.should {
         Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_should(estimator, conditions, total)?);
+            extra_estimations.push(estimate_should(
+                estimator,
+                is_single_valued,
+                sum_exact_values,
+                conditions,
+                total,
+            )?);
         }
         Some(_) | None => {}
     }
@@ -416,62 +852,641 @@ where
         min_count,
     }) = &filter.min_should
     {
-        filter_estimations.push(estimate_min_should(
-            estimator, conditions, *min_count, total,
-        )?)
-    }
-    match &filter.must_not {
-        Some(conditions) if !conditions.is_empty() => {
-            filter_estimations.push(estimate_must_not(estimator, conditions, total)?)
-        }
-        Some(_) | None => {}
+        extra_estimations.push(estimate_min_should(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            conditions,
+            *min_count,
+            total,
+        )?);
     }
 
-    Ok(combine_must_estimations(filter_estimations, total))
+    estimate_conjunction(
+        estimator,
+        is_single_valued,
+        sum_exact_values,
+        &must_conditions,
+        &must_not_conditions,
+        extra_estimations,
+        total,
+    )
 }
 
-fn estimate_should<F>(
+#[allow(clippy::too_many_arguments)]
+fn estimate_conjunction<F, S, B>(
     estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
+    must_conditions: &[&Condition],
+    must_not_conditions: &[&Condition],
+    mut estimations: Vec<CardinalityEstimation>,
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    let mut groups: IndexMap<(&JsonPath, ExactMatchKind), ExactFieldGroup<'_>> = IndexMap::new();
+
+    for &condition in must_conditions {
+        match extract_exact_match_clause(condition) {
+            Some((key, kind, ExactClause::In(values))) => {
+                groups
+                    .entry((key, kind))
+                    .or_insert_with(ExactFieldGroup::new)
+                    .must_in
+                    .push((condition, values));
+            }
+            Some((key, kind, ExactClause::Except(values))) => {
+                groups
+                    .entry((key, kind))
+                    .or_insert_with(ExactFieldGroup::new)
+                    .must_except
+                    .push((condition, values));
+            }
+            None => {
+                estimations.push(estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?);
+            }
+        }
+    }
+
+    for &condition in must_not_conditions {
+        match extract_exact_match_clause(condition) {
+            Some((key, kind, ExactClause::In(values))) => {
+                groups
+                    .entry((key, kind))
+                    .or_insert_with(ExactFieldGroup::new)
+                    .must_not_in
+                    .push((condition, values));
+            }
+            // `must_not: [except(...)]` also matches points where the field is absent,
+            // so keep its standard inverted leaf estimate.
+            Some((_, _, ExactClause::Except(_))) | None => {
+                let estimation = estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?;
+                estimations.push(invert_estimation(&estimation, total));
+            }
+        }
+    }
+
+    for ((key, kind), group) in groups {
+        if group.total_conditions() == 1 {
+            if let Some((condition, _)) =
+                group.must_in.first().or_else(|| group.must_except.first())
+            {
+                estimations.push(estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?);
+            } else if let Some((condition, _)) = group.must_not_in.first() {
+                let estimation = estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?;
+                estimations.push(invert_estimation(&estimation, total));
+            }
+            continue;
+        }
+
+        let mut must_not_values: IndexSet<ExactValue> = IndexSet::new();
+        for (_, values) in &group.must_not_in {
+            must_not_values.extend(values.iter().cloned());
+        }
+
+        // Universal contradiction: if every allowed value of any positive `must` clause is
+        // excluded by `must_not`, no point can match even if the field is multi-valued.
+        let universal_contradiction = group.must_in.iter().any(|(_, values)| {
+            !values.is_empty() && values.iter().all(|value| must_not_values.contains(value))
+        });
+
+        if universal_contradiction {
+            let primary_clauses = most_selective_primary_clauses(
+                estimator,
+                is_single_valued,
+                sum_exact_values,
+                &group,
+                total,
+            )?;
+            estimations.push(CardinalityEstimation {
+                primary_clauses,
+                min: 0,
+                exp: 0,
+                max: 0,
+            });
+            continue;
+        }
+
+        if !is_single_valued(key, kind)? {
+            for (condition, _) in group.must_in.iter().chain(group.must_except.iter()) {
+                estimations.push(estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?);
+            }
+            for (condition, _) in &group.must_not_in {
+                let estimation = estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?;
+                estimations.push(invert_estimation(&estimation, total));
+            }
+            continue;
+        }
+
+        let group_estimation = estimate_single_valued_group(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            key,
+            kind,
+            group,
+            must_not_values,
+            total,
+        )?;
+        estimations.push(group_estimation);
+    }
+
+    Ok(combine_must_estimations(estimations, total))
+}
+
+fn most_selective_primary_clauses<F, S, B>(
+    estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
+    group: &ExactFieldGroup<'_>,
+    total: usize,
+) -> OperationResult<Vec<PrimaryClause>>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    let mut best: Option<(usize, Vec<PrimaryClause>)> = None;
+    for (condition, _) in group.must_in.iter().chain(group.must_except.iter()) {
+        let estimation = estimate_condition(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            condition,
+            total,
+        )?;
+        if estimation.primary_clauses.is_empty() {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_exp, _)) => estimation.exp < *best_exp,
+        };
+        if replace {
+            best = Some((estimation.exp, estimation.primary_clauses));
+        }
+    }
+    Ok(best.map(|(_, clauses)| clauses).unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_single_valued_group<F, S, B>(
+    estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
+    key: &JsonPath,
+    kind: ExactMatchKind,
+    group: ExactFieldGroup<'_>,
+    must_not_values: IndexSet<ExactValue>,
+    total: usize,
+) -> OperationResult<CardinalityEstimation>
+where
+    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
+{
+    let mut all_excluded = must_not_values;
+    for (_, values) in &group.must_except {
+        all_excluded.extend(values.iter().cloned());
+    }
+
+    if !group.must_in.is_empty() {
+        let mut iter = group.must_in.iter();
+        let mut surviving: IndexSet<ExactValue> = iter
+            .next()
+            .map(|(_, values)| values.clone())
+            .unwrap_or_default();
+        for (_, values) in iter {
+            surviving.retain(|value| values.contains(value));
+        }
+        surviving.retain(|value| !all_excluded.contains(value));
+
+        if surviving.is_empty() {
+            let primary_clauses = most_selective_primary_clauses(
+                estimator,
+                is_single_valued,
+                sum_exact_values,
+                &group,
+                total,
+            )?;
+            return Ok(CardinalityEstimation {
+                primary_clauses,
+                min: 0,
+                exp: 0,
+                max: 0,
+            });
+        }
+
+        return sum_disjoint_values(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            key,
+            kind,
+            surviving,
+            total,
+            true,
+        );
+    }
+
+    if !group.must_except.is_empty()
+        && let Some(any_variants) = exact_set_to_any_variants(kind, &all_excluded)
+    {
+        let merged_except = Condition::Field(FieldCondition::new_match(
+            key.clone(),
+            Match::Except(MatchExcept {
+                except: any_variants,
+            }),
+        ));
+        return estimate_condition(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            &merged_except,
+            total,
+        );
+    }
+
+    // Only `must_not` exact-match clauses on this single-valued field: the excluded value
+    // sets are pairwise disjoint, so sum their cardinalities before inverting against `total`.
+    let excluded_estimation = sum_disjoint_values(
+        estimator,
+        is_single_valued,
+        sum_exact_values,
+        key,
+        kind,
+        all_excluded,
+        total,
+        false,
+    )?;
+    Ok(invert_estimation(&excluded_estimation, total))
+}
+
+fn estimate_should<F, S, B>(
+    estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
     conditions: &[Condition],
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
-    let estimate = |x| estimate_condition(estimator, x, total);
-    let should_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_should_estimations(should_estimations?, total))
+    let mut exact_groups: IndexMap<(&JsonPath, ExactMatchKind), Vec<ExactMatchEntry<'_>>> =
+        IndexMap::new();
+    let mut should_estimations = Vec::with_capacity(conditions.len());
+
+    for condition in conditions {
+        match extract_exact_match_clause(condition) {
+            Some((key, kind, ExactClause::In(values))) => {
+                exact_groups
+                    .entry((key, kind))
+                    .or_default()
+                    .push((condition, values));
+            }
+            Some((_, _, ExactClause::Except(_))) | None => {
+                should_estimations.push(estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?);
+            }
+        }
+    }
+
+    for ((key, kind), entries) in exact_groups {
+        if entries.len() < 2 || !is_single_valued(key, kind)? {
+            for (condition, _) in entries {
+                should_estimations.push(estimate_condition(
+                    estimator,
+                    is_single_valued,
+                    sum_exact_values,
+                    condition,
+                    total,
+                )?);
+            }
+            continue;
+        }
+
+        let mut union_values: IndexSet<ExactValue> = IndexSet::new();
+        for (_, values) in entries {
+            union_values.extend(values);
+        }
+        should_estimations.push(sum_disjoint_values(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            key,
+            kind,
+            union_values,
+            total,
+            true,
+        )?);
+    }
+
+    Ok(combine_should_estimations(should_estimations, total))
 }
 
-fn estimate_min_should<F>(
+fn estimate_min_should<F, S, B>(
     estimator: &F,
+    is_single_valued: &S,
+    sum_exact_values: &B,
     conditions: &[Condition],
     min_count: usize,
     total: usize,
 ) -> OperationResult<CardinalityEstimation>
 where
     F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
+    S: Fn(&JsonPath, ExactMatchKind) -> OperationResult<bool>,
+    B: Fn(&JsonPath, &AnyVariants) -> OperationResult<Option<CardinalityEstimation>>,
 {
-    let estimate = |x| estimate_condition(estimator, x, total);
-    let min_should_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_min_should_estimations(
-        &min_should_estimations?,
-        min_count,
-        total,
-    ))
-}
+    if min_count > conditions.len() {
+        return Ok(CardinalityEstimation::exact(0));
+    }
+    if min_count == 1 {
+        return estimate_should(
+            estimator,
+            is_single_valued,
+            sum_exact_values,
+            conditions,
+            total,
+        );
+    }
 
-fn estimate_must<F>(
-    estimator: &F,
-    conditions: &[Condition],
-    total: usize,
-) -> OperationResult<CardinalityEstimation>
-where
-    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
-{
-    let estimate = |x| estimate_condition(estimator, x, total);
-    let must_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_must_estimations(must_estimations?, total))
+    let individual: Vec<_> = conditions
+        .iter()
+        .map(|condition| {
+            estimate_condition(
+                estimator,
+                is_single_valued,
+                sum_exact_values,
+                condition,
+                total,
+            )
+        })
+        .collect::<OperationResult<_>>()?;
+
+    let parsed_clauses: Vec<_> = conditions.iter().map(extract_exact_match_clause).collect();
+
+    let mut field_counts: IndexMap<(&JsonPath, ExactMatchKind), usize> = IndexMap::new();
+    for (key, kind, _) in parsed_clauses.iter().flatten() {
+        *field_counts.entry((*key, *kind)).or_insert(0) += 1;
+    }
+
+    // Only shared fields certified as single-valued can differ from independence
+    // (min_should combinations contain only positive conditions, so universal
+    // `must ⊆ must_not` contradictions cannot arise here).
+    let mut certified_shared_fields: IndexSet<(&JsonPath, ExactMatchKind)> = IndexSet::new();
+    for ((key, kind), count) in field_counts {
+        if count >= 2 && is_single_valued(key, kind)? {
+            certified_shared_fields.insert((key, kind));
+        }
+    }
+
+    if certified_shared_fields.is_empty() {
+        return Ok(combine_min_should_estimations(
+            &individual,
+            min_count,
+            total,
+        ));
+    }
+
+    let total_certified_values: u128 = parsed_clauses
+        .iter()
+        .flatten()
+        .filter(|(key, kind, _)| certified_shared_fields.contains(&(*key, *kind)))
+        .map(|(_, _, clause)| match clause {
+            ExactClause::In(values) | ExactClause::Except(values) => values.len() as u128,
+        })
+        .sum();
+
+    let within_budget =
+        bounded_combinations(conditions.len(), min_count, MIN_SHOULD_MAX_COMBINATIONS).is_some_and(
+            |combinations| {
+                combinations.saturating_mul(total_certified_values) <= MIN_SHOULD_MAX_VALUE_WORK
+            },
+        );
+
+    if !within_budget {
+        return Ok(combine_min_should_estimations(
+            &individual,
+            min_count,
+            total,
+        ));
+    }
+
+    let mut subset_cache: HashMap<
+        (&JsonPath, ExactMatchKind, Vec<ExactValue>),
+        CardinalityEstimation,
+    > = HashMap::new();
+    let mut except_cache: HashMap<
+        (&JsonPath, ExactMatchKind, Vec<ExactValue>),
+        CardinalityEstimation,
+    > = HashMap::new();
+
+    let mut intersection_estimations = Vec::new();
+    for combo in (0..conditions.len()).combinations(min_count) {
+        let mut combo_estimations = Vec::with_capacity(min_count);
+        let mut certified_groups: IndexMap<(&JsonPath, ExactMatchKind), Vec<usize>> =
+            IndexMap::new();
+
+        for idx in combo {
+            if let Some((key, kind, _)) = &parsed_clauses[idx]
+                && certified_shared_fields.contains(&(*key, *kind))
+            {
+                certified_groups.entry((*key, *kind)).or_default().push(idx);
+            } else {
+                let est = &individual[idx];
+                combo_estimations.push(CardinalityEstimation {
+                    primary_clauses: Vec::new(),
+                    min: est.min,
+                    exp: est.exp,
+                    max: est.max,
+                });
+            }
+        }
+
+        for ((key, kind), indices) in certified_groups {
+            if indices.len() == 1 {
+                let est = &individual[indices[0]];
+                combo_estimations.push(CardinalityEstimation {
+                    primary_clauses: Vec::new(),
+                    min: est.min,
+                    exp: est.exp,
+                    max: est.max,
+                });
+                continue;
+            }
+
+            let mut must_in: Vec<(usize, &IndexSet<ExactValue>)> = Vec::new();
+            let mut all_excluded: IndexSet<ExactValue> = IndexSet::new();
+            for idx in indices {
+                match parsed_clauses[idx].as_ref().unwrap() {
+                    (_, _, ExactClause::In(values)) => must_in.push((idx, values)),
+                    (_, _, ExactClause::Except(values)) => {
+                        all_excluded.extend(values.iter().cloned());
+                    }
+                }
+            }
+
+            let group_est = if !must_in.is_empty() {
+                let mut iter = must_in.iter();
+                let mut surviving: IndexSet<ExactValue> = iter
+                    .next()
+                    .map(|(_, values)| (*values).clone())
+                    .unwrap_or_default();
+                for (_, values) in iter {
+                    surviving.retain(|value| values.contains(value));
+                }
+                surviving.retain(|value| !all_excluded.contains(value));
+
+                if surviving.is_empty() {
+                    CardinalityEstimation::exact(0)
+                } else {
+                    let cache_key = (key, kind, sorted_exact_values(&surviving));
+                    if let Some(cached) = subset_cache.get(&cache_key) {
+                        cached.clone()
+                    } else {
+                        let singleton_idx = if surviving.len() == 1 {
+                            must_in
+                                .iter()
+                                .find(|(_, values)| values.len() == 1)
+                                .map(|&(idx, _)| idx)
+                        } else {
+                            None
+                        };
+                        let est = if let Some(idx) = singleton_idx {
+                            if let Some(any_variants) = exact_set_to_any_variants(kind, &surviving)
+                                && let Some(estimation) = sum_exact_values(key, &any_variants)?
+                            {
+                                let mut estimation = estimation.bounded_by(total);
+                                estimation.primary_clauses.clear();
+                                estimation
+                            } else {
+                                let est = &individual[idx];
+                                CardinalityEstimation {
+                                    primary_clauses: Vec::new(),
+                                    min: est.min,
+                                    exp: est.exp,
+                                    max: est.max,
+                                }
+                            }
+                        } else {
+                            sum_disjoint_values(
+                                estimator,
+                                is_single_valued,
+                                sum_exact_values,
+                                key,
+                                kind,
+                                surviving,
+                                total,
+                                false,
+                            )?
+                        };
+                        subset_cache.insert(cache_key, est.clone());
+                        est
+                    }
+                }
+            } else if let Some(any_variants) = exact_set_to_any_variants(kind, &all_excluded) {
+                let cache_key = (key, kind, sorted_exact_values(&all_excluded));
+                if let Some(cached) = except_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let merged_except = Condition::Field(FieldCondition::new_match(
+                        key.clone(),
+                        Match::Except(MatchExcept {
+                            except: any_variants,
+                        }),
+                    ));
+                    let est = estimate_condition(
+                        estimator,
+                        is_single_valued,
+                        sum_exact_values,
+                        &merged_except,
+                        total,
+                    )?;
+                    let stripped = CardinalityEstimation {
+                        primary_clauses: Vec::new(),
+                        min: est.min,
+                        exp: est.exp,
+                        max: est.max,
+                    };
+                    except_cache.insert(cache_key, stripped.clone());
+                    stripped
+                }
+            } else {
+                CardinalityEstimation::exact(0)
+            };
+
+            combo_estimations.push(group_est);
+        }
+
+        let combined = combine_must_estimations(combo_estimations, total);
+        intersection_estimations.push(CardinalityEstimation {
+            primary_clauses: Vec::new(),
+            min: combined.min,
+            exp: combined.exp,
+            max: combined.max,
+        });
+    }
+
+    let CardinalityEstimation {
+        primary_clauses: _,
+        min,
+        exp,
+        max,
+    } = combine_should_estimations(intersection_estimations, total);
+
+    Ok(CardinalityEstimation {
+        primary_clauses: min_should_primary_clauses(&individual, min_count),
+        min,
+        exp,
+        max,
+    })
 }
 
 pub fn invert_estimation(
@@ -484,22 +1499,6 @@ pub fn invert_estimation(
         exp: total.saturating_sub(estimation.exp),
         max: total.saturating_sub(estimation.min),
     }
-}
-
-fn estimate_must_not<F>(
-    estimator: &F,
-    conditions: &[Condition],
-    total: usize,
-) -> OperationResult<CardinalityEstimation>
-where
-    F: Fn(&Condition) -> OperationResult<CardinalityEstimation>,
-{
-    let estimate = |x| -> OperationResult<_> {
-        let estimation = estimate_condition(estimator, x, total)?;
-        Ok(invert_estimation(&estimation, total))
-    };
-    let must_not_estimations: OperationResult<Vec<_>> = conditions.iter().map(estimate).collect();
-    Ok(combine_must_estimations(must_not_estimations?, total))
 }
 
 #[cfg(test)]
@@ -1207,5 +2206,678 @@ mod tests {
         assert!(adjusted.min <= adjusted.exp && adjusted.exp <= adjusted.max);
         assert_eq!(adjusted.max, 4);
         assert_eq!(adjusted.exp, 4);
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "estimate_filter_with_single_valued expects an OperationResult"
+    )]
+    fn exact_match_test_estimator(condition: &Condition) -> OperationResult<CardinalityEstimation> {
+        let Condition::Field(field) = condition else {
+            panic!("unexpected condition {condition:?}");
+        };
+        let key = field.key.to_string();
+        let est = match &field.r#match {
+            Some(Match::Value(MatchValue {
+                value: ValueVariants::String(val),
+            })) => {
+                let count = match (key.as_str(), val.as_str()) {
+                    ("kw" | "tags", "red") => 250,
+                    ("kw" | "tags", "blue") => 250,
+                    ("kw" | "tags", "green") => 250,
+                    ("kw" | "tags", "yellow") => 250,
+                    ("cat", "x") => 500,
+                    ("cat", "y") => 500,
+                    _ => 0,
+                };
+                CardinalityEstimation::exact(count)
+                    .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone())))
+            }
+            Some(Match::Any(MatchAny {
+                any: AnyVariants::Strings(vals),
+            })) => {
+                let ests: Vec<_> = vals
+                    .iter()
+                    .map(|val| {
+                        let c = Condition::Field(FieldCondition::new_match(
+                            field.key.clone(),
+                            Match::from(val.clone()),
+                        ));
+                        exact_match_test_estimator(&c).unwrap()
+                    })
+                    .collect();
+                combine_should_estimations(ests, TOTAL)
+                    .with_primary_clause(PrimaryCondition::Condition(Box::new(field.clone())))
+            }
+            Some(Match::Except(MatchExcept {
+                except: AnyVariants::Strings(vals),
+            })) => {
+                let excluded: usize = vals
+                    .iter()
+                    .map(|val| {
+                        let c = Condition::Field(FieldCondition::new_match(
+                            field.key.clone(),
+                            Match::from(val.clone()),
+                        ));
+                        exact_match_test_estimator(&c).unwrap().exp
+                    })
+                    .sum();
+                CardinalityEstimation::exact(TOTAL.saturating_sub(excluded))
+            }
+            _ => CardinalityEstimation::unknown(TOTAL),
+        };
+        Ok(est)
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "estimate_filter_with_single_valued expects an OperationResult"
+    )]
+    fn single_valued_kw(key: &JsonPath, kind: ExactMatchKind) -> OperationResult<bool> {
+        Ok(key.to_string() == "kw" && kind == ExactMatchKind::Keyword)
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "estimate_filter_with_single_valued expects an OperationResult"
+    )]
+    fn no_batch_sum(
+        _key: &JsonPath,
+        _values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        Ok(None)
+    }
+
+    #[test]
+    fn single_valued_same_field_conjunction_and_disjunction() {
+        let kw = |v: &str| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from(v.to_string()),
+            ))
+        };
+        let kw_any = |vs: &[&str]| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::new_any(AnyVariants::Strings(
+                    vs.iter().map(|s| (*s).to_string()).collect(),
+                )),
+            ))
+        };
+        let kw_except = |vs: &[&str]| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::Except(MatchExcept {
+                    except: AnyVariants::Strings(vs.iter().map(|s| (*s).to_string()).collect()),
+                }),
+            ))
+        };
+
+        // must(red) + must_not(blue) -> 250 (not 250 * 0.75 = 188)
+        let f = Filter {
+            must: Some(vec![kw("red")]),
+            must_not: Some(vec![kw("blue")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 250);
+        assert_eq!(est.min, 250);
+        assert_eq!(est.max, 250);
+
+        // Nested must filter flattened into outer conjunction:
+        // must([Filter { must: [red] }]) + must_not([blue]) -> 250
+        let nested_conj = Filter {
+            must: Some(vec![Condition::Filter(Filter {
+                must: Some(vec![kw("red")]),
+                ..Default::default()
+            })]),
+            must_not: Some(vec![kw("blue")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &nested_conj,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 250);
+
+        // must(any[red, blue, green]) + must_not(green) -> 250 + 250 = 500
+        let f_any = Filter {
+            must: Some(vec![kw_any(&["red", "blue", "green"])]),
+            must_not: Some(vec![kw("green")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_any,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 500);
+        assert_eq!(est.primary_clauses.len(), 1);
+        assert_eq!(est.primary_clauses[0].exp, 500);
+
+        // must(except[red]) + must_not(blue) -> except[red, blue] = 500
+        let f_except = Filter {
+            must: Some(vec![kw_except(&["red"])]),
+            must_not: Some(vec![kw("blue")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_except,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 500);
+
+        // must(red) + must_not(any[]) -> 250
+        let f_empty_not = Filter {
+            must: Some(vec![kw("red")]),
+            must_not: Some(vec![kw_any(&[])]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_empty_not,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 250);
+
+        // must(any[]) + must_not(blue) -> 0
+        let f_empty_must = Filter {
+            must: Some(vec![kw_any(&[])]),
+            must_not: Some(vec![kw("blue")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_empty_must,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 0);
+
+        // should(red, blue) -> 500 (not 438)
+        let f_should = Filter {
+            should: Some(vec![kw("red"), kw("blue")]),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_should,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 500);
+    }
+
+    #[test]
+    fn single_valued_min_should_eliminates_disjoint_pairs() {
+        let kw = |v: &str| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from(v.to_string()),
+            ))
+        };
+        let cat_x = Condition::Field(FieldCondition::new_match(
+            JsonPath::new("cat"),
+            Match::from("x".to_string()),
+        ));
+
+        // Pairs: (red, blue) = 0, (red, cat=x) = 125, (blue, cat=x) = 125.
+        // Combining [0, 125, 125] via OR: 1000 * (1 - 0.875^2) = 234.
+        // Under independence (red, blue) would be 63, pushing result up to ~283.
+        let f = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw("red"), kw("blue"), cat_x],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 234);
+
+        // min_count == 1 is equivalent to `should`: disjoint single-valued terms sum (500, not 438).
+        let f_min1 = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw("red"), kw("blue")],
+                min_count: 1,
+            }),
+            ..Default::default()
+        };
+        let est_min1 = estimate_filter_with_single_valued(
+            &exact_match_test_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &f_min1,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est_min1.exp, 500);
+    }
+
+    #[test]
+    fn single_valued_tombstoned_counts_keep_invariant_bounds() {
+        const SMALL_TOTAL: usize = 4;
+        let estimator = |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+            let Condition::Field(field) = condition else {
+                panic!("unexpected condition {condition:?}");
+            };
+            let count = match &field.r#match {
+                Some(Match::Value(MatchValue {
+                    value: ValueVariants::String(v),
+                })) => match v.as_str() {
+                    "red" => 3,
+                    "blue" => 4,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            Ok(CardinalityEstimation::exact(count))
+        };
+
+        let kw = |v: &str| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from(v.to_string()),
+            ))
+        };
+
+        for filter in [
+            Filter {
+                must: Some(vec![kw("red")]),
+                must_not: Some(vec![kw("blue")]),
+                ..Default::default()
+            },
+            Filter {
+                must_not: Some(vec![kw("red"), kw("blue")]),
+                ..Default::default()
+            },
+            Filter {
+                should: Some(vec![kw("red"), kw("blue")]),
+                ..Default::default()
+            },
+        ] {
+            let est = estimate_filter_with_single_valued(
+                &estimator,
+                &single_valued_kw,
+                &no_batch_sum,
+                &filter,
+                SMALL_TOTAL,
+            )
+            .unwrap();
+            assert!(
+                est.min <= est.exp && est.exp <= est.max && est.max <= SMALL_TOTAL,
+                "{est:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_valued_large_any_stays_batched_for_estimation_and_primary_clause() {
+        use std::cell::Cell;
+
+        let leaf_calls = Cell::new(0usize);
+        let batch_calls = Cell::new(0usize);
+        let estimator = |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+            leaf_calls.set(leaf_calls.get() + 1);
+            exact_match_test_estimator(condition)
+        };
+        let batch_sum = |key: &JsonPath,
+                         values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
+            batch_calls.set(batch_calls.get() + 1);
+            if key.to_string() != "kw" {
+                return Ok(None);
+            }
+            let AnyVariants::Strings(strings) = values else {
+                return Ok(None);
+            };
+            let sum = strings
+                .iter()
+                .map(|v| match v.as_str() {
+                    "red" | "blue" | "green" | "yellow" => 250,
+                    _ => 0,
+                })
+                .sum();
+            Ok(Some(CardinalityEstimation::exact(sum)))
+        };
+
+        let filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::Any(MatchAny {
+                    any: AnyVariants::Strings(
+                        ["red", "blue", "green"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect(),
+                    ),
+                }),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("missing".to_string()),
+            ))]),
+            ..Default::default()
+        };
+
+        let est = estimate_filter_with_single_valued(
+            &estimator,
+            &single_valued_kw,
+            &batch_sum,
+            &filter,
+            TOTAL,
+        )
+        .unwrap();
+
+        assert_eq!(est.exp, 750);
+        assert_eq!(
+            leaf_calls.get(),
+            0,
+            "batched sum should avoid per-value leaf estimation"
+        );
+        assert_eq!(batch_calls.get(), 1, "expected one batched count lookup");
+        assert_eq!(
+            est.primary_clauses.len(),
+            1,
+            "surviving Any values should emit one merged Match::Any primary clause: {:?}",
+            est.primary_clauses
+        );
+        assert_eq!(est.primary_clauses[0].exp, 750);
+        match &est.primary_clauses[0].condition {
+            PrimaryCondition::Condition(cond) => match &cond.r#match {
+                Some(Match::Any(MatchAny {
+                    any: AnyVariants::Strings(vals),
+                })) => assert_eq!(vals.len(), 3),
+                other => panic!("expected merged Match::Any primary clause, got {other:?}"),
+            },
+            other => panic!("expected Condition primary clause, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn min_should_reuses_leaf_estimates_across_combinations() {
+        use std::cell::Cell;
+
+        let make_conditions = |field: &str, count: usize| -> Vec<Condition> {
+            (0..count)
+                .map(|i| {
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new(field),
+                        Match::from(format!("v{i}")),
+                    ))
+                })
+                .collect()
+        };
+
+        // 1. Uncertified shared field: skips combination loop completely (10 calls, not 10 + C(10,5)*5).
+        let uncertified_calls = Cell::new(0usize);
+        let uncertified_estimator =
+            |_condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                uncertified_calls.set(uncertified_calls.get() + 1);
+                Ok(CardinalityEstimation::exact(100))
+            };
+        let uncertified_filter = Filter {
+            min_should: Some(MinShould {
+                conditions: make_conditions("tags", 10),
+                min_count: 5,
+            }),
+            ..Default::default()
+        };
+        let _est = estimate_filter_with_single_valued(
+            &uncertified_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &uncertified_filter,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(
+            uncertified_calls.get(),
+            10,
+            "uncertified min_should must not re-estimate leaves per combination"
+        );
+
+        // 2. Certified shared field: distinct values yield 0 without re-estimating leaves across C(10,5)=252 combos.
+        let certified_calls = Cell::new(0usize);
+        let certified_estimator =
+            |_condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                certified_calls.set(certified_calls.get() + 1);
+                Ok(CardinalityEstimation::exact(100))
+            };
+        let certified_filter = Filter {
+            min_should: Some(MinShould {
+                conditions: make_conditions("kw", 10),
+                min_count: 5,
+            }),
+            ..Default::default()
+        };
+        let est = estimate_filter_with_single_valued(
+            &certified_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &certified_filter,
+            TOTAL,
+        )
+        .unwrap();
+        assert_eq!(est.exp, 0);
+        assert_eq!(
+            certified_calls.get(),
+            10,
+            "certified min_should must reuse leaf estimates across combinations"
+        );
+    }
+
+    #[test]
+    fn min_should_value_work_budget_falls_back_for_large_multi_value_clauses() {
+        use std::cell::Cell;
+
+        let make_any_conditions = |count: usize, values_per_clause: usize| -> Vec<Condition> {
+            (0..count)
+                .map(|_| {
+                    let values = (0..values_per_clause).map(|v| format!("v{v}")).collect();
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new("kw"),
+                        Match::new_any(AnyVariants::Strings(values)),
+                    ))
+                })
+                .collect()
+        };
+
+        let make_except_conditions = |count: usize, values_per_clause: usize| -> Vec<Condition> {
+            (0..count)
+                .map(|c| {
+                    let values = (0..values_per_clause)
+                        .map(|v| format!("c{c}_v{v}"))
+                        .collect();
+                    Condition::Field(FieldCondition::new_match(
+                        JsonPath::new("kw"),
+                        Match::new_except(AnyVariants::Strings(values)),
+                    ))
+                })
+                .collect()
+        };
+
+        // 12 clauses * 200 values = 2,400 values; C(12, 4) = 495 -> work = 1,188,000 > budget,
+        // even though 495 << MIN_SHOULD_MAX_COMBINATIONS (100,000).
+        for (label, conditions) in [
+            ("large Any", make_any_conditions(12, 200)),
+            ("large disjoint Except", make_except_conditions(12, 200)),
+        ] {
+            let calls = Cell::new(0usize);
+            let estimator = |_condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                calls.set(calls.get() + 1);
+                Ok(CardinalityEstimation::exact(200))
+            };
+            let filter = Filter {
+                min_should: Some(MinShould {
+                    conditions,
+                    min_count: 4,
+                }),
+                ..Default::default()
+            };
+            let est = estimate_filter_with_single_valued(
+                &estimator,
+                &single_valued_kw,
+                &no_batch_sum,
+                &filter,
+                TOTAL,
+            )
+            .unwrap();
+            let expected = combine_min_should_estimations(
+                &vec![CardinalityEstimation::exact(200); 12],
+                4,
+                TOTAL,
+            );
+            assert_eq!(
+                calls.get(),
+                12,
+                "{label}: fallback must only estimate each leaf once"
+            );
+            assert_eq!(est.min, expected.min, "{label}: min mismatch");
+            assert_eq!(est.exp, expected.exp, "{label}: exp mismatch");
+            assert_eq!(est.max, expected.max, "{label}: max mismatch");
+        }
+    }
+
+    #[test]
+    fn min_should_singleton_uses_batch_callback_and_caches_or_reuses_leaf() {
+        use std::cell::Cell;
+
+        let kw_val = |v: &str| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from(v.to_string()),
+            ))
+        };
+        let kw_any = |vals: &[&str]| {
+            Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::new_any(AnyVariants::Strings(
+                    vals.iter().map(|s| (*s).to_string()).collect(),
+                )),
+            ))
+        };
+
+        // Three clauses whose pairwise intersections (0,1), (0,2), (1,2) all collapse to
+        // singleton `red` (first two include the `Value(red)` leaf).
+        let filter = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![
+                    kw_val("red"),
+                    kw_any(&["red", "blue"]),
+                    kw_any(&["red", "green"]),
+                ],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+
+        // 1. With a deletion-aware batch callback, the singleton shortcut must consult and
+        //    cache it rather than copying the stale leaf count (`min = 100`).
+        let batch_calls = Cell::new(0usize);
+        let stale_leaf_estimator =
+            |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                let Condition::Field(field) = condition else {
+                    panic!("unexpected condition {condition:?}");
+                };
+                Ok(match &field.r#match {
+                    Some(Match::Value(_)) => CardinalityEstimation::exact(100),
+                    Some(Match::Any(_)) => CardinalityEstimation {
+                        primary_clauses: vec![],
+                        min: 0,
+                        exp: 150,
+                        max: 200,
+                    },
+                    _ => CardinalityEstimation::exact(0),
+                })
+            };
+        let deletion_aware_batch = |key: &JsonPath,
+                                    values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
+            batch_calls.set(batch_calls.get() + 1);
+            assert_eq!(key.to_string(), "kw");
+            let AnyVariants::Strings(vals) = values else {
+                return Ok(None);
+            };
+            assert_eq!(vals.len(), 1);
+            assert!(vals.contains("red"));
+            Ok(Some(CardinalityEstimation {
+                primary_clauses: vec![],
+                min: 0,
+                exp: 75,
+                max: 100,
+            }))
+        };
+
+        let est = estimate_filter_with_single_valued(
+            &stale_leaf_estimator,
+            &single_valued_kw,
+            &deletion_aware_batch,
+            &filter,
+            300,
+        )
+        .unwrap();
+        assert_eq!(
+            est.min, 0,
+            "singleton intersection must use deletion-aware lower bound: {est:?}"
+        );
+        assert_eq!(
+            batch_calls.get(),
+            1,
+            "singleton deletion-aware estimate should be cached across combinations"
+        );
+
+        // 2. When the batch callback returns `None`, reuse the leaf estimate without extra
+        //    leaf-estimator calls.
+        let leaf_calls = Cell::new(0usize);
+        let counting_estimator =
+            |condition: &Condition| -> OperationResult<CardinalityEstimation> {
+                leaf_calls.set(leaf_calls.get() + 1);
+                stale_leaf_estimator(condition)
+            };
+        let _est = estimate_filter_with_single_valued(
+            &counting_estimator,
+            &single_valued_kw,
+            &no_batch_sum,
+            &filter,
+            300,
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_calls.get(),
+            3,
+            "fallback without batch callback must keep leaf-call count at initial 3"
+        );
     }
 }

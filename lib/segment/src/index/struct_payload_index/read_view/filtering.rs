@@ -10,6 +10,7 @@ use crate::index::PayloadIndexRead;
 use crate::index::field_index::{
     CardinalityEstimation, FieldIndexRead, PrimaryClause, PrimaryCondition, ResolvedHasId,
 };
+use crate::index::query_estimator::merged_should_primary_clauses_cover;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::json_path::JsonPath;
@@ -260,6 +261,20 @@ where
         if !groups_match {
             return Ok(false);
         }
+        let disjunctive_conditions = filter
+            .should
+            .as_deref()
+            .filter(|conditions| !conditions.is_empty())
+            .or_else(|| {
+                filter
+                    .min_should
+                    .as_ref()
+                    .filter(|min_should| {
+                        min_should.min_count == 1 && !min_should.conditions.is_empty()
+                    })
+                    .map(|min_should| min_should.conditions.as_slice())
+            });
+        let mut uncovered = Vec::new();
         for condition in filter.iter_conditions() {
             let is_primary = match condition {
                 Condition::Nested(nested) => {
@@ -276,9 +291,18 @@ where
                 | Condition::ResolvedPoints(_) => estimation.is_primary(condition),
             };
             if !is_primary {
-                return Ok(false);
+                if disjunctive_conditions.is_some() {
+                    uncovered.push(condition);
+                } else {
+                    return Ok(false);
+                }
             }
         }
-        Ok(true)
+        if uncovered.is_empty() {
+            return Ok(true);
+        }
+        Ok(disjunctive_conditions.is_some_and(|conditions| {
+            merged_should_primary_clauses_cover(conditions, &uncovered, estimation)
+        }))
     }
 }

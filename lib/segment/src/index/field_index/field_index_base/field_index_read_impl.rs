@@ -21,11 +21,12 @@ use crate::index::field_index::nested_index::{ElementConditionChecker, FacetView
 use crate::index::field_index::null_index::NullIndexRead;
 use crate::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
+use crate::index::query_estimator::ExactMatchKind;
 use crate::index::query_optimization::point_sink::PointSink;
 use crate::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::json_path::JsonPath;
 use crate::telemetry::PayloadIndexTelemetry;
-use crate::types::{FieldCondition, PayloadKeyType};
+use crate::types::{AnyVariants, FieldCondition, PayloadKeyType};
 
 impl PayloadFieldIndexRead for FieldIndex {
     fn count_indexed_points(&self) -> OperationResult<usize> {
@@ -185,6 +186,66 @@ impl FieldIndexRead for FieldIndex {
             FieldIndex::UuidMapIndex(index) => index.is_cold(),
             FieldIndex::NullIndex(index) => index.is_cold(),
             FieldIndex::Nested(index) => index.is_cold(),
+        }
+    }
+
+    fn is_single_valued_exact_match(&self, kind: ExactMatchKind) -> OperationResult<bool> {
+        match (self, kind) {
+            (FieldIndex::KeywordIndex(index), ExactMatchKind::Keyword) => {
+                Ok(index.is_single_valued())
+            }
+            (FieldIndex::IntMapIndex(index), ExactMatchKind::Integer) => {
+                Ok(index.is_single_valued())
+            }
+            (FieldIndex::BoolIndex(index), ExactMatchKind::Bool) => {
+                let telemetry = index.get_telemetry_data()?;
+                Ok(telemetry.points_count > 0
+                    && telemetry.points_values_count == telemetry.points_count)
+            }
+            (
+                FieldIndex::KeywordIndex(_)
+                | FieldIndex::IntMapIndex(_)
+                | FieldIndex::BoolIndex(_)
+                | FieldIndex::IntIndex(_)
+                | FieldIndex::DatetimeIndex(_)
+                | FieldIndex::FloatIndex(_)
+                | FieldIndex::GeoIndex(_)
+                | FieldIndex::FullTextIndex(_)
+                | FieldIndex::UuidIndex(_)
+                | FieldIndex::UuidMapIndex(_)
+                | FieldIndex::NullIndex(_)
+                | FieldIndex::Nested(_),
+                ExactMatchKind::Keyword | ExactMatchKind::Integer | ExactMatchKind::Bool,
+            ) => Ok(false),
+        }
+    }
+
+    fn estimate_exact_match_values(
+        &self,
+        values: &AnyVariants,
+    ) -> OperationResult<Option<CardinalityEstimation>> {
+        match (self, values) {
+            (FieldIndex::KeywordIndex(index), AnyVariants::Strings(strings)) => index
+                .estimate_disjoint_values(strings.iter().map(String::as_str))
+                .map(Some),
+            (FieldIndex::IntMapIndex(index), AnyVariants::Integers(integers)) => {
+                index.estimate_disjoint_values(integers.iter()).map(Some)
+            }
+            (
+                FieldIndex::KeywordIndex(_)
+                | FieldIndex::IntMapIndex(_)
+                | FieldIndex::BoolIndex(_)
+                | FieldIndex::IntIndex(_)
+                | FieldIndex::DatetimeIndex(_)
+                | FieldIndex::FloatIndex(_)
+                | FieldIndex::GeoIndex(_)
+                | FieldIndex::FullTextIndex(_)
+                | FieldIndex::UuidIndex(_)
+                | FieldIndex::UuidMapIndex(_)
+                | FieldIndex::NullIndex(_)
+                | FieldIndex::Nested(_),
+                AnyVariants::Strings(_) | AnyVariants::Integers(_),
+            ) => Ok(None),
         }
     }
 

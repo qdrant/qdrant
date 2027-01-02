@@ -1074,3 +1074,755 @@ fn bulk_build_keeps_existing_indexes_and_can_be_cancelled() {
         .unwrap();
     assert!(indexed(&index, &existing) && indexed(&index, &new));
 }
+
+#[test]
+fn same_field_cardinality_respects_single_vs_multi_valued() {
+    let dir = Builder::new().prefix("same_field_card").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Cosine).unwrap();
+    let colors = ["red", "blue", "green", "yellow"];
+    let cats = ["x", "y"];
+    let total = 400usize;
+    for i in 0..total {
+        let color = colors[i % colors.len()];
+        let cat = cats[i % cats.len()];
+        let tags = if i % 2 == 0 {
+            json!(["a-1", "b-1"])
+        } else {
+            json!(["a-2", "b-2"])
+        };
+        let flag = i % 4 == 0;
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": color,
+            "cat": cat,
+            "tags": tags,
+            "num": (i % 4) as i64,
+            "flag": flag,
+        }))
+        .unwrap();
+        segment
+            .upsert_point(0, (i as u64).into(), only_default_vector(&[1.0, 0.0]))
+            .unwrap();
+        segment
+            .set_full_payload(0, (i as u64).into(), &payload)
+            .unwrap();
+    }
+
+    for (name, schema) in [
+        ("kw", PayloadSchemaType::Keyword),
+        ("cat", PayloadSchemaType::Keyword),
+        ("tags", PayloadSchemaType::Keyword),
+        ("num", PayloadSchemaType::Integer),
+        ("flag", PayloadSchemaType::Bool),
+    ] {
+        segment
+            .create_field_index(
+                0,
+                &JsonPath::from_str(name).unwrap(),
+                Some(&PayloadFieldSchema::FieldType(schema)),
+            )
+            .unwrap();
+    }
+
+    segment.payload_index.borrow().with_view(|payload_index| {
+        // 1. Single-valued keyword: must(red) + must_not(blue) == count(red) == 100
+        let single_must_must_not = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("red".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("blue".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_must_must_not)
+            .unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "single-valued must+must_not should not double-count: {est:?}"
+        );
+        assert_eq!(est.min, 100);
+        assert_eq!(est.max, 100);
+
+        // 2. Single-valued keyword: multi-must mutually exclusive == 0
+        let single_contradiction = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_contradiction)
+            .unwrap();
+        assert_eq!(
+            est.exp, 0,
+            "single-valued disjoint must should be 0: {est:?}"
+        );
+        assert!(
+            !est.primary_clauses.is_empty(),
+            "should retain primary clause to avoid full scan"
+        );
+
+        // 3. Single-valued keyword: must_not(red) + must_not(blue) == 400 - 200 == 200
+        let single_multi_must_not = Filter {
+            must_not: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&single_multi_must_not)
+            .unwrap();
+        assert_eq!(
+            est.exp, 200,
+            "single-valued multi must_not should sum disjoint exclusions: {est:?}"
+        );
+
+        // 4. Single-valued keyword: should(red, blue) == 200
+        let single_should = Filter {
+            should: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&single_should).unwrap();
+        assert_eq!(
+            est.exp, 200,
+            "single-valued disjoint should should sum: {est:?}"
+        );
+
+        // 5. Multi-valued keyword array: preserves independence assumption (per maintainer constraint)
+        let multi_val_must = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("a-1".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("b-1".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&multi_val_must).unwrap();
+        // 200 * 200 / 400 = 100 (independence, NOT collapsed to 0!)
+        assert_eq!(
+            est.exp, 100,
+            "multi-valued same-field must must keep independence: {est:?}"
+        );
+
+        let multi_val_must_not = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("b-2".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&multi_val_must_not)
+            .unwrap();
+        // 200 * 200 / 400 = 100 (independence preserved for multi-valued arrays)
+        assert_eq!(
+            est.exp, 100,
+            "multi-valued must+must_not must keep independence: {est:?}"
+        );
+
+        // 6. Universal contradiction on multi-valued field: must(a-1) + must_not(a-1) == 0
+        let multi_val_contradiction = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("tags"),
+                Match::from("a-1".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&multi_val_contradiction)
+            .unwrap();
+        assert_eq!(
+            est.exp, 0,
+            "exact contradiction must be 0 even on multi-valued fields: {est:?}"
+        );
+
+        // 7. Single-valued integer map & bool fields
+        let int_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(1i64),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(2i64),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&int_filter).unwrap();
+        assert_eq!(est.exp, 100, "single-valued int must+must_not: {est:?}");
+
+        let bool_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("flag"),
+                Match::from(true),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("flag"),
+                Match::from(false),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&bool_filter).unwrap();
+        assert_eq!(est.exp, 100, "single-valued bool must+must_not: {est:?}");
+
+        // 8. Cross-field compound preserves independence: kw=red (100) AND cat=x (200) -> 50
+        let cross_field = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("cat"),
+                    Match::from("x".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&cross_field).unwrap();
+        assert_eq!(
+            est.exp, 50,
+            "cross-field must preserves independence: {est:?}"
+        );
+    });
+}
+
+#[test]
+fn on_disk_single_valued_certification_survives_deletions() {
+    use common::types::PointOffsetType;
+
+    use crate::data_types::index::KeywordIndexParams;
+    use crate::id_tracker::IdTracker;
+    use crate::index::field_index::FieldIndex;
+    use crate::index::field_index::map_index::MapIndex;
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+    use crate::types::PayloadSchemaParams;
+
+    let dir = Builder::new().prefix("on_disk_sv_del").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+            "num": (i % 4) as i64,
+            "tags": [format!("a-{}", i % 2), format!("b-{}", i % 2)],
+        }))
+        .unwrap();
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
+            .unwrap();
+    }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    // Use a non-appendable index so `on_disk: true` actually builds `OnDiskMapIndex`.
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker.clone(),
+        HashMap::new(),
+        dir.path(),
+        StorageType::NonAppendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
+
+    let on_disk_kw =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    let on_disk_int =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Integer(IntegerIndexParams {
+            lookup: Some(true),
+            range: Some(false),
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    index.set_indexed(&JsonPath::new("kw"), on_disk_kw.clone()).unwrap();
+    index.set_indexed(&JsonPath::new("num"), on_disk_int).unwrap();
+    index.set_indexed(&JsonPath::new("tags"), on_disk_kw).unwrap();
+
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("kw"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "kw field must use OnDiskMapIndex",
+    );
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("num"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::IntMapIndex(MapIndex::OnDisk(_)))),
+        "num field must use OnDiskMapIndex",
+    );
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("tags"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "tags field must use OnDiskMapIndex",
+    );
+
+    // Delete one green point (id = 2): on-disk `points_count` drops from 400 to 399 while
+    // `total_key_value_pairs` stays 400. Single-value certification must remain valid.
+    index.clear_payload(2).unwrap();
+    id_tracker
+        .borrow_mut()
+        .drop(PointIdType::NumId(2), None)
+        .unwrap();
+
+    index.with_view(|payload_index| {
+        let kw_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("red".to_string()),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("kw"),
+                Match::from("blue".to_string()),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&kw_filter).unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "on-disk keyword index must remain single-valued after deleting a point: {est:?}"
+        );
+
+        let int_filter = Filter {
+            must: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(0i64),
+            ))]),
+            must_not: Some(vec![Condition::Field(FieldCondition::new_match(
+                JsonPath::new("num"),
+                Match::from(1i64),
+            ))]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&int_filter).unwrap();
+        assert_eq!(
+            est.exp, 100,
+            "on-disk int map index must remain single-valued after deleting a point: {est:?}"
+        );
+
+        // Multi-valued on-disk keyword index must still keep independence.
+        let multi_filter = Filter {
+            must: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("a-0".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("tags"),
+                    Match::from("b-0".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&multi_filter).unwrap();
+        assert!(
+            est.exp > 0,
+            "multi-valued on-disk index must keep independence: {est:?}"
+        );
+    });
+
+    // Delete all remaining red and blue points (plus the already-deleted green point ->
+    // 199 live points remain: 99 green + 100 yellow). Raw on-disk postings for red+blue still
+    // sum to 200, so `must_not: [red, blue]` must return deletion-aware bounds rather than
+    // collapsing to `min = exp = max = 0`.
+    for i in 0..400usize {
+        if i % colors.len() == 0 || i % colors.len() == 1 {
+            index.clear_payload(i as PointOffsetType).unwrap();
+            id_tracker
+                .borrow_mut()
+                .drop(PointIdType::NumId(i as u64), None)
+                .unwrap();
+        }
+    }
+
+    index.with_view(|payload_index| {
+        let must_not_deleted = Filter {
+            must_not: Some(vec![
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("red".to_string()),
+                )),
+                Condition::Field(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::from("blue".to_string()),
+                )),
+            ]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&must_not_deleted).unwrap();
+        assert_eq!(est.min, 0, "deletion-aware lower bound: {est:?}");
+        assert!(
+            est.exp > 0 && est.exp < 199,
+            "must_not on deleted on-disk values must not collapse to zero: {est:?}"
+        );
+        assert_eq!(est.max, 199, "deletion-aware upper bound: {est:?}");
+    });
+}
+
+#[test]
+fn on_disk_deleted_except_and_min_should_keep_sound_bounds() {
+    use common::types::PointOffsetType;
+
+    use crate::data_types::index::KeywordIndexParams;
+    use crate::id_tracker::IdTracker;
+    use crate::index::field_index::FieldIndex;
+    use crate::index::field_index::map_index::MapIndex;
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+    use crate::types::{AnyVariants, MinShould};
+
+    let dir = Builder::new().prefix("on_disk_sv_bounds").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+        }))
+        .unwrap();
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
+            .unwrap();
+    }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker.clone(),
+        HashMap::new(),
+        dir.path(),
+        StorageType::NonAppendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
+
+    let on_disk_kw =
+        PayloadFieldSchema::FieldParams(PayloadSchemaParams::Keyword(KeywordIndexParams {
+            on_disk: Some(true),
+            ..Default::default()
+        }));
+    index.set_indexed(&JsonPath::new("kw"), on_disk_kw).unwrap();
+    assert!(
+        index
+            .field_indexes
+            .get(&JsonPath::new("kw"))
+            .unwrap()
+            .iter()
+            .any(|fi| matches!(fi, FieldIndex::KeywordIndex(MapIndex::OnDisk(_)))),
+        "kw field must use OnDiskMapIndex",
+    );
+
+    // Delete all 100 red points (300 live points remain: blue, green, yellow).
+    for i in (0..400usize).step_by(4) {
+        index.clear_payload(i as PointOffsetType).unwrap();
+        id_tracker
+            .borrow_mut()
+            .drop(PointIdType::NumId(i as u64), None)
+            .unwrap();
+    }
+
+    let kw_val = |v: &str| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::from(v.to_string()),
+        ))
+    };
+    let kw_any = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_any(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+    let kw_except = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_except(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+
+    // 1. `min_should: [Value(red), Any(red, blue)]` with `min_count = 2` matches 0 live points.
+    index.with_view(|payload_index| {
+        let filter = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw_val("red"), kw_any(&["red", "blue"])],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&filter).unwrap();
+        assert_eq!(
+            est.min, 0,
+            "min_should singleton on deleted on-disk value must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max);
+    });
+
+    // Also delete all 100 blue points (200 live points remain: 100 green, 100 yellow).
+    for i in (1..400usize).step_by(4) {
+        index.clear_payload(i as PointOffsetType).unwrap();
+        id_tracker
+            .borrow_mut()
+            .drop(PointIdType::NumId(i as u64), None)
+            .unwrap();
+    }
+
+    // 2. Merged `Except(green)` + `Except(yellow)` matches 0 live points in both `must`
+    //    and `min_should`.
+    index.with_view(|payload_index| {
+        let must_except = Filter {
+            must: Some(vec![kw_except(&["green"]), kw_except(&["yellow"])]),
+            ..Default::default()
+        };
+        let est = payload_index.estimate_cardinality(&must_except).unwrap();
+        assert_eq!(
+            est.min, 0,
+            "merged must Except on deleted on-disk index must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max && est.max <= 200);
+
+        let min_should_except = Filter {
+            min_should: Some(MinShould {
+                conditions: vec![kw_except(&["green"]), kw_except(&["yellow"])],
+                min_count: 2,
+            }),
+            ..Default::default()
+        };
+        let est = payload_index
+            .estimate_cardinality(&min_should_except)
+            .unwrap();
+        assert_eq!(
+            est.min, 0,
+            "merged min_should Except on deleted on-disk index must include 0: {est:?}"
+        );
+        assert!(est.min <= est.exp && est.exp <= est.max && est.max <= 200);
+    });
+}
+
+#[test]
+fn merged_should_primary_clauses_preserve_exact_cover() {
+    use common::types::PointOffsetType;
+
+    use crate::index::FilterCandidates;
+    use crate::index::field_index::{CardinalityEstimation, PrimaryClause, PrimaryCondition};
+    use crate::payload_storage::PayloadStorage;
+    use crate::payload_storage::in_memory_payload_storage::InMemoryPayloadStorage;
+    use crate::types::{AnyVariants, MinShould};
+
+    let dir = Builder::new().prefix("merged_should_cover").tempdir().unwrap();
+    let _scope = ambient::test_guard();
+
+    let colors = ["red", "blue", "green", "yellow"];
+    let mut raw_payload_storage = InMemoryPayloadStorage::default();
+    for i in 0..400usize {
+        let payload: Payload = serde_json::from_value(json!({
+            "kw": colors[i % colors.len()],
+        }))
+        .unwrap();
+        raw_payload_storage
+            .set(i as PointOffsetType, &payload)
+            .unwrap();
+    }
+    let payload_storage = Arc::new(AtomicRefCell::new(raw_payload_storage.into()));
+    let id_tracker = Arc::new(AtomicRefCell::new(create_id_tracker_fixture(400)));
+
+    let mut index = StructPayloadIndex::open(
+        payload_storage,
+        id_tracker,
+        HashMap::new(),
+        dir.path(),
+        StorageType::Appendable,
+        IndexLoadMode::CreateIfMissing,
+    )
+    .unwrap();
+    index
+        .set_indexed(
+            &JsonPath::new("kw"),
+            PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword),
+        )
+        .unwrap();
+
+    let kw_val = |v: &str| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::from(v.to_string()),
+        ))
+    };
+    let kw_any = |vals: &[&str]| {
+        Condition::Field(FieldCondition::new_match(
+            JsonPath::new("kw"),
+            Match::new_any(AnyVariants::Strings(
+                vals.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        ))
+    };
+
+    let should_two_values = Filter {
+        should: Some(vec![kw_val("red"), kw_val("blue")]),
+        ..Default::default()
+    };
+    let should_overlapping_any = Filter {
+        should: Some(vec![kw_val("red"), kw_any(&["red", "blue"])]),
+        ..Default::default()
+    };
+    let min_should_one = Filter {
+        min_should: Some(MinShould {
+            conditions: vec![kw_val("red"), kw_val("blue")],
+            min_count: 1,
+        }),
+        ..Default::default()
+    };
+
+    let is_stopped = AtomicBool::new(false);
+    index.with_view(|payload_index| {
+        for (label, filter) in [
+            ("should: [red, blue]", &should_two_values),
+            ("should: [red, Any(red, blue)]", &should_overlapping_any),
+            ("min_should(1): [red, blue]", &min_should_one),
+        ] {
+            let est = payload_index.estimate_cardinality(filter).unwrap();
+            assert_eq!(est.exp, 200, "{label}: {est:?}");
+            assert_eq!(
+                est.primary_clauses.len(),
+                1,
+                "{label}: expected single merged Match::Any primary clause: {:?}",
+                est.primary_clauses
+            );
+            let candidates = payload_index
+                .filter_candidates(filter, &est, 400, &is_stopped, DeferredBehavior::VisibleOnly)
+                .unwrap();
+            match candidates {
+                Some(FilterCandidates::Matches(points)) => {
+                    assert_eq!(points.len(), 200, "{label}: matched point count");
+                }
+                other => panic!("{label}: expected FilterCandidates::Matches, got {other:?}"),
+            }
+            if let Some(io) = payload_index.filter_io(filter, &est) {
+                assert_eq!(
+                    io.index_checks, 0,
+                    "{label}: no-recheck path should schedule 0 post-checks: {io:?}"
+                );
+            }
+        }
+
+        // Negative guard: a superset primary clause must NOT be treated as an exact cover.
+        let superset_est = CardinalityEstimation {
+            primary_clauses: vec![PrimaryClause {
+                condition: PrimaryCondition::Condition(Box::new(FieldCondition::new_match(
+                    JsonPath::new("kw"),
+                    Match::new_any(AnyVariants::Strings(
+                        ["red", "blue", "green"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect(),
+                    )),
+                ))),
+                exp: 300,
+            }],
+            min: 300,
+            exp: 300,
+            max: 300,
+        };
+        assert!(
+            matches!(
+                payload_index
+                    .filter_candidates(
+                        &should_two_values,
+                        &superset_est,
+                        400,
+                        &is_stopped,
+                        DeferredBehavior::VisibleOnly,
+                    )
+                    .unwrap(),
+                Some(FilterCandidates::Superset(_))
+            ),
+            "superset Match::Any primary clause must not be treated as an exact cover"
+        );
+
+        // Negative guard: `must` must never use merged-should exact-cover recognition.
+        let must_two_values = Filter {
+            must: Some(vec![kw_val("red"), kw_val("blue")]),
+            ..Default::default()
+        };
+        let should_est = payload_index
+            .estimate_cardinality(&should_two_values)
+            .unwrap();
+        assert!(
+            matches!(
+                payload_index
+                    .filter_candidates(
+                        &must_two_values,
+                        &should_est,
+                        400,
+                        &is_stopped,
+                        DeferredBehavior::VisibleOnly,
+                    )
+                    .unwrap(),
+                Some(FilterCandidates::Superset(_))
+            ),
+            "must filter must not match merged should primary clause"
+        );
+    });
+}

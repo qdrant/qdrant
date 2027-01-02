@@ -19,7 +19,9 @@ use crate::index::field_index::numeric_index::NumericFieldIndexRead;
 use crate::index::field_index::{
     CardinalityEstimation, FacetIndex, FieldIndexRead, PayloadBlockCondition,
 };
-use crate::index::query_estimator::estimate_filter;
+use crate::index::query_estimator::{
+    ExactMatchKind, estimate_filter, estimate_filter_with_single_valued,
+};
 use crate::index::query_optimization::expected_checks::ExpectedChecks;
 use crate::index::query_optimization::filter_io::FilterIo;
 use crate::index::query_optimization::optimized_filter::OptimizedFilter;
@@ -32,7 +34,7 @@ use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::telemetry::PayloadIndexTelemetry;
 use crate::types::{
-    Condition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
+    AnyVariants, Condition, Filter, Payload, PayloadFieldSchema, PayloadKeyType, PayloadKeyTypeRef,
 };
 use crate::vector_storage::VectorStorageRead;
 
@@ -52,7 +54,37 @@ where
         let estimator = |condition: &Condition| {
             self.condition_cardinality(condition, None, DeferredBehavior::VisibleOnly)
         };
-        estimate_filter(&estimator, query, available_points)
+        let is_single_valued = |key: &JsonPath, kind: ExactMatchKind| -> OperationResult<bool> {
+            let Some(indexes) = self.field_indexes.get(key) else {
+                return Ok(false);
+            };
+            for index in indexes {
+                if index.is_single_valued_exact_match(kind)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let estimate_exact_values = |key: &JsonPath,
+                                     values: &AnyVariants|
+         -> OperationResult<Option<CardinalityEstimation>> {
+                let Some(indexes) = self.field_indexes.get(key) else {
+                    return Ok(None);
+                };
+                for index in indexes {
+                    if let Some(estimation) = index.estimate_exact_match_values(values)? {
+                        return Ok(Some(estimation));
+                    }
+                }
+                Ok(None)
+            };
+        estimate_filter_with_single_valued(
+            &estimator,
+            &is_single_valued,
+            &estimate_exact_values,
+            query,
+            available_points,
+        )
     }
 
     fn materialization_cost(&self, estimation: &CardinalityEstimation) -> OperationResult<usize> {
